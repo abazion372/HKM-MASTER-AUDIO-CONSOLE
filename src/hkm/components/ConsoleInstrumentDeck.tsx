@@ -13,6 +13,7 @@ import type {
 import { ConsolePushButton, RotaryKnob } from './StudioControls.tsx';
 import { StereoGraphicEqModule } from './StereoGraphicEqModule.tsx';
 import { ActiveCrossoverModule } from './ActiveCrossoverModule.tsx';
+import { LiveMixConsoleSurface } from './LiveMixConsoleSurface.tsx';
 import {
   INSTRUMENT_RIG_CHECKLIST,
   INPUT_MODES,
@@ -22,6 +23,7 @@ import {
 } from '../utils/inputMode.ts';
 
 export type ConsoleProcessingPhase =
+  | 'live-mix'
   | 'phase-1-stage'
   | 'phase-2-filters'
   | 'phase-3-peq'
@@ -57,6 +59,12 @@ interface ConsoleInstrumentDeckProps {
   onSelectStreamOutputDevice?: (deviceId: string) => void;
   onUpdateZone?: (id: string, patch: Partial<SpeakerZone>) => void;
   onScanAudioDevices?: (requestPermission?: boolean) => Promise<{ inputs: MediaDeviceInfo[]; outputs: MediaDeviceInfo[] }>;
+  onSelectChannel?: (id: string) => void;
+  onAddChannel?: (name?: string, role?: string) => void;
+  onClearAllSolos?: () => void;
+  onClearAllMutes?: () => void;
+  onSaveScene?: () => void;
+  onToggleLock?: () => void;
 }
 
 const PEQ_BAND_STYLES = [
@@ -118,8 +126,15 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
   locked = false,
   audioSource,
   onAddEqBand,
+  onUpdateZone,
+  onSelectChannel,
+  onAddChannel,
+  onClearAllSolos,
+  onClearAllMutes,
+  onSaveScene,
+  onToggleLock,
 }) => {
-  const [selectedPhase, setSelectedPhase] = useState<ConsoleProcessingPhase>(initialPhase ?? 'phase-3-peq');
+  const [selectedPhase, setSelectedPhase] = useState<ConsoleProcessingPhase>(initialPhase ?? 'live-mix');
 
   useEffect(() => {
     if (initialPhase) {
@@ -246,6 +261,17 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
     topBarClass: string;
     enabled: boolean;
   }[] = [
+    {
+      id: 'live-mix',
+      step: 'MIX',
+      label: 'LIVE MIX',
+      fullTitle: '8/16-Channel Pure Hardware Live Console Surface',
+      readout: `${channels.length} CH`,
+      activeClass: 'bg-sky-500/25 border-2 border-sky-400 text-sky-200 shadow-[0_0_12px_rgba(56,189,248,0.5)] font-extrabold',
+      ledClass: 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]',
+      topBarClass: 'bg-sky-400',
+      enabled: true,
+    },
     {
       id: 'phase-1-stage',
       step: '1',
@@ -523,6 +549,31 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
       <div className={`flex-1 min-h-0 overflow-hidden flex flex-row ${locked ? 'opacity-90' : ''}`}>
         {/* Focused Hardware Processing Deck */}
         <div className="flex-1 min-w-0 min-h-0 overflow-hidden p-1.5 bg-[#0A0E13] flex flex-col">
+        {/* LIVE MIX: 8/16-CHANNEL PURE HARDWARE CONSOLE SURFACE */}
+        {selectedPhase === 'live-mix' && (
+          <LiveMixConsoleSurface
+            channels={channels}
+            selectedChannelId={selectedChannel.id}
+            onSelectChannel={onSelectChannel}
+            onUpdateChannel={onUpdateChannel}
+            onAddChannel={onAddChannel}
+            dsp={dsp}
+            telemetry={telemetry}
+            zones={zones}
+            onUpdateZone={onUpdateZone}
+            emergencyMuted={emergencyMuted}
+            locked={locked}
+            onClearAllSolos={onClearAllSolos}
+            onClearAllMutes={onClearAllMutes}
+            onSaveScene={onSaveScene}
+            onToggleLock={onToggleLock}
+            onOpenProcessorPhase={(chId, phase) => {
+              onSelectChannel?.(chId);
+              setSelectedPhase(phase);
+            }}
+          />
+        )}
+
         {/* PHASE 1: STAGE PREAMP & GROUND HUM TRAPS */}
         {selectedPhase === 'phase-1-stage' && (
           <div className="h-full min-h-0 flex flex-col justify-between p-3 rounded-lg border border-amber-500/40 bg-gradient-to-b from-[#16110A] via-[#0D0B07] to-[#080705] shadow-inner">
