@@ -1116,24 +1116,42 @@ export const SpeakerZonesModule: React.FC<SpeakerZonesModuleProps> = ({
               </div>
             </div>
 
-            {/* Fault Protection Checklist */}
-            <div className="p-2.5 rounded bg-[#080C13] border border-slate-800 space-y-1 font-mono text-[10px]">
-              <div className="text-slate-400 uppercase mb-1 hw-engraved">Fault Protection</div>
-              {[
-                { short: 'OVERCURRENT', full: 'Overcurrent Protection' },
-                { short: 'OVERHEAT', full: 'Overheat Protection' },
-                { short: 'SHORT CIRCUIT', full: 'Short Circuit Protection' },
-                { short: 'SIGNAL LOSS', full: 'Signal Loss Protection' },
-              ].map((item) => (
-                <div
-                  key={item.short}
-                  className="flex items-center gap-1.5 text-emerald-400"
-                  title={item.full}
-                >
-                  <span className="hw-lamp" data-on="green" style={{ width: 5, height: 5 }} aria-hidden="true" />
-                  <span>{item.short}</span>
-                </div>
-              ))}
+            {/* Live Amplifier Relay & Protection Matrix */}
+            <div className="p-2.5 rounded hw-lcd border border-slate-800 space-y-1.5 font-mono text-[9.5px]">
+              <div className="text-slate-400 uppercase hw-engraved">AMP PROTECTION RELAYS</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {[
+                  {
+                    short: 'OCP · LIMIT',
+                    full: 'Overcurrent / Peak Limiter Relay',
+                    lamp: (telemetry?.clippingEvents ?? 0) > 0 ? 'amber' : 'green',
+                  },
+                  {
+                    short: 'OTP · THERM',
+                    full: 'Thermal Load Protection Relay',
+                    lamp: estimatedTempC > 68 ? 'amber' : 'green',
+                  },
+                  {
+                    short: 'SCP · LOAD',
+                    full: 'Short-Circuit / Impedance Guard',
+                    lamp: 'green',
+                  },
+                  {
+                    short: 'SIG · LOCK',
+                    full: 'Signal Presence / Mute Relay',
+                    lamp: selectedZone.mute || emergencyMuted ? 'red' : telemetry?.isRunning ? 'green' : 'amber',
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.short}
+                    className="flex items-center gap-1.5 px-1.5 py-1 rounded bg-[#05080E] border border-slate-800/80 text-slate-200"
+                    title={item.full}
+                  >
+                    <span className="hw-lamp" data-on={item.lamp} style={{ width: 6, height: 6 }} aria-hidden="true" />
+                    <span className="truncate">{item.short}</span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         )}

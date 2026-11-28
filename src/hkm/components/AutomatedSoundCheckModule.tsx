@@ -258,53 +258,62 @@ export const AutomatedSoundCheckModule: React.FC<AutomatedSoundCheckModuleProps>
             </div>
           </div>
 
-          <div className="space-y-2">
-            {phases.map((p, idx) => (
-              <div
-                key={p.id}
-                className={`p-3 rounded border flex items-center justify-between gap-3 ${
-                  idx === activePhaseIdx && sequencerState === 'running'
-                    ? 'border-sky-400 bg-sky-500/10'
-                    : p.status === 'pass'
-                      ? 'border-emerald-500/40 bg-emerald-500/5'
-                      : p.status === 'warn'
-                        ? 'border-amber-500/40 bg-amber-500/10'
-                        : 'border-slate-800 bg-[#070A10]'
-                }`}
-              >
-                <div className="min-w-0" title={PHASE_INFO[p.id]}>
-                  <div className="font-mono text-xs font-semibold text-white">{p.label}</div>
-                  <div className="text-[11px] font-mono text-slate-400 mt-0.5">{p.detail}</div>
-                </div>
-                <span
-                  className={`font-mono text-[10px] font-bold uppercase shrink-0 flex items-center gap-1.5 ${
-                    p.status === 'pass'
-                      ? 'text-emerald-400'
-                      : p.status === 'warn'
-                        ? 'text-amber-400'
-                        : p.status === 'running'
-                          ? 'text-sky-400'
-                          : 'text-slate-500'
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {phases.map((p, idx) => {
+              const shortTags = ['STEP 01 · CLK', 'STEP 02 · GAIN', 'STEP 03 · RING', 'STEP 04 · LUFS'];
+              const isCurrent = idx === activePhaseIdx && sequencerState === 'running';
+              return (
+                <div
+                  key={p.id}
+                  title={PHASE_INFO[p.id]}
+                  className={`p-3 rounded-md border flex flex-col justify-between gap-2 transition-colors ${
+                    isCurrent
+                      ? 'border-sky-400 bg-sky-950/35 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
+                      : p.status === 'pass'
+                        ? 'border-emerald-500/45 bg-[#091612]'
+                        : p.status === 'warn'
+                          ? 'border-amber-500/45 bg-[#191208]'
+                          : 'border-slate-800 bg-[#070A10]'
                   }`}
                 >
-                  <span
-                    aria-hidden="true"
-                    className="hw-lamp"
-                    style={{ width: 6, height: 6 }}
-                    data-on={
-                      p.status === 'pass'
-                        ? 'green'
-                        : p.status === 'warn'
-                          ? 'amber'
-                          : p.status === 'running'
-                            ? 'cyan'
-                            : undefined
-                    }
-                  />
-                  <span>{p.status.toUpperCase()}</span>
-                </span>
-              </div>
-            ))}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] font-bold tracking-wider hw-engraved">
+                      {shortTags[idx] ?? `STEP 0${idx + 1}`}
+                    </span>
+                    <span
+                      className={`font-mono text-[9.5px] font-bold uppercase flex items-center gap-1.5 ${
+                        p.status === 'pass'
+                          ? 'text-emerald-400'
+                          : p.status === 'warn'
+                            ? 'text-amber-400'
+                            : p.status === 'running'
+                              ? 'text-sky-400'
+                              : 'text-slate-500'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="hw-lamp"
+                        style={{ width: 6, height: 6 }}
+                        data-on={
+                          p.status === 'pass'
+                            ? 'green'
+                            : p.status === 'warn'
+                              ? 'amber'
+                              : p.status === 'running'
+                                ? 'cyan'
+                                : undefined
+                        }
+                      />
+                      <span>{p.status.toUpperCase()}</span>
+                    </span>
+                  </div>
+                  <div className="hw-lcd px-2.5 py-1.5 rounded border border-slate-800/90 font-mono text-[10.5px] text-sky-200 truncate">
+                    {p.detail}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -396,11 +405,13 @@ export const AutomatedSoundCheckModule: React.FC<AutomatedSoundCheckModuleProps>
         </div>
       </div>
 
-      {/* Per-Channel Gain-Staging Audit Matrix */}
-      <div className="rounded-lg border border-slate-800 bg-[#0D1119] p-3.5 overflow-x-auto">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-2 mb-2.5">
+      {/* Per-Channel Console Meter & Trim Bridge */}
+      <div className="relative rounded-lg hw-deck p-3.5">
+        <span className="hw-screw top-2 left-2" aria-hidden="true" />
+        <span className="hw-screw top-2 right-2" aria-hidden="true" />
+        <div className="flex items-center justify-between border-b border-slate-800 pb-2 mb-3 px-4">
           <span className="font-mono text-xs font-semibold uppercase hw-engraved">
-            Per-Channel Headroom, Noise Floor &amp; Clip Audit
+            CONSOLE METER BRIDGE · HEADROOM &amp; PREAMP TRIM
           </span>
           <span
             className="font-mono text-[10px] text-slate-400"
@@ -414,103 +425,81 @@ export const AutomatedSoundCheckModule: React.FC<AutomatedSoundCheckModuleProps>
           </span>
         </div>
 
-        <table className="w-full text-left text-xs font-mono border-collapse">
-          <thead>
-            <tr className="border-b border-slate-800 text-[10px] uppercase hw-engraved">
-              <th className="py-2 pr-3">Channel</th>
-              <th className="py-2 pr-3">Authority</th>
-              <th className="py-2 pr-3 text-right">Preamp</th>
-              <th className="py-2 pr-3 text-right">Fader</th>
-              <th className="py-2 pr-3 text-right">RMS</th>
-              <th className="py-2 pr-3 text-right">Noise Floor</th>
-              <th className="py-2 pr-3 text-center">+48V</th>
-              <th className="py-2 text-right">Audit Status</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70 tabular-nums">
-            {channels.map((ch, idx) => {
-              const liveCh = telemetry.isRunning ? telemetry.channelLevels?.[idx] : undefined;
-              const liveRms = liveCh && !ch.mute ? liveCh.rmsDb : -96;
-              const livePeak = liveCh && !ch.mute ? liveCh.peakDb : -96;
-              const liveFloor = liveCh ? liveCh.noiseFloorDb : -96;
-              const hot = telemetry.isRunning && Boolean(liveCh) && !ch.mute && livePeak > -3;
-              const noisy = telemetry.isRunning && Boolean(liveCh) && !ch.mute && liveFloor > -45;
-              return (
-                <tr key={ch.id} className="hover:bg-slate-800/30">
-                  <td className="py-2 pr-3 text-slate-100 font-semibold">
-                    CH {String(ch.index).padStart(2, '0')} · {ch.name}
-                  </td>
-                  <td className="py-2 pr-3 text-slate-400">
-                    {ch.authority === 'hardware-linked' ? 'HW-LINK' : 'SW-DSP'}
-                  </td>
-                  <td className="py-2 pr-3 text-right text-sky-300">{ch.gainDb} dB</td>
-                  <td className="py-2 pr-3 text-right text-slate-200">{ch.faderDb.toFixed(1)} dB</td>
-                  <td className="py-2 pr-3 text-right text-slate-300">
-                    {!telemetry.isRunning || !liveCh ? '--' : ch.mute ? 'MUTE' : `${liveRms.toFixed(1)} dBFS`}
-                  </td>
-                  <td className={`py-2 pr-3 text-right ${noisy ? 'text-amber-400' : 'text-slate-400'}`}>
-                    {telemetry.isRunning && liveCh ? `${liveFloor.toFixed(1)} dB` : '--'}
-                  </td>
-                  <td className="py-2 pr-3 text-center">
-                    <ConsolePushButton
-                      label={ch.phantom48v ? '+48V' : 'OFF'}
-                      active={ch.phantom48v}
-                      tone="amber"
-                      disabled={!device.capabilities.phantomPowerControl}
-                      onClick={() => onUpdateChannel(ch.id, { phantom48v: !ch.phantom48v })}
-                    />
-                  </td>
-                  <td className="py-2 text-right font-semibold">
-                    <span
-                      className="flex items-center justify-end gap-1.5"
-                      title={
-                        !telemetry.isRunning
-                          ? 'Engine standby — start the audio engine to audit this channel'
-                          : !liveCh
-                            ? 'No stream on this channel'
-                            : ch.mute
-                              ? 'Channel muted'
-                              : hot
-                                ? 'Peak above -3 dBFS — pull the preamp down'
-                                : noisy
-                                  ? 'Noise floor above -45 dBFS — check cabling'
-                                  : 'Within nominal headroom'
-                      }
-                    >
-                      <span
-                        aria-hidden="true"
-                        className="hw-lamp"
-                        style={{ width: 5, height: 5 }}
-                        data-on={
-                          !telemetry.isRunning || !liveCh || ch.mute
-                            ? undefined
-                            : hot
-                              ? 'red'
-                              : noisy
-                                ? 'amber'
-                                : 'green'
-                        }
-                      />
-                      {!telemetry.isRunning ? (
-                        <span className="text-slate-500">STANDBY</span>
-                      ) : !liveCh ? (
-                        <span className="text-slate-500">NO STREAM</span>
-                      ) : ch.mute ? (
-                        <span className="text-slate-400">MUTED</span>
-                      ) : hot ? (
-                        <span className="text-red-400">HOT PEAK</span>
-                      ) : noisy ? (
-                        <span className="text-amber-400">HIGH FLOOR</span>
-                      ) : (
-                        <span className="text-emerald-400">NOMINAL PASS</span>
-                      )}
-                    </span>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+          {channels.map((ch, idx) => {
+            const liveCh = telemetry.isRunning ? telemetry.channelLevels?.[idx] : undefined;
+            const liveRms = liveCh && !ch.mute ? liveCh.rmsDb : -96;
+            const livePeak = liveCh && !ch.mute ? liveCh.peakDb : -96;
+            const liveFloor = liveCh ? liveCh.noiseFloorDb : -96;
+            const hot = telemetry.isRunning && Boolean(liveCh) && !ch.mute && livePeak > -3;
+            const noisy = telemetry.isRunning && Boolean(liveCh) && !ch.mute && liveFloor > -45;
+            return (
+              <div
+                key={ch.id}
+                className="rounded-md border border-slate-800 bg-[#080C13] p-2 flex flex-col justify-between gap-2 font-mono"
+                title={
+                  !telemetry.isRunning
+                    ? 'Engine standby — start the audio engine to audit this channel'
+                    : !liveCh
+                      ? 'No stream on this channel'
+                      : ch.mute
+                        ? 'Channel muted'
+                        : hot
+                          ? 'Peak above -3 dBFS — pull preamp down'
+                          : noisy
+                            ? 'Noise floor above -45 dBFS — check cabling'
+                            : 'Within nominal headroom'
+                }
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[9.5px] font-bold text-slate-300 truncate">
+                    CH{String(ch.index).padStart(2, '0')}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="hw-lamp"
+                    style={{ width: 6, height: 6 }}
+                    data-on={
+                      !telemetry.isRunning || !liveCh || ch.mute
+                        ? undefined
+                        : hot
+                          ? 'red'
+                          : noisy
+                            ? 'amber'
+                            : 'green'
+                    }
+                  />
+                </div>
+                <div className="text-[9px] text-sky-300 font-semibold truncate">{ch.name}</div>
+
+                <div className="flex items-center justify-center py-1 bg-[#05070B] rounded border border-slate-800/80">
+                  <SegmentedLedMeter
+                    levelDb={liveRms}
+                    peakDb={livePeak}
+                    muted={ch.mute || !telemetry.isRunning}
+                    height={64}
+                    segments={10}
+                  />
+                </div>
+
+                <div className="hw-lcd px-1.5 py-1 rounded text-[8.5px] text-center tabular-nums text-slate-300 space-y-0.5">
+                  <div>PRE {ch.gainDb}dB</div>
+                  <div className={hot ? 'text-red-400 font-bold' : noisy ? 'text-amber-400' : 'text-emerald-400'}>
+                    {!telemetry.isRunning || !liveCh ? 'STANDBY' : ch.mute ? 'MUTE' : `${liveRms.toFixed(1)} dB`}
+                  </div>
+                </div>
+
+                <ConsolePushButton
+                  label={ch.phantom48v ? '+48V' : '48V OFF'}
+                  active={ch.phantom48v}
+                  tone="amber"
+                  disabled={!device.capabilities.phantomPowerControl}
+                  onClick={() => onUpdateChannel(ch.id, { phantom48v: !ch.phantom48v })}
+                />
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

@@ -355,15 +355,22 @@ export const AiEngineerModule: React.FC<AiEngineerModuleProps> = ({
                   <p className="text-xs text-slate-300 leading-relaxed">{f.explanation}</p>
 
                   {f.physicalChecks.length > 0 && (
-                    <div className="text-[11px] text-slate-400 space-y-1">
-                      <div className="font-mono text-[10px] text-sky-400 uppercase">
-                        Physical &amp; Acoustic Checks
+                    <div className="space-y-1.5">
+                      <div className="font-mono text-[9.5px] uppercase hw-engraved">
+                        HARDWARE VERIFICATION LAMPS
                       </div>
-                      <ul className="list-disc pl-4 space-y-0.5">
+                      <div className="flex flex-wrap gap-1.5">
                         {f.physicalChecks.map((c, idx) => (
-                          <li key={idx}>{c}</li>
+                          <span
+                            key={idx}
+                            title={c}
+                            className="px-2 py-1 rounded hw-lcd border border-slate-800 font-mono text-[10px] text-sky-200 flex items-center gap-1.5 max-w-full"
+                          >
+                            <span aria-hidden="true" className="hw-lamp" data-on="amber" style={{ width: 5, height: 5 }} />
+                            <span className="truncate">{c}</span>
+                          </span>
                         ))}
-                      </ul>
+                      </div>
                     </div>
                   )}
 
