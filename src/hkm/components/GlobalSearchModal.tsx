@@ -12,7 +12,6 @@ interface GlobalSearchModalProps {
 }
 
 const WORKSPACE_LIST: { id: ModuleId; label: string; group: string }[] = [
-  { id: 'flow', label: 'Master Signal Flow Overview', group: 'Signal Flow' },
   { id: 'mixing', label: 'Stage 1 · Mixing Console, Inputs & FX Bay', group: 'Signal Flow' },
   { id: 'dsp', label: 'Stage 2 · Main DSP Processor', group: 'Signal Flow' },
   { id: 'eq', label: 'Stage 3 · Per-Output 20-Band Parametric EQ', group: 'Signal Flow' },

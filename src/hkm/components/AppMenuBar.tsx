@@ -159,10 +159,8 @@ export const AppMenuBar: React.FC<AppMenuBarProps> = ({
     },
     {
       key: 'view',
-      label: 'Signal Flow & Tools',
+      label: 'Stages & Tools',
       items: [
-        { label: '◈ Master Signal Flow Overview', onClick: () => runAction(() => onNavigateModule('flow')) },
-        { divider: true },
         { label: 'Stage 1 · Mixing Console, Inputs & FX', onClick: () => runAction(() => onNavigateModule('mixing')) },
         { label: 'Stage 2 · Main DSP Processor', onClick: () => runAction(() => onNavigateModule('dsp')) },
         { label: 'Stage 3 · Per-Output 20-Band Parametric EQ', onClick: () => runAction(() => onNavigateModule('eq')) },

@@ -18,7 +18,6 @@ import { liveAudioEngine } from './audio/liveAudioEngine.ts';
 import { TopBar } from './components/TopBar.tsx';
 import { ConsoleBottomBar } from './components/ConsoleBottomBar.tsx';
 import { SignalFlowPipelineBar } from './components/SignalFlowPipelineBar.tsx';
-import { SignalFlowCanvas } from './components/SignalFlowCanvas.tsx';
 import { StageMixingConsole } from './components/StageMixingConsole.tsx';
 import { StageMainDspRack } from './components/StageMainDspRack.tsx';
 import { StageOutputEqRack } from './components/StageOutputEqRack.tsx';
@@ -77,13 +76,9 @@ export default function App() {
   // (invalid/rotated token, revoked session) — swaps in the pairing gate.
   const [companionFatalError, setCompanionFatalError] = useState<string | null>(null);
 
-  const [activeModule, setActiveModule] = useState<ModuleId>('flow');
+  const [activeModule, setActiveModule] = useState<ModuleId>('mixing');
   const [selectedChannelId, setSelectedChannelId] = useState<string>('ch-1');
   const [selectedOutputZoneId, setSelectedOutputZoneId] = useState<string>('zone-front-main');
-  const handleJumpToStage = useCallback((stage: ModuleId, outputZoneId?: string) => {
-    if (outputZoneId) setSelectedOutputZoneId(outputZoneId);
-    setActiveModule(stage);
-  }, []);
   const [consoleLocked, setConsoleLocked] = useState<boolean>(false);
   const [appVersion, setAppVersion] = useState<string>(APP_VERSION);
   const [showAboutModal, setShowAboutModal] = useState(false);
@@ -1041,25 +1036,7 @@ export default function App() {
               </div>
             ))}
 
-          {activeModule === 'flow' ? (
-            <SignalFlowCanvas
-              channels={session.channels}
-              dsp={session.dsp}
-              zones={session.zones}
-              outputDevices={hardware.outputDevices}
-              outputJackEndpoints={hardware.outputJackEndpoints}
-              telemetry={audio.telemetry}
-              outputRailTelemetry={audio.outputRailTelemetry}
-              engineRunning={audio.engineRunning}
-              onJumpToStage={handleJumpToStage}
-              onUpdateZone={(id, patch) => {
-                if (!consoleLocked) session.handleUpdateZone(id, patch);
-              }}
-              onAddZone={(name, role) => {
-                if (!consoleLocked) session.handleAddZone(name, role);
-              }}
-            />
-          ) : activeModule === 'mixing' ? (
+          {activeModule === 'mixing' ? (
             <StageMixingConsole
               channels={session.channels}
               inputDevices={hardware.inputDevices}
@@ -1148,10 +1125,10 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveModule('flow')}
+                  onClick={() => setActiveModule('mixing')}
                   className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-mono text-[10.5px] font-bold cursor-pointer"
                 >
-                  ◈ Back to Signal Flow Map
+                  ← Back to Mixing Console
                 </button>
               </div>
               <TraceableOutputPatchbay
@@ -1192,10 +1169,10 @@ export default function App() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setActiveModule('flow')}
+                  onClick={() => setActiveModule('mixing')}
                   className="px-2.5 py-1 rounded bg-sky-600/25 border border-sky-400/50 text-sky-200 hover:bg-sky-600 hover:text-white font-bold cursor-pointer"
                 >
-                  ← Return to 7-Stage Signal Flow
+                  ← Back to Mixing Console
                 </button>
               </div>
               <div className="flex-1 min-h-0 overflow-y-auto p-3.5">

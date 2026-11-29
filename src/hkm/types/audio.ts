@@ -11,7 +11,6 @@ export type DriverBackend =
 export type OperatingMode = 'simple' | 'professional';
 
 export type ModuleId =
-  | 'flow'
   | 'mixing'
   | 'dsp'
   | 'eq'

@@ -5,7 +5,6 @@ import {
   Activity,
   Cpu,
   GitBranch,
-  LayoutGrid,
   Sliders,
   Speaker,
   Zap,
@@ -104,20 +103,6 @@ export const SignalFlowPipelineBar: React.FC<SignalFlowPipelineBarProps> = ({
       aria-label="6-Stage Real-World Audio Signal Flow Navigation"
       className="shrink-0 px-2.5 py-1.5 bg-[#060A12] border-t border-[#1D2B40] flex items-center gap-1.5 overflow-x-auto"
     >
-      {/* Master Signal Flow Home Blueprint */}
-      <button
-        type="button"
-        onClick={() => onSelectModule('flow')}
-        className={`shrink-0 flex items-center gap-1.5 px-3 py-2 rounded-md border font-mono text-[10.5px] font-bold uppercase tracking-wider cursor-pointer transition-all ${
-          activeModule === 'flow'
-            ? 'border-sky-400 bg-sky-600/30 text-white shadow-[0_0_14px_rgba(56,189,248,0.35)]'
-            : 'border-[#22324A] bg-[#0B1220] text-slate-300 hover:border-sky-500/50 hover:text-white'
-        }`}
-      >
-        <LayoutGrid className="w-3.5 h-3.5 text-sky-400" />
-        <span>Signal Flow</span>
-      </button>
-
       {/* 6-Stage Interlocking Chevron Rail */}
       <div className="flex-1 min-w-0 grid grid-cols-6 gap-1">
         {PIPELINE_STAGES.map((stage, idx) => {
