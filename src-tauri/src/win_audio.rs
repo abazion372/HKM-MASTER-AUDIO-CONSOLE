@@ -364,7 +364,8 @@ impl StreamConverter {
         match (self.is_float, self.bits) {
             (true, 32) => {
                 if raw.len() >= 4 {
-                    f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                    let v = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    if v.is_finite() { v.clamp(-16.0, 16.0) } else { 0.0 }
                 } else {
                     0.0
                 }
@@ -1165,6 +1166,171 @@ pub fn query_endpoint_mix_channels(endpoint_id: &str) -> Result<u16, String> {
     Ok(info.channels.max(2))
 }
 
+/// Keeps Windows from entering Modern Standby / idle sleep while the live audio
+/// console is running during a church service. Cleared cleanly on shutdown.
+#[cfg(windows)]
+pub fn set_system_awake(keep_awake: bool) {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if keep_awake {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_system_awake(_keep_awake: bool) {}
+
+#[cfg(windows)]
+fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
+    let mut elapsed = 0u64;
+    while elapsed < total_ms {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let step = (total_ms - elapsed).min(50);
+        thread::sleep(std::time::Duration::from_millis(step));
+        elapsed += step;
+    }
+}
+
+#[cfg(windows)]
+enum CapturePumpExit {
+    Stopped,
+    Interrupted(String),
+}
+
+#[cfg(windows)]
+fn capture_pump_session(
+    target_pid: Option<u32>,
+    stop: &AtomicBool,
+    channel: &Channel<Response>,
+) -> CapturePumpExit {
+    // Global desktop audio = process-EXCLUSION loopback (no self-feedback).
+    // Per-app streams = process-INCLUSION loopback for the target PID.
+    let audio_client = match sys::activate_process_loopback_client(target_pid) {
+        Ok(c) => c,
+        Err(e) => return CapturePumpExit::Interrupted(e),
+    };
+
+    // Use the loopback mix format, then convert to the 48 kHz f32 wire format.
+    let mix_format: *mut sys::WaveFormatT = match unsafe { audio_client.GetMixFormat() } {
+        Ok(f) if !f.is_null() => f,
+        Ok(_) => return CapturePumpExit::Interrupted("GetMixFormat returned no format.".to_string()),
+        Err(e) => return CapturePumpExit::Interrupted(format!("GetMixFormat failed: {}", e)),
+    };
+    let info = sys::parse_wave_format(unsafe { &*mix_format });
+
+    // NOTE: process-loopback clients must Initialize with ZERO buffer duration and
+    // must NOT set AUDCLNT_STREAMFLAGS_LOOPBACK (the activation params select loopback).
+    let init = unsafe {
+        audio_client.Initialize(
+            sys::share_mode_shared(),
+            sys::zero_stream_flags(),
+            0,
+            0,
+            mix_format,
+            None,
+        )
+    };
+    sys::free_wave_format(mix_format);
+    if let Err(e) = init {
+        return CapturePumpExit::Interrupted(format!("IAudioClient Initialize failed: {}", e));
+    }
+
+    let capture_client: sys::CaptureClientT = match unsafe { audio_client.GetService() } {
+        Ok(c) => c,
+        Err(e) => return CapturePumpExit::Interrupted(format!("GetService(IAudioCaptureClient) failed: {}", e)),
+    };
+
+    if let Err(e) = unsafe { audio_client.Start() } {
+        return CapturePumpExit::Interrupted(format!("IAudioClient Start failed: {}", e));
+    }
+
+    let mut converter = StreamConverter::new();
+    converter.configure(&info);
+
+    let exit = loop {
+        if stop.load(Ordering::Relaxed) {
+            break CapturePumpExit::Stopped;
+        }
+
+        let mut next_frames: u32 = match unsafe { capture_client.GetNextPacketSize() } {
+            Ok(n) => n,
+            Err(e) => {
+                break CapturePumpExit::Interrupted(format!("WASAPI capture endpoint invalidated: {}", e));
+            }
+        };
+        let mut interrupted: Option<String> = None;
+        while next_frames > 0 {
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut frames: u32 = 0;
+            let mut flags = sys::zero_buffer_flags();
+            let mut timestamp: u64 = 0;
+            let mut qpc_position: u64 = 0;
+            let got = unsafe {
+                capture_client.GetBuffer(
+                    &mut data,
+                    &mut frames,
+                    &mut flags,
+                    Some(&mut timestamp),
+                    Some(&mut qpc_position),
+                )
+            };
+            if let Err(e) = got {
+                interrupted = Some(format!("WASAPI GetBuffer interrupted: {}", e));
+                break;
+            }
+
+            let silent = (flags & sys::flag_silent_mask()) != 0;
+            let bytes = if silent {
+                converter.silence(frames)
+            } else if !data.is_null() {
+                let len =
+                    frames as usize * info.channels as usize * (info.bits / 8).max(1) as usize;
+                // SAFETY: GetBuffer guarantees `frames` valid frames at `data`.
+                let slice = unsafe { std::slice::from_raw_parts(data, len) };
+                converter.convert(slice, frames)
+            } else {
+                converter.silence(frames)
+            };
+
+            let _ = unsafe { capture_client.ReleaseBuffer(frames) };
+
+            if !bytes.is_empty() && channel.send(Response::new(bytes)).is_err() {
+                // Frontend dropped the channel — stop this stream cleanly.
+                let _ = unsafe { audio_client.Stop() };
+                return CapturePumpExit::Stopped;
+            }
+
+            next_frames = match unsafe { capture_client.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(e) => {
+                    interrupted = Some(format!("WASAPI packet query failed: {}", e));
+                    break;
+                }
+            };
+        }
+        if let Some(reason) = interrupted {
+            break CapturePumpExit::Interrupted(reason);
+        }
+
+        // Poll at 2 ms: process-loopback packets land every ~10 ms, and an
+        // 8 ms sleep added up to 8 ms of jittered latency to EVERY captured
+        // chunk before it even reached the console.
+        thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let _ = unsafe { audio_client.Stop() };
+    exit
+}
+
 fn capture_pump(
     stream_key: &str,
     target_pid: Option<u32>,
@@ -1173,105 +1339,32 @@ fn capture_pump(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let _ = stream_key;
         sys::init_com_mta()?;
 
-        // Global desktop audio = process-EXCLUSION loopback (no self-feedback).
-        // Per-app streams = process-INCLUSION loopback for the target PID.
-        let audio_client = sys::activate_process_loopback_client(target_pid)?;
-
-        // Use the loopback mix format, then convert to the 48 kHz f32 wire format.
-        let mix_format: *mut sys::WaveFormatT = unsafe { audio_client.GetMixFormat() }
-            .map_err(|e| format!("GetMixFormat failed: {}", e))?;
-        if mix_format.is_null() {
-            return Err("GetMixFormat returned no format.".to_string());
-        }
-        let info = sys::parse_wave_format(unsafe { &*mix_format });
-
-        // NOTE: process-loopback clients must Initialize with ZERO buffer duration and
-        // must NOT set AUDCLNT_STREAMFLAGS_LOOPBACK (the activation params select loopback).
-        let init = unsafe {
-            audio_client.Initialize(
-                sys::share_mode_shared(),
-                sys::zero_stream_flags(),
-                0,
-                0,
-                mix_format,
-                None,
-            )
-        };
-        sys::free_wave_format(mix_format);
-        init.map_err(|e| format!("IAudioClient Initialize failed: {}", e))?;
-
-        let capture_client: sys::CaptureClientT = unsafe { audio_client.GetService() }
-            .map_err(|e| format!("GetService(IAudioCaptureClient) failed: {}", e))?;
-
-        unsafe { audio_client.Start() }.map_err(|e| format!("IAudioClient Start failed: {}", e))?;
-
-        let mut converter = StreamConverter::new();
-        converter.configure(&info);
-
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let mut next_frames: u32 = match unsafe { capture_client.GetNextPacketSize() } {
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            while next_frames > 0 {
-                let mut data: *mut u8 = std::ptr::null_mut();
-                let mut frames: u32 = 0;
-                let mut flags = sys::zero_buffer_flags();
-                let mut timestamp: u64 = 0;
-                let mut qpc_position: u64 = 0;
-                let got = unsafe {
-                    capture_client.GetBuffer(
-                        &mut data,
-                        &mut frames,
-                        &mut flags,
-                        Some(&mut timestamp),
-                        Some(&mut qpc_position),
-                    )
-                };
-                if got.is_err() {
-                    break;
+        // Self-healing live-service loop: if Windows invalidates the WASAPI endpoint
+        // mid-service (default output switch, HDMI wake, USB plug/unplug, sample-rate reset),
+        // reactivate automatically on the same IPC Channel with zero app restart required.
+        let mut backoff_ms: u64 = 250;
+        while !stop.load(Ordering::Relaxed) {
+            let started_at = std::time::Instant::now();
+            match capture_pump_session(target_pid, stop, &channel) {
+                CapturePumpExit::Stopped => break,
+                CapturePumpExit::Interrupted(reason) => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if started_at.elapsed() >= std::time::Duration::from_secs(3) {
+                        backoff_ms = 250;
+                    }
+                    eprintln!(
+                        "[hkm-audio] capture stream '{}' interrupted ({}); auto-reconnecting in {}ms",
+                        stream_key, reason, backoff_ms
+                    );
+                    sleep_interruptible(stop, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(1000);
                 }
-
-                let silent = (flags & sys::flag_silent_mask()) != 0;
-                let bytes = if silent {
-                    converter.silence(frames)
-                } else if !data.is_null() {
-                    let len =
-                        frames as usize * info.channels as usize * (info.bits / 8).max(1) as usize;
-                    // SAFETY: GetBuffer guarantees `frames` valid frames at `data`.
-                    let slice = unsafe { std::slice::from_raw_parts(data, len) };
-                    converter.convert(slice, frames)
-                } else {
-                    converter.silence(frames)
-                };
-
-                let _ = unsafe { capture_client.ReleaseBuffer(frames) };
-
-                if !bytes.is_empty() && channel.send(Response::new(bytes)).is_err() {
-                    // Frontend dropped the channel — stop this stream cleanly.
-                    let _ = unsafe { audio_client.Stop() };
-                    return Ok(());
-                }
-
-                next_frames = match unsafe { capture_client.GetNextPacketSize() } {
-                    Ok(n) => n,
-                    Err(_) => break,
-                };
             }
-
-            // Poll at 2 ms: process-loopback packets land every ~10 ms, and an
-            // 8 ms sleep added up to 8 ms of jittered latency to EVERY captured
-            // chunk before it even reached the console.
-            thread::sleep(std::time::Duration::from_millis(2));
         }
-        let _ = unsafe { audio_client.Stop() };
         Ok(())
     }
     #[cfg(not(windows))]
@@ -1293,10 +1386,85 @@ fn raw_output_pump(
     exclusive: bool,
     status: std::sync::Arc<Mutex<Option<String>>>,
 ) -> Result<(), String> {
-    if exclusive {
-        raw_output_pump_exclusive(stop, queue, endpoint_id, channels, status)
-    } else {
-        raw_output_pump_shared(stop, queue, endpoint_id, channels, status)
+    #[cfg(windows)]
+    {
+        // Self-healing outer reconnect loop: if the render endpoint is invalidated mid-service
+        // (hot-unplug, HDMI/display sleep-wake, sample-rate reset), automatically reopen on the
+        // target endpoint (or fall back to the default physical speaker / shared mode) instead
+        // of killing the output thread permanently.
+        let mut use_exclusive = exclusive;
+        let mut backoff_ms: u64 = 250;
+        let mut last_err: Option<String> = None;
+        while !stop.load(Ordering::Relaxed) {
+            let started_at = std::time::Instant::now();
+            let result = if use_exclusive {
+                raw_output_pump_exclusive(stop, &queue, endpoint_id.clone(), channels, status.clone())
+            } else {
+                raw_output_pump_shared(stop, &queue, endpoint_id.clone(), channels, status.clone())
+            };
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match result {
+                Ok(true) => break, // clean shutdown
+                Ok(false) => {
+                    // Endpoint invalidated mid-stream — reconnect seamlessly
+                    if started_at.elapsed() >= std::time::Duration::from_secs(3) {
+                        backoff_ms = 250;
+                    }
+                    eprintln!(
+                        "[hkm-audio] raw output endpoint invalidated; auto-reconnecting in {}ms",
+                        backoff_ms
+                    );
+                    if let Ok(mut s) = status.lock() {
+                        *s = Some("reconnecting audio output…".to_string());
+                    }
+                    while queue.try_recv().is_ok() {}
+                    sleep_interruptible(stop, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(1000);
+                }
+                Err(err) => {
+                    if use_exclusive {
+                        // Fail open to shared mode rather than leaving a live service silent
+                        eprintln!(
+                            "[hkm-audio] exclusive WASAPI failed ({}); failing over to shared low-latency output",
+                            err
+                        );
+                        use_exclusive = false;
+                        backoff_ms = 200;
+                        while queue.try_recv().is_ok() {}
+                        sleep_interruptible(stop, 200);
+                        continue;
+                    }
+                    last_err = Some(err.clone());
+                    eprintln!(
+                        "[hkm-audio] shared raw output interrupted ({}); retrying in {}ms",
+                        err, backoff_ms
+                    );
+                    if let Ok(mut s) = status.lock() {
+                        *s = Some(format!("reconnecting: {}", err));
+                    }
+                    while queue.try_recv().is_ok() {}
+                    sleep_interruptible(stop, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(1500);
+                }
+            }
+        }
+        if let Ok(mut s) = status.lock() {
+            *s = None;
+        }
+        if stop.load(Ordering::Relaxed) {
+            Ok(())
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (stop, queue, endpoint_id, channels, exclusive, status);
+        Err("Raw WASAPI output requires Windows.".to_string())
     }
 }
 
@@ -1408,11 +1576,11 @@ fn initialize_exclusive_stream(
 #[cfg(windows)]
 fn raw_output_pump_exclusive(
     stop: &AtomicBool,
-    queue: mpsc::Receiver<Vec<u8>>,
+    queue: &mpsc::Receiver<Vec<u8>>,
     endpoint_id: Option<String>,
     channels: u16,
     status: std::sync::Arc<Mutex<Option<String>>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     sys::init_com_mta()?;
 
     // Negotiate the exclusive format with a period/format ladder: 5 ms f32
@@ -1491,8 +1659,10 @@ fn raw_output_pump_exclusive(
 
     let mut pending: Vec<u8> = Vec::new();
     let mut converted: Vec<u8> = Vec::with_capacity(buffer_frames as usize * frame_bytes);
+    let mut clean_stop = false;
     loop {
         if stop.load(Ordering::Relaxed) {
+            clean_stop = true;
             break;
         }
         // Wake on the audio period; a 200 ms timeout keeps the stop flag
@@ -1518,7 +1688,7 @@ fn raw_output_pump_exclusive(
 
         let ptr = match unsafe { render_client.GetBuffer(buffer_frames) } {
             Ok(p) => p,
-            Err(_) => break, // endpoint lost
+            Err(_) => break, // endpoint lost — outer reconnect loop will reopen
         };
         if ptr.is_null() {
             continue;
@@ -1552,7 +1722,8 @@ fn raw_output_pump_exclusive(
                         pending[src_idx + 3],
                     ]);
                     src_idx += 4;
-                    let scaled = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    let safe = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+                    let scaled = (safe * 32767.0) as i16;
                     converted.extend_from_slice(&scaled.to_le_bytes());
                 } else {
                     converted.extend_from_slice(&0i16.to_le_bytes());
@@ -1568,31 +1739,33 @@ fn raw_output_pump_exclusive(
 
     let _ = unsafe { audio_client.Stop() };
     let _ = unsafe { CloseHandle(event) };
-    if let Ok(mut s) = status.lock() {
-        *s = None;
+    if clean_stop {
+        if let Ok(mut s) = status.lock() {
+            *s = None;
+        }
     }
-    Ok(())
+    Ok(clean_stop)
 }
 
 #[cfg(not(windows))]
 fn raw_output_pump_exclusive(
     stop: &AtomicBool,
-    queue: mpsc::Receiver<Vec<u8>>,
+    queue: &mpsc::Receiver<Vec<u8>>,
     endpoint_id: Option<String>,
     channels: u16,
     status: std::sync::Arc<Mutex<Option<String>>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let _ = (stop, queue, endpoint_id, channels, status);
     Err("Exclusive WASAPI output requires Windows.".to_string())
 }
 
 fn raw_output_pump_shared(
     stop: &AtomicBool,
-    queue: mpsc::Receiver<Vec<u8>>,
+    queue: &mpsc::Receiver<Vec<u8>>,
     endpoint_id: Option<String>,
     channels: u16,
     status: std::sync::Arc<Mutex<Option<String>>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     #[cfg(windows)]
     {
         sys::init_com_mta()?;
@@ -1662,8 +1835,10 @@ fn raw_output_pump_shared(
         let mut target_frames: u32 = initial_target_frames;
         let mut started = false;
         let mut pending: Vec<u8> = Vec::new();
+        let mut clean_stop = false;
         loop {
             if stop.load(Ordering::Relaxed) {
+                clean_stop = true;
                 break;
             }
             while let Ok(block) = queue.try_recv() {
@@ -1682,7 +1857,7 @@ fn raw_output_pump_shared(
 
             let padding: u32 = match unsafe { audio_client.GetCurrentPadding() } {
                 Ok(p) => p,
-                Err(_) => break,
+                Err(_) => break, // endpoint lost — outer reconnect loop will reopen
             };
             if started && padding == 0 && pending.is_empty() {
                 // Underrun: grow the target (never above half the buffer) so the
@@ -1716,10 +1891,12 @@ fn raw_output_pump_shared(
             thread::sleep(std::time::Duration::from_millis(2));
         }
         let _ = unsafe { audio_client.Stop() };
-        if let Ok(mut s) = status.lock() {
-            *s = None;
+        if clean_stop {
+            if let Ok(mut s) = status.lock() {
+                *s = None;
+            }
         }
-        Ok(())
+        Ok(clean_stop)
     }
     #[cfg(not(windows))]
     {

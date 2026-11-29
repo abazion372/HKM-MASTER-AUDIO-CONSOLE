@@ -111,6 +111,7 @@ export class OutputRouter {
   private preferredOutputDeviceId: string | undefined = undefined;
   private preferredStreamOutputDeviceId: string | undefined = undefined;
   private onOutputFallbackCb: ((staleDeviceId: string, reason: string) => void) | null = null;
+  private onRawTapFaultCb: ((reason: string) => void) | null = null;
 
   // Desktop Audio Bridge safety tracking
   private bridgeState: SystemAudioBridgeState = { ...INITIAL_DESKTOP_BRIDGE_STATE };
@@ -126,6 +127,116 @@ export class OutputRouter {
 
   public setOnOutputFallback(cb: ((staleDeviceId: string, reason: string) => void) | null): void {
     this.onOutputFallbackCb = cb;
+  }
+
+  public setOnRawTapFault(cb: ((reason: string) => void) | null): void {
+    this.onRawTapFaultCb = cb;
+  }
+
+  /**
+   * Detaches all AudioNodes belonging to a dying/rebuilt AudioContext while preserving
+   * every routing preference (`monitorAudible`, `preferredOutputDeviceId`, `lastZones`, etc.)
+   * so `attachGraph(newCtx, newPostAnalyser)` seamlessly restores audio with zero user action.
+   */
+  public detachGraph(): void {
+    this.teardownRawTap();
+    this.teardownJackGraph();
+    this.teardownAuxZoneSinks();
+    this.teardownVirtualMonitorRails();
+    try {
+      this.paRailChain?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.monitorGain?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.streamOutputGain?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.streamMediaDest?.disconnect();
+    } catch {
+      // ignore
+    }
+    if (this.streamAudioEl) {
+      try {
+        this.streamAudioEl.pause();
+        this.streamAudioEl.srcObject = null;
+      } catch {
+        // ignore
+      }
+    }
+    this.paRailChain = null;
+    this.monitorGain = null;
+    this.streamOutputGain = null;
+    this.streamMediaDest = null;
+    this.postAnalyser = null;
+    this.ctx = null;
+  }
+
+  /**
+   * Periodic health pass called by the LiveAudioEngine watchdog:
+   *  - Resumes any aux zone or stream HTMLAudioElement paused by OS sleep/device events.
+   *  - Detects if the selected primary output device vanished and fails over to a real
+   *    physical speaker (or System Default) so speaker output never stays silently dead.
+   */
+  public async ensureOutputsHealthy(liveOutputDevices?: MediaDeviceInfo[]): Promise<string | null> {
+    if (!this.ctx) return null;
+
+    if (this.monitorAudible && !this.emergencyMuted) {
+      for (const sink of this.auxZoneSinks.values()) {
+        if (sink.audioEl.paused) {
+          void sink.audioEl.play().catch(() => {});
+        }
+      }
+    }
+
+    if (
+      this.preferredStreamOutputDeviceId &&
+      !this.emergencyMuted &&
+      this.streamAudioEl &&
+      this.streamAudioEl.paused &&
+      this.streamMediaDest
+    ) {
+      if (!this.streamAudioEl.srcObject) {
+        this.streamAudioEl.srcObject = this.streamMediaDest.stream;
+      }
+      void this.streamAudioEl.play().catch(() => {});
+    }
+
+    if (
+      liveOutputDevices &&
+      liveOutputDevices.length > 0 &&
+      this.preferredOutputDeviceId &&
+      this.preferredOutputDeviceId !== SIM_PIE_8OUT_DEVICE_ID
+    ) {
+      const stillPresent = liveOutputDevices.some((d) => d.deviceId === this.preferredOutputDeviceId);
+      if (!stillPresent) {
+        const vanishedId = this.preferredOutputDeviceId;
+        const fallbackPhysical = liveOutputDevices.find(
+          (d) =>
+            d.deviceId &&
+            d.deviceId !== 'default' &&
+            d.deviceId !== 'communications' &&
+            !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(d.label || '')
+        );
+        const targetId = fallbackPhysical?.deviceId || '';
+        await this.setOutputDevice(targetId, { allowFallbackToDefault: true });
+        const targetLabel = fallbackPhysical?.label || 'System Default Output';
+        this.onOutputFallbackCb?.(
+          vanishedId,
+          `Output device disconnected mid-service; automatically failed over to ${targetLabel}.`
+        );
+        return `Output device disconnected; failed over to ${targetLabel}`;
+      }
+    }
+
+    return null;
   }
 
   /** Register probed or native WASAPI channel counts per output device ID. */
@@ -1193,6 +1304,13 @@ export class OutputRouter {
         if (ev.data instanceof ArrayBuffer && !this.emergencyMuted && this.monitorAudible) {
           void pushRawOutputPcm(ev.data);
         }
+      };
+      tapNode.onprocessorerror = () => {
+        console.warn('[HKM Audio] RAW output tap worklet faulted; failing over to standard WebAudio PA output.');
+        this.rawOutputActive = false;
+        this.teardownRawTap();
+        void stopRawOutput();
+        this.onRawTapFaultCb?.('RAW output worklet faulted; switched back to WebAudio speaker output');
       };
 
       // Feed choice: a discrete jack graph (≥4 channels, real sink) hands its

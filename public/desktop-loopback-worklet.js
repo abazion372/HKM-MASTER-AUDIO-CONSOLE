@@ -51,8 +51,10 @@ class DesktopLoopbackProcessor extends AudioWorkletProcessor {
         this.fracPhase = 0;
       }
       for (let i = 0; i < frameCount; i++) {
-        this.ringL[this.writePos] = f32[i * 2];
-        this.ringR[this.writePos] = f32[i * 2 + 1];
+        const sl = f32[i * 2];
+        const sr = f32[i * 2 + 1];
+        this.ringL[this.writePos] = Number.isFinite(sl) ? (sl > 16 ? 16 : sl < -16 ? -16 : sl) : 0;
+        this.ringR[this.writePos] = Number.isFinite(sr) ? (sr > 16 ? 16 : sr < -16 ? -16 : sr) : 0;
         this.writePos = (this.writePos + 1) % this.ringFrames;
       }
       this.bufferedFrames = Math.min(this.ringFrames, this.bufferedFrames + frameCount);
@@ -91,6 +93,10 @@ class DesktopLoopbackProcessor extends AudioWorkletProcessor {
     const outL = out[0];
     const outR = out[1] ?? out[0];
     const framesNeeded = outL.length;
+
+    if (!Number.isFinite(this.lastL)) this.lastL = 0;
+    if (!Number.isFinite(this.lastR)) this.lastR = 0;
+    if (!Number.isFinite(this.fracPhase) || this.fracPhase < 0) this.fracPhase = 0;
 
     if (
       !this.prebuffered &&

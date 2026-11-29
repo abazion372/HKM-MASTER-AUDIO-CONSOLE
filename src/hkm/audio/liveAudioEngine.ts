@@ -32,6 +32,12 @@ export type {
   SystemAudioCaptureMethod,
 };
 
+export interface AudioRecoveryEvent {
+  reason: string;
+  recoveryCount: number;
+  timestamp: number;
+}
+
 /**
  * Clean Modular Real-Time Web Audio Engine Orchestrator:
  *
@@ -50,6 +56,10 @@ export type {
  *   [OutputRouter]            [TelemetryAnalyzer]
  *   (PA MON + Stream + RAW     (50ms Fast Meters +
  *    + Self-Loopback Firewall)  Adaptive DSP Protection)
+ *
+ * Includes a Live-Service Self-Healing Watchdog: monitors AudioContext state & hardware clock
+ * progress, NaN/Infinity DSP poisoning, MediaStreamTrack disconnects, and output sink unplugs,
+ * automatically recovering audio in-place without requiring an application restart.
  */
 class LiveAudioEngine {
   private ctx: AudioContext | null = null;
@@ -58,6 +68,23 @@ class LiveAudioEngine {
   private lastChannels: InputChannel[] = [];
   private lastDsp: DspConfig | null = null;
   private onSourceEndedCb: (() => void) | null = null;
+
+  // Live-service self-healing watchdog state
+  private watchdogWorker: Worker | null = null;
+  private watchdogWorkerUrl: string | null = null;
+  private watchdogFallbackTimer: number | null = null;
+  private watchdogWorkerConfirmed = false;
+  private lastCtxTime = -1;
+  private stalledTicks = 0;
+  private suspendedTicks = 0;
+  private recovering = false;
+  private lastRecoveryTs = 0;
+  private recoveryCount = 0;
+  private recoveryListeners = new Set<(event: AudioRecoveryEvent) => void>();
+  private deviceChangeDebounceTimer: number | null = null;
+  private streamFaultDebounceTimer: number | null = null;
+  private boundOnVisibilityChange: (() => void) | null = null;
+  private boundOnDeviceChange: (() => void) | null = null;
 
   private readonly stripBank = new ChannelStripBank();
   private readonly dspGraph = new MasterDspGraph();
@@ -70,6 +97,448 @@ class LiveAudioEngine {
       this.stop();
       this.onSourceEndedCb?.();
     });
+    this.sourceCapture.setOnStreamFault((reason) => {
+      if (!this.isRunning) return;
+      if (this.streamFaultDebounceTimer !== null) {
+        window.clearTimeout(this.streamFaultDebounceTimer);
+      }
+      // Small debounce so Windows USB/WASAPI reset settles before re-acquiring the live track
+      this.streamFaultDebounceTimer = window.setTimeout(() => {
+        this.streamFaultDebounceTimer = null;
+        void this.handleStreamFault(reason);
+      }, 350);
+    });
+    this.outputRouter.setOnRawTapFault((reason) => {
+      this.syncOutputsAndSafety();
+      this.emitRecovery(reason);
+    });
+  }
+
+  public subscribeRecovery(cb: (event: AudioRecoveryEvent) => void): () => void {
+    this.recoveryListeners.add(cb);
+    return () => {
+      this.recoveryListeners.delete(cb);
+    };
+  }
+
+  public getRecoveryCount(): number {
+    return this.recoveryCount;
+  }
+
+  private emitRecovery(reason: string): void {
+    this.recoveryCount += 1;
+    const evt: AudioRecoveryEvent = {
+      reason,
+      recoveryCount: this.recoveryCount,
+      timestamp: Date.now(),
+    };
+    for (const cb of this.recoveryListeners) {
+      try {
+        cb(evt);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  private createAndAttachAudioContext(): AudioContext {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    let ctx: AudioContext;
+    try {
+      // 'interactive' = smallest allowed hardware buffer (~10 ms). 'balanced'
+      // silently adds 20-50 ms of graph latency which audibly delays the
+      // whole console against the original input.
+      ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: 48000 });
+    } catch {
+      ctx = new AudioCtx({ latencyHint: 'interactive' });
+    }
+
+    ctx.onstatechange = () => {
+      if (!this.isRunning || this.ctx !== ctx || this.recovering) return;
+      const state = ctx.state as string;
+      if (state === 'suspended' || state === 'interrupted') {
+        console.warn(`[HKM Audio] AudioContext entered '${state}' mid-service; auto-resuming.`);
+        void ctx.resume().catch(() => {
+          void this.recoverAudioGraph(`AudioContext failed to resume from ${state}`);
+        });
+      } else if (state === 'closed') {
+        void this.recoverAudioGraph('AudioContext closed unexpectedly');
+      }
+    };
+
+    this.ctx = ctx;
+    this.dspGraph.build(ctx);
+    this.stripBank.attachContext(ctx, this.dspGraph.busMixSum);
+    this.outputRouter.attachGraph(ctx, this.dspGraph.postAnalyser);
+    this.analyzer.initBuffers(this.dspGraph, ctx.sampleRate);
+    this.lastCtxTime = -1;
+    this.stalledTicks = 0;
+    this.suspendedTicks = 0;
+    return ctx;
+  }
+
+  private startWatchdog(): void {
+    if (typeof window === 'undefined') return;
+    this.stopWatchdog();
+
+    this.lastCtxTime = this.ctx ? this.ctx.currentTime : -1;
+    this.stalledTicks = 0;
+    this.suspendedTicks = 0;
+    this.watchdogWorkerConfirmed = false;
+
+    // Use a lightweight Blob Web Worker so the 1s heartbeat is NOT suspended by Chromium's
+    // background tab timer throttling when the console is minimized behind ProPresenter/OBS.
+    try {
+      if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+        const blob = new Blob(
+          ['setInterval(function(){ postMessage(1); }, 1000);'],
+          { type: 'application/javascript' }
+        );
+        const url = URL.createObjectURL(blob);
+        const worker = new Worker(url);
+        worker.onmessage = () => {
+          this.watchdogWorkerConfirmed = true;
+          void this.runWatchdogTick();
+        };
+        worker.onerror = () => {
+          this.ensureFallbackWatchdogTimer();
+        };
+        this.watchdogWorker = worker;
+        this.watchdogWorkerUrl = url;
+      }
+    } catch {
+      // CSP or environment blocked Blob Worker — fallback timer below handles it cleanly.
+    }
+
+    // Safety fallback: if the worker doesn't tick within 1.8s (e.g. blocked by CSP),
+    // automatically engage window.setInterval so the watchdog always runs.
+    window.setTimeout(() => {
+      if (this.isRunning && !this.watchdogWorkerConfirmed && this.watchdogFallbackTimer === null) {
+        this.ensureFallbackWatchdogTimer();
+      }
+    }, 1800);
+
+    // Visibility listener: fail-open dynamic gates immediately when minimized/hidden,
+    // and kick an instant health check + AudioContext resume when brought back to foreground.
+    if (typeof document !== 'undefined' && !this.boundOnVisibilityChange) {
+      this.boundOnVisibilityChange = () => {
+        if (!this.isRunning) return;
+        if (document.hidden) {
+          this.analyzer.releaseDynamicGatesFailOpen(this.dspGraph, this.ctx);
+        } else {
+          if (this.ctx && this.ctx.state !== 'running') {
+            void this.ctx.resume().catch(() => {});
+          }
+          void this.runWatchdogTick();
+        }
+      };
+      document.addEventListener('visibilitychange', this.boundOnVisibilityChange);
+    }
+
+    // Hardware devicechange listener: auto-heal unplugged/reset USB mics & speaker sinks.
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.addEventListener &&
+      !this.boundOnDeviceChange
+    ) {
+      this.boundOnDeviceChange = () => {
+        if (!this.isRunning) return;
+        if (this.deviceChangeDebounceTimer !== null) {
+          window.clearTimeout(this.deviceChangeDebounceTimer);
+        }
+        this.deviceChangeDebounceTimer = window.setTimeout(() => {
+          this.deviceChangeDebounceTimer = null;
+          void this.handleHardwareDeviceChange();
+        }, 450);
+      };
+      navigator.mediaDevices.addEventListener('devicechange', this.boundOnDeviceChange);
+    }
+  }
+
+  private ensureFallbackWatchdogTimer(): void {
+    if (this.watchdogFallbackTimer !== null) return;
+    this.watchdogFallbackTimer = window.setInterval(() => {
+      void this.runWatchdogTick();
+    }, 1000);
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogWorker) {
+      try {
+        this.watchdogWorker.terminate();
+      } catch {
+        // ignore
+      }
+      this.watchdogWorker = null;
+    }
+    if (this.watchdogWorkerUrl) {
+      try {
+        URL.revokeObjectURL(this.watchdogWorkerUrl);
+      } catch {
+        // ignore
+      }
+      this.watchdogWorkerUrl = null;
+    }
+    if (this.watchdogFallbackTimer !== null) {
+      window.clearInterval(this.watchdogFallbackTimer);
+      this.watchdogFallbackTimer = null;
+    }
+    if (this.deviceChangeDebounceTimer !== null) {
+      window.clearTimeout(this.deviceChangeDebounceTimer);
+      this.deviceChangeDebounceTimer = null;
+    }
+    if (this.streamFaultDebounceTimer !== null) {
+      window.clearTimeout(this.streamFaultDebounceTimer);
+      this.streamFaultDebounceTimer = null;
+    }
+    if (this.boundOnVisibilityChange && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.boundOnVisibilityChange);
+      this.boundOnVisibilityChange = null;
+    }
+    if (
+      this.boundOnDeviceChange &&
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.removeEventListener
+    ) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.boundOnDeviceChange);
+      this.boundOnDeviceChange = null;
+    }
+  }
+
+  private async handleStreamFault(reason: string): Promise<void> {
+    if (!this.isRunning || this.recovering || !this.ctx) return;
+    if (this.sourceMode === 'live-mic' && !/worklet/i.test(reason)) {
+      try {
+        const healed = await this.sourceCapture.healDeadStreams(
+          this.ctx,
+          this.isRunning,
+          this.sourceMode,
+          this.lastChannels,
+          this.stripBank
+        );
+        if (healed.length > 0) {
+          this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
+          this.syncOutputsAndSafety();
+          this.emitRecovery(`${reason} — stream re-acquired automatically`);
+          return;
+        }
+      } catch {
+        // escalate to full graph rebuild below
+      }
+    }
+    await this.recoverAudioGraph(reason);
+  }
+
+  private async handleHardwareDeviceChange(): Promise<void> {
+    if (!this.isRunning || this.recovering || !this.ctx) return;
+    try {
+      const liveOutputs = await enumerateAudioOutputs();
+      if (liveOutputs.length > 0) {
+        this.outputRouter.updateOutputDeviceMetadata(liveOutputs);
+      }
+      const failoverReason = await this.outputRouter.ensureOutputsHealthy(liveOutputs);
+      const healedInputs = await this.sourceCapture.healDeadStreams(
+        this.ctx,
+        this.isRunning,
+        this.sourceMode,
+        this.lastChannels,
+        this.stripBank
+      );
+      if (healedInputs.length > 0) {
+        this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
+      }
+      this.syncOutputsAndSafety();
+      if (failoverReason) {
+        this.emitRecovery(failoverReason);
+      } else if (healedInputs.length > 0) {
+        this.emitRecovery('Audio input device reconnected after hardware change');
+      }
+    } catch {
+      // next watchdog tick will retry cleanly
+    }
+  }
+
+  private async runWatchdogTick(): Promise<void> {
+    if (!this.isRunning || this.recovering) return;
+
+    // Keep dynamic gates fail-open whenever window is hidden/minimized
+    if (typeof document !== 'undefined' && document.hidden && this.ctx) {
+      this.analyzer.releaseDynamicGatesFailOpen(this.dspGraph, this.ctx);
+    }
+
+    if (!this.ctx || this.ctx.state === 'closed') {
+      await this.recoverAudioGraph('AudioContext closed or unavailable');
+      return;
+    }
+
+    // 1. Auto-resume suspended/interrupted AudioContext
+    if (this.ctx.state !== 'running') {
+      this.suspendedTicks += 1;
+      try {
+        await this.ctx.resume();
+      } catch {
+        // handled by escalation threshold below
+      }
+      const postState = this.ctx?.state as string | undefined;
+      if (this.ctx && postState !== 'running' && this.suspendedTicks >= 3) {
+        await this.recoverAudioGraph(`AudioContext remained ${postState} for 3s`);
+      }
+      return;
+    }
+    this.suspendedTicks = 0;
+
+    // 2. Detect Chromium/WebView2 hardware audio clock freeze (ctx.state === 'running'
+    //    yet ctx.currentTime stops advancing after a Windows WASAPI endpoint glitch)
+    const nowCtx = this.ctx.currentTime;
+    if (this.lastCtxTime >= 0 && nowCtx <= this.lastCtxTime + 0.0005) {
+      this.stalledTicks += 1;
+      if (this.stalledTicks >= 2) {
+        await this.recoverAudioGraph('Audio hardware clock stalled — rebuilt audio engine');
+        return;
+      }
+    } else {
+      this.stalledTicks = 0;
+    }
+    this.lastCtxTime = nowCtx;
+
+    // 3. Detect NaN/Infinity DSP poisoning before it can latch filters silent
+    if (this.analyzer.hasPoisonedAudioBuffer(this.dspGraph)) {
+      await this.recoverAudioGraph('Detected non-finite DSP sample — rebuilt clean audio graph');
+      return;
+    }
+
+    // 4. Heal any silently ended live MediaStreamTracks
+    try {
+      const healed = await this.sourceCapture.healDeadStreams(
+        this.ctx,
+        this.isRunning,
+        this.sourceMode,
+        this.lastChannels,
+        this.stripBank
+      );
+      if (healed.length > 0) {
+        if (this.sourceMode === 'desktop-audio') {
+          await this.recoverAudioGraph('Desktop audio capture interrupted — reconnecting');
+          return;
+        }
+        this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
+        this.emitRecovery('Re-acquired live audio input stream after hardware glitch');
+      }
+    } catch {
+      // retry automatically on next tick
+    }
+
+    // 5. Ensure speaker output sinks, aux HTMLAudioElements, and monitorGain stay alive
+    const outFailover = await this.outputRouter.ensureOutputsHealthy();
+    this.syncOutputsAndSafety();
+    if (outFailover) {
+      this.emitRecovery(outFailover);
+    }
+  }
+
+  /**
+   * Full in-place zero-restart recovery: closes a stalled/poisoned AudioContext, builds a fresh
+   * AudioContext + DSP graph + channel strips + output router, re-acquires active sources, and
+   * restores all gains/DSP/zone settings seamlessly while keeping the engine running.
+   */
+  public async recoverAudioGraph(reason = 'Manual audio path recovery'): Promise<boolean> {
+    if (!this.isRunning || this.recovering) return false;
+    const now = Date.now();
+    if (now - this.lastRecoveryTs < 1500) return false;
+
+    this.recovering = true;
+    this.lastRecoveryTs = now;
+    console.warn(`[HKM Audio] Starting zero-restart audio recovery: ${reason}`);
+
+    const wasRawOutput = this.outputRouter.isRawOutputActive();
+    const rawEndpointId = this.outputRouter.getRawOutputEndpointId();
+    const rawPrevStatus = this.outputRouter.getRawOutputEngineStatus();
+
+    try {
+      // Browser getDisplayMedia cannot be re-opened without a user gesture; for a clock stall
+      // on display-media we try resume() first and avoid silently destroying the tab stream.
+      if (
+        this.sourceMode === 'desktop-audio' &&
+        this.outputRouter.getDesktopCaptureMethod() === 'display-media' &&
+        this.ctx &&
+        this.ctx.state !== 'closed'
+      ) {
+        await this.ctx.resume().catch(() => {});
+        this.syncOutputsAndSafety();
+        this.stalledTicks = 0;
+        this.suspendedTicks = 0;
+        this.emitRecovery(`${reason} (resumed active tab bridge)`);
+        return true;
+      }
+
+      this.sourceCapture.teardown(this.stripBank);
+      this.outputRouter.detachGraph();
+      this.stripBank.dispose();
+      this.dspGraph.dispose();
+      void stopRawOutput();
+
+      const oldCtx = this.ctx;
+      this.ctx = null;
+      if (oldCtx) {
+        oldCtx.onstatechange = null;
+        await oldCtx.close().catch(() => {});
+      }
+
+      const freshCtx = this.createAndAttachAudioContext();
+
+      // Re-apply output sink with safe fallback to real physical speakers / system default
+      const preferredOut = this.outputRouter.getPreferredOutputDeviceId();
+      if (preferredOut) {
+        await this.outputRouter.setOutputDevice(preferredOut, { allowFallbackToDefault: true });
+      }
+      if (freshCtx.state === 'suspended') {
+        await freshCtx.resume().catch(() => {});
+      }
+
+      this.analyzer.reset();
+
+      const { methodUsed } = await this.sourceCapture.setupSource({
+        ctx: freshCtx,
+        mode: this.sourceMode,
+        channels: this.lastChannels,
+        stripBank: this.stripBank,
+        desktopCaptureMethod: this.outputRouter.getDesktopCaptureMethod(),
+        specializedDesktopDeviceId: this.outputRouter.getSpecializedDesktopDevice().deviceId,
+        specializedDesktopLabel: this.outputRouter.getSpecializedDesktopDevice().label,
+      });
+
+      if (methodUsed) {
+        this.outputRouter.setDesktopCaptureMethod(methodUsed);
+      }
+
+      this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
+      if (this.lastDsp) {
+        this.dspGraph.applyDsp(this.lastDsp);
+        this.stripBank.setDspBypass(this.lastDsp.bypassed === true);
+      }
+      this.syncOutputsAndSafety();
+
+      if (wasRawOutput) {
+        await this.outputRouter.setRawOutputEnabled(true, true, rawEndpointId, {
+          channels: rawPrevStatus.channels,
+          exclusive: rawPrevStatus.exclusive,
+        });
+        this.syncOutputsAndSafety();
+      }
+
+      this.lastCtxTime = freshCtx.currentTime;
+      this.stalledTicks = 0;
+      this.suspendedTicks = 0;
+      this.emitRecovery(reason);
+      return true;
+    } catch (err) {
+      console.warn('[HKM Audio] Auto-recovery attempt failed; watchdog will retry:', err);
+      return false;
+    } finally {
+      this.recovering = false;
+    }
   }
 
   public setOnSourceEnded(cb: (() => void) | null): void {
@@ -138,31 +607,18 @@ class LiveAudioEngine {
       this.lastChannels = channels;
     }
 
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      try {
-        // 'interactive' = smallest allowed hardware buffer (~10 ms). 'balanced'
-        // silently adds 20-50 ms of graph latency which audibly delays the
-        // whole console against the original input.
-        this.ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: 48000 });
-      } catch {
-        this.ctx = new AudioCtx({ latencyHint: 'interactive' });
-      }
-      this.dspGraph.build(this.ctx);
-      this.stripBank.attachContext(this.ctx, this.dspGraph.busMixSum);
-      this.outputRouter.attachGraph(this.ctx, this.dspGraph.postAnalyser);
-      this.analyzer.initBuffers(this.dspGraph, this.ctx.sampleRate);
+    if (!this.ctx || this.ctx.state === 'closed') {
+      this.createAndAttachAudioContext();
     }
 
+    const activeCtx = this.ctx!;
     const preferredOut = this.outputRouter.getPreferredOutputDeviceId();
     if (preferredOut) {
       await this.outputRouter.setOutputDevice(preferredOut, { allowFallbackToDefault: true });
     }
 
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
+    if (activeCtx.state === 'suspended') {
+      await activeCtx.resume();
     }
 
     this.sourceCapture.teardown(this.stripBank);
@@ -174,7 +630,7 @@ class LiveAudioEngine {
 
     try {
       const { methodUsed } = await this.sourceCapture.setupSource({
-        ctx: this.ctx,
+        ctx: activeCtx,
         mode: source,
         channels: this.lastChannels,
         stripBank: this.stripBank,
@@ -202,7 +658,10 @@ class LiveAudioEngine {
         );
         this.syncOutputsAndSafety();
       }
+
+      this.startWatchdog();
     } catch (err) {
+      this.stopWatchdog();
       this.sourceCapture.teardown(this.stripBank);
       this.isRunning = false;
       this.syncOutputsAndSafety();
@@ -211,6 +670,7 @@ class LiveAudioEngine {
   }
 
   public stop(): void {
+    this.stopWatchdog();
     this.sourceCapture.teardown(this.stripBank);
     this.outputRouter.teardownRawTap();
     void stopRawOutput();

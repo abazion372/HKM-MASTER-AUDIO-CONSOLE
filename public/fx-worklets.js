@@ -50,12 +50,19 @@ class FxGateProcessor extends AudioWorkletProcessor {
     const releaseStep = 128 / (this.sampleRate * (parameters.release[0] / 1000));
     const holdSamples = Math.round(0.01 * this.sampleRate); // 10 ms hold
 
+    // Guard internal state against NaN/Infinity poisoning so a transient bad sample
+    // can never latch the noise gate permanently silent mid-service.
+    if (!Number.isFinite(this.env) || this.env < 0) this.env = 0;
+    if (!Number.isFinite(this.gain) || this.gain < 0 || this.gain > 1) this.gain = 1;
+
     // Envelope: abs-max of the block (fast) smoothed 2:1 up/down.
     let blockPeak = 0;
     for (let ch = 0; ch < input.length; ch++) {
       const data = input[ch];
       for (let i = 0; i < n; i++) {
-        const a = data[i] < 0 ? -data[i] : data[i];
+        const s = data[i];
+        if (!Number.isFinite(s)) continue;
+        const a = s < 0 ? -s : s;
         if (a > blockPeak) blockPeak = a;
       }
     }
@@ -82,7 +89,8 @@ class FxGateProcessor extends AudioWorkletProcessor {
       for (let i = 0; i < n; i++) {
         const step = target > this.gain ? attackStep : releaseStep;
         this.gain += Math.sign(target - this.gain) * Math.min(step, Math.abs(target - this.gain));
-        dst[i] = src[i] * this.gain;
+        const s = src[i];
+        dst[i] = Number.isFinite(s) ? s * this.gain : 0;
       }
     }
     return true;
@@ -111,11 +119,12 @@ class FxSubOctaveProcessor extends AudioWorkletProcessor {
       // Reset the shared flip state per channel pass? The divider state is
       // shared across channels on purpose (mono pitch tracking), so compute
       // only from channel 0 and apply the same square to all channels.
-      let flip = this.flip;
-      let prev = this.prevSample;
+      let flip = this.flip === -1 ? -1 : 1;
+      let prev = Number.isFinite(this.prevSample) ? this.prevSample : 0;
       if (ch === 0) {
         for (let i = 0; i < n; i++) {
-          const x = src[i];
+          const raw = src[i];
+          const x = Number.isFinite(raw) ? raw : 0;
           if (prev <= 0 && x > 0) flip = -flip; // rising zero crossing → toggle
           dst[i] = x * flip;
           prev = x;
@@ -123,7 +132,10 @@ class FxSubOctaveProcessor extends AudioWorkletProcessor {
         this.flip = flip;
         this.prevSample = prev;
       } else {
-        for (let i = 0; i < n; i++) dst[i] = src[i] * flip;
+        for (let i = 0; i < n; i++) {
+          const raw = src[i];
+          dst[i] = Number.isFinite(raw) ? raw * flip : 0;
+        }
       }
     }
     return true;

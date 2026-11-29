@@ -49,6 +49,7 @@ export class SourceCaptureManager {
   private activeSuppressLocalPlayback = false;
   private onSourceEndedCb: (() => void) | null = null;
   private onInputsUnlockedCb: (() => void) | null = null;
+  private onStreamFaultCb: ((reason: string) => void) | null = null;
 
   public setOnSourceEnded(cb: (() => void) | null): void {
     this.onSourceEndedCb = cb;
@@ -56,6 +57,27 @@ export class SourceCaptureManager {
 
   public setOnInputsUnlocked(cb: (() => void) | null): void {
     this.onInputsUnlockedCb = cb;
+  }
+
+  public setOnStreamFault(cb: ((reason: string) => void) | null): void {
+    this.onStreamFaultCb = cb;
+  }
+
+  private isMediaStreamAlive(stream: MediaStream | null | undefined): boolean {
+    if (!stream || !stream.active) return false;
+    const tracks = stream.getAudioTracks();
+    return tracks.length > 0 && tracks.some((t) => t.readyState === 'live');
+  }
+
+  private attachTrackRecoveryHandlers(stream: MediaStream, devId: string, label: string): void {
+    for (const track of stream.getAudioTracks()) {
+      track.onended = () => {
+        const entry = this.deviceStreams.get(devId);
+        if (!entry || entry.stream !== stream) return;
+        console.warn(`[HKM Audio] Live input track ended unexpectedly (${label}); triggering auto-recovery.`);
+        this.onStreamFaultCb?.(`Input track interrupted (${label})`);
+      };
+    }
   }
 
   public getActiveInputLabel(): string | null {
@@ -242,6 +264,9 @@ export class SourceCaptureManager {
                   numberOfOutputs: 1,
                   outputChannelCount: [2],
                 });
+                workletNode.onprocessorerror = () => {
+                  this.onStreamFaultCb?.(`Desktop loopback worklet faulted on CH${i + 1}`);
+                };
                 const targetPid = parseNativeAppPid(targetDevId);
                 await startNativeDesktopCapture(targetDevId, targetPid, (buf) => {
                   try {
@@ -279,6 +304,19 @@ export class SourceCaptureManager {
             }
           } else {
             let entry = this.deviceStreams.get(targetDevId);
+            if (entry && !this.isMediaStreamAlive(entry.stream)) {
+              try {
+                entry.node.disconnect();
+                entry.stream.getTracks().forEach((t) => {
+                  t.onended = null;
+                  t.stop();
+                });
+              } catch {
+                // ignore dead stream cleanup error
+              }
+              this.deviceStreams.delete(targetDevId);
+              entry = undefined;
+            }
 
             if (!entry && strip) {
               try {
@@ -293,6 +331,8 @@ export class SourceCaptureManager {
                   unlockedPermissionDuringBind = true;
                 }
 
+                const trackLabel = stream.getAudioTracks()[0]?.label || ch?.hardwareInputLabel || `Input ${i + 1}`;
+                this.attachTrackRecoveryHandlers(stream, targetDevId, trackLabel);
                 const node = ctx.createMediaStreamSource(stream);
                 entry = { stream, node, strips: new Set() };
                 this.deviceStreams.set(targetDevId, entry);
@@ -344,6 +384,8 @@ export class SourceCaptureManager {
           fallbackStream.getTracks().forEach((t) => t.stop());
           return;
         }
+        const fallbackLabel = fallbackStream.getAudioTracks()[0]?.label || 'Default Audio Input';
+        this.attachTrackRecoveryHandlers(fallbackStream, 'default', fallbackLabel);
         const fallbackNode = ctx.createMediaStreamSource(fallbackStream);
         const fallbackEntry = {
           stream: fallbackStream,
@@ -354,8 +396,7 @@ export class SourceCaptureManager {
         this.stripDeviceBindings.set(0, 'default');
         fallbackNode.connect(strip0.preampGain);
         stripBank.setStripActiveConnection(0, true);
-        const trackLabel = fallbackStream.getAudioTracks()[0]?.label || 'Default Audio Input';
-        activeLabels.push(trackLabel);
+        activeLabels.push(fallbackLabel);
         unlockedPermissionDuringBind = true;
       }
     }
@@ -371,6 +412,63 @@ export class SourceCaptureManager {
     } else {
       this.activeInputLabel = 'Ready — Assign or Scan Live Inputs';
     }
+  }
+
+  /**
+   * Periodic & hot-plug self-healing scan for live hardware input streams:
+   * detects any MediaStreamTrack that ended mid-service (USB glitch, sample-rate switch,
+   * WASAPI endpoint reset), evicts the dead stream, and re-acquires & re-wires the live strip
+   * seamlessly without stopping the audio engine or requiring a restart.
+   */
+  public async healDeadStreams(
+    ctx: AudioContext | null,
+    isRunning: boolean,
+    sourceMode: AudioSourceSimulation,
+    channels: InputChannel[],
+    stripBank: ChannelStripBank
+  ): Promise<string[]> {
+    if (!ctx || !isRunning) return [];
+    const recovered: string[] = [];
+
+    if (sourceMode === 'live-mic') {
+      const deadDevIds: string[] = [];
+      for (const [devId, entry] of this.deviceStreams.entries()) {
+        if (!this.isMediaStreamAlive(entry.stream)) {
+          deadDevIds.push(devId);
+        }
+      }
+      if (deadDevIds.length === 0) return [];
+
+      for (const deadId of deadDevIds) {
+        const entry = this.deviceStreams.get(deadId);
+        if (!entry) continue;
+        const affectedStrips = Array.from(entry.strips);
+        for (const stripIdx of affectedStrips) {
+          this.unbindStripDevice(stripIdx, stripBank);
+        }
+        try {
+          entry.node.disconnect();
+          entry.stream.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+        } catch {
+          // ignore
+        }
+        this.deviceStreams.delete(deadId);
+        recovered.push(deadId);
+      }
+
+      // Re-bind all affected strips through the serialized binding queue
+      await this.syncChannelHardwareInputs(ctx, isRunning, sourceMode, channels, stripBank);
+      return recovered;
+    }
+
+    if (sourceMode === 'desktop-audio' && this.activeStream && !this.isMediaStreamAlive(this.activeStream)) {
+      recovered.push('desktop-audio-stream');
+    }
+
+    return recovered;
   }
 
   public async setupSource(params: {
@@ -415,6 +513,9 @@ export class SourceCaptureManager {
           numberOfOutputs: 1,
           outputChannelCount: [2],
         });
+        workletNode.onprocessorerror = () => {
+          this.onStreamFaultCb?.('System desktop loopback worklet faulted');
+        };
         const streamKey = 'bridge-native-desktop-audio';
         await startNativeDesktopCapture(streamKey, null, (buf) => {
           try {
@@ -467,7 +568,13 @@ export class SourceCaptureManager {
       const audioTrack = acquired.stream.getAudioTracks()[0];
       if (audioTrack) {
         audioTrack.onended = () => {
-          this.onSourceEndedCb?.();
+          // Specialized virtual interfaces (VB-Cable, VoiceMeeter) can recover automatically
+          // without shutting down the entire console; browser tab-share ends cleanly.
+          if (methodToUse === 'specialized-interface') {
+            this.onStreamFaultCb?.(`Specialized desktop bridge track ended (${acquired.label})`);
+          } else {
+            this.onSourceEndedCb?.();
+          }
         };
       }
 

@@ -50,7 +50,8 @@ class RawOutputTapProcessor extends AudioWorkletProcessor {
     const primary = input && input[0] ? input[0] : null;
     for (let c = 0; c < this.channels; c++) {
       const arr = input && input[c] ? input[c] : primary;
-      this.frame[c] = arr ? arr[i] : 0;
+      const v = arr ? arr[i] : 0;
+      this.frame[c] = Number.isFinite(v) ? (v > 16 ? 16 : v < -16 ? -16 : v) : 0;
     }
   }
 

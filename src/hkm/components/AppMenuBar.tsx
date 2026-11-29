@@ -27,6 +27,7 @@ interface AppMenuBarProps {
   onClearAllSolos: () => void;
   onOpenShortcuts: () => void;
   onToggleEngine: () => void;
+  onRecoverAudio?: () => void;
   onToggleMonitor: () => void;
   onToggleTotalBypass: () => void;
   onToggleEmergencyMute: () => void;
@@ -60,6 +61,7 @@ export const AppMenuBar: React.FC<AppMenuBarProps> = ({
   onClearAllSolos,
   onOpenShortcuts,
   onToggleEngine,
+  onRecoverAudio,
   onToggleMonitor,
   onToggleTotalBypass,
   onToggleEmergencyMute,
@@ -189,6 +191,15 @@ export const AppMenuBar: React.FC<AppMenuBarProps> = ({
           checked: engineRunning,
           onClick: () => runAction(onToggleEngine),
         },
+        ...(onRecoverAudio
+          ? [
+              {
+                label: 'Re-Sync Audio Path (Zero Restart)',
+                disabled: !engineRunning,
+                onClick: () => runAction(onRecoverAudio),
+              },
+            ]
+          : []),
         {
           label: 'Monitor Audition Output',
           checked: monitorAudible,

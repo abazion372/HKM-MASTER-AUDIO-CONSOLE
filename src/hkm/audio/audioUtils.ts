@@ -25,17 +25,29 @@ export function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+export function hasNonFiniteSamples(buf: Float32Array): boolean {
+  for (let i = 0; i < buf.length; i++) {
+    if (!Number.isFinite(buf[i])) return true;
+  }
+  return false;
+}
+
 export function calcTimeStats(buf: Float32Array): { rmsDb: number; peakDb: number } {
   const len = buf.length;
   if (len === 0) return { rmsDb: -96, peakDb: -96 };
   let sumSq = 0;
   let peak = 0;
+  let validCount = 0;
   for (let i = 0; i < len; i++) {
-    const v = Math.abs(buf[i]);
+    const s = buf[i];
+    if (!Number.isFinite(s)) continue;
+    const v = Math.abs(s);
     sumSq += v * v;
     if (v > peak) peak = v;
+    validCount += 1;
   }
-  const rms = Math.sqrt(sumSq / len);
+  if (validCount === 0) return { rmsDb: -96, peakDb: -96 };
+  const rms = Math.sqrt(sumSq / validCount);
   const rmsDb = Math.max(-96, 20 * Math.log10(Math.max(1.585e-5, rms)));
   const peakDb = Math.max(-96, 20 * Math.log10(Math.max(1.585e-5, peak)));
   return { rmsDb, peakDb };

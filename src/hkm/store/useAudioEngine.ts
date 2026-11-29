@@ -23,7 +23,8 @@ import {
 } from '../plugins/pluginManager.ts';
 import { isDesktopApp } from '../utils/appApi.ts';
 import { getSystemCpuPercent } from '../utils/systemMetrics.ts';
-import { diagError } from '../utils/diagnosticsLog.ts';
+import { diagError, diagWarn } from '../utils/diagnosticsLog.ts';
+import { toastBackgroundWarning } from '../utils/hkmToast.ts';
 
 export const INITIAL_TELEMETRY: SignalTelemetry = {
   source: 'live-mic',
@@ -149,6 +150,60 @@ export function useAudioEngine({
   onPrepareBridgeStripRef.current = onPrepareBridgeStrip;
   const onInputsUnlockedRef = useRef(onInputsUnlocked);
   onInputsUnlockedRef.current = onInputsUnlocked;
+
+  // Subscribe to Self-Healing Audio Watchdog recovery events so any mid-service hardware glitch
+  // that auto-recovers is logged to the audit trail + diagnostics without interrupting service.
+  useEffect(() => {
+    return liveAudioEngine.subscribeRecovery((evt) => {
+      diagWarn('engine', `Self-healed audio path (#${evt.recoveryCount}): ${evt.reason}`);
+      logAuditRef.current(
+        'Audio Path Auto-Recovered',
+        `${evt.reason} (zero-restart recovery #${evt.recoveryCount})`,
+        'system'
+      );
+      toastBackgroundWarning(
+        `Audio path self-healed (${evt.reason}) — no restart needed.`,
+        'engine:self-heal'
+      );
+    });
+  }, []);
+
+  // Keep the system/screen awake during live service while the audio engine is running
+  // so Windows Modern Standby / browser sleep never suspends live church audio.
+  useEffect(() => {
+    if (!engineRunning || typeof navigator === 'undefined') return;
+    const wakeLockApi = (navigator as unknown as {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    }).wakeLock;
+    if (!wakeLockApi?.request) return;
+
+    let cancelled = false;
+    let sentinel: { release: () => Promise<void> } | null = null;
+
+    const acquire = async () => {
+      if (cancelled || document.hidden) return;
+      try {
+        sentinel = await wakeLockApi.request('screen');
+      } catch {
+        // Ignore if denied or unsupported in this window context
+      }
+    };
+
+    const onVis = () => {
+      if (!document.hidden && !cancelled) {
+        void acquire();
+      }
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
+      void sentinel?.release().catch(() => {});
+      sentinel = null;
+    };
+  }, [engineRunning]);
 
   // Subscribe to System Audio Input Bridge state & Self-Loopback Firewall
   useEffect(() => {

@@ -809,6 +809,26 @@ export class MasterDspGraph {
     }
   }
 
+  public dispose(): void {
+    if (!this.built) return;
+    try {
+      this.busMixSum?.disconnect();
+      this.bypassWire?.disconnect();
+      this.postAnalyser?.disconnect();
+      this.postSplitter?.disconnect();
+    } catch {
+      // ignore cleanup errors during context rebuild
+    }
+    this.built = false;
+    this.ctx = null;
+    this.eq31ChainConnected = false;
+    this.humNotchConnected = false;
+    this.xoverBranchesConnected = false;
+    this.dynCompWired = false;
+    this.dynLimiterWired = false;
+    this.bypassActive = false;
+  }
+
   public getReport(): SignalGraphReport {
     return {
       built: this.built,

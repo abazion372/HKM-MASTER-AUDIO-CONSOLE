@@ -829,6 +829,7 @@ export default function App() {
         onClearAllSolos={session.handleClearAllSolos}
         onOpenShortcuts={() => shortcuts.setShowShortcutsModal(true)}
         onToggleEngine={audio.handleToggleEngine}
+        onRecoverAudio={() => void liveAudioEngine.recoverAudioGraph('Operator manual zero-restart audio re-sync')}
         onToggleMonitor={audio.handleToggleMonitor}
         onToggleTotalBypass={session.handleToggleTotalBypass}
         onToggleEmergencyMute={session.handleToggleEmergencyMute}

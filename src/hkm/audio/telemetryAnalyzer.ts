@@ -3,7 +3,13 @@ import type {
   DspConfig,
   SignalTelemetry,
 } from '../types/audio.ts';
-import { calcTimeStats, clamp, computeFrequencyAxis, dbToLinear } from './audioUtils.ts';
+import {
+  calcTimeStats,
+  clamp,
+  computeFrequencyAxis,
+  dbToLinear,
+  hasNonFiniteSamples,
+} from './audioUtils.ts';
 import type { ChannelStripBank } from './channelStripBank.ts';
 import type { MasterDspGraph } from './masterDspGraph.ts';
 
@@ -142,6 +148,40 @@ export class TelemetryAnalyzer {
   public clearFastCache(): void {
     this.lastFastSnap = null;
     this.lastFastSnapTs = 0;
+  }
+
+  /**
+   * Fail-open safety for live church service stability: whenever the console window is
+   * minimized/hidden (e.g. operator switches to ProPresenter/OBS), immediately release
+   * main-thread-controlled dynamic gates to unity (1.0) so browser background timer
+   * throttling can NEVER trap the sanctuary PA muted behind a closed standby/noise gate.
+   */
+  public releaseDynamicGatesFailOpen(graph: MasterDspGraph, ctx: BaseAudioContext | null): void {
+    this.gateIsClosed = false;
+    this.standbyGateIsClosed = false;
+    this.standbySilenceTimerSec = 0;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    try {
+      graph.gateGainNode.gain.setTargetAtTime(1.0, now, 0.01);
+      graph.standbyGateGainNode.gain.setTargetAtTime(1.0, now, 0.01);
+    } catch {
+      // ignore if graph not yet built
+    }
+  }
+
+  /**
+   * Checks the live Pre/Post time-domain buffers for NaN or Infinity poisoning
+   * (e.g. corrupted driver sample locking an IIR filter or compressor permanently silent).
+   */
+  public hasPoisonedAudioBuffer(graph: MasterDspGraph): boolean {
+    try {
+      graph.preAnalyser.getFloatTimeDomainData(this.preTimeBuf);
+      graph.postAnalyser.getFloatTimeDomainData(this.postTimeBuf);
+      return hasNonFiniteSamples(this.preTimeBuf) || hasNonFiniteSamples(this.postTimeBuf);
+    } catch {
+      return false;
+    }
   }
 
   public getLatestSpectrum(graph: MasterDspGraph | null, isRunning: boolean): SpectrumSnapshot {
@@ -303,8 +343,10 @@ export class TelemetryAnalyzer {
     }
 
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const deltaSec =
-      this.lastSampleTs > 0 ? clamp((nowMs - this.lastSampleTs) / 1000, 0.01, 0.6) : 0.2;
+    const rawDeltaSec = this.lastSampleTs > 0 ? (nowMs - this.lastSampleTs) / 1000 : 0.2;
+    const deltaSec = clamp(rawDeltaSec, 0.01, 0.6);
+    const timerStalledOrHidden =
+      (typeof document !== 'undefined' && document.hidden) || rawDeltaSec > 1.0;
     this.lastSampleTs = nowMs;
 
     this.telemetryTickCount += 1;
@@ -328,8 +370,8 @@ export class TelemetryAnalyzer {
     const binHz = sampleRate / graph.preAnalyser.fftSize;
     const now = ctx.currentTime;
 
-    // 1. Live Noise Gate (with 2 dB hysteresis)
-    if (dsp && !dsp.bypassed && dsp.gate.enabled) {
+    // 1. Live Noise Gate (with 2 dB hysteresis; fail-open when window hidden/throttled)
+    if (dsp && !dsp.bypassed && dsp.gate.enabled && !timerStalledOrHidden) {
       const thresh = dsp.gate.thresholdDb;
       if (this.gateIsClosed) {
         if (preStats.rmsDb >= thresh + 2.0) this.gateIsClosed = false;
@@ -343,8 +385,8 @@ export class TelemetryAnalyzer {
       graph.gateGainNode.gain.setTargetAtTime(1, now, 0.015);
     }
 
-    // 2. Clean Standby Gate (exact real elapsed hold timer)
-    if (dsp && !dsp.bypassed) {
+    // 2. Clean Standby Gate (exact real elapsed hold timer; strictly fail-open when hidden/stalled)
+    if (dsp && !dsp.bypassed && !timerStalledOrHidden) {
       const standbyCfg = dsp.cleanStandby;
       const standbyEnabled = standbyCfg
         ? (standbyCfg.standbyGateEnabled ?? standbyCfg.adaptiveStandbyGate) !== false

@@ -394,6 +394,7 @@ pub(crate) fn chrono_local_timestamp() -> String {
 }
 
 fn shutdown_everything(app: &AppHandle) {
+    win_audio::set_system_awake(false);
     if let Some(state) = app.try_state::<DesktopState>() {
         state.captures.stop_all();
         state.raw_output.stop();
@@ -430,6 +431,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(server::ManagedServer::default())
         .setup(|app| {
+            // Prevent Windows Modern Standby from sleeping the audio engine mid-service
+            win_audio::set_system_awake(true);
             // Run on a dedicated worker thread so COM MTA initialization never
             // poisons the main GUI thread's STA apartment required by tao/OleInitialize.
             std::thread::spawn(|| {
@@ -458,12 +461,17 @@ pub fn run() {
             let url: tauri::Url = base
                 .parse()
                 .map_err(|err| format!("Invalid server URL '{}': {}", base, err))?;
-            // min_inner_size(960, 600) ensures 100% compatibility on 1366x768 and 1024x768 PCs
+            // min_inner_size(960, 600) ensures 100% compatibility on 1366x768 and 1024x768 PCs.
+            // Disable Chromium/WebView2 background throttling & window-occlusion sleep so minimizing
+            // HKM behind ProPresenter/OBS during a live church service NEVER stalls or drops audio!
             if let Err(e) = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("HKM Audio System — Church Audio Console")
                 .inner_size(1440.0, 860.0)
                 .min_inner_size(960.0, 600.0)
                 .resizable(true)
+                .additional_browser_args(
+                    "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --autoplay-policy=no-user-gesture-required",
+                )
                 .center()
                 .build()
             {
