@@ -62,18 +62,17 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: 'HKM Audio System ${{ github.ref_name }}'
           releaseBody: |
-            ## HKM Audio System — v1.4.1 · Live Input & Speaker Output Path Fixes
+            ## HKM Audio System — v1.4.2 · Zero-Restart Live-Service Audio Stability
 
-            ### Fixed in v1.4.1
-            - **FX Inserts Rack Air-Gap Silence (`ChannelFxRack`):** Fixed an open-circuit WebAudio break where enabling the FX Rack on a channel with 0/12 pedals engaged muted `dryGain` while `wetGain` had no upstream wire (causing channels like `VB-Audio Cable` to show live input metering with zero bus output). `dryGain` now stays at unity until a pedal is actively engaged, with a continuous unity wire across the wet rail.
-            - **Automatic `PA ON` & Unity Output Level:** Starting the audio engine from any transport control or input selector now automatically enables speaker output (`PA ON` / `MON ON`) at `0 dB` unity instead of remaining silently muted behind `MON OFF`.
-            - **Virtual Cable Output Hijack Prevention:** Excluded virtual cables (`VB-Audio CABLE Input` / `CABLE In 16ch` / `VoiceMeeter`) from discrete 5.1/7.1 PCIe jack probing and aux zone sinks, added startup auto-healing to route Master PA to real physical speakers, and updated `AUTO-PATCH` to prioritize physical outputs.
-            - **Live Input Capture, Pre-Fader Metering & Console Controls:** Added resilient `getUserMedia` constraint fallbacks for virtual cables and mono mics, fixed pre-fader live metering while channels are muted, added 1-click `START AUDIO / LIVE` and latching `PA ON / PA OFF` controls with live speaker readout directly on Stage 1 (`StageMixingConsole`), and stopped virtual cable line inputs from triggering false physical-mic loopback warnings.
+            ### Stability & Self-Healing Upgrades in v1.4.2
+            - **Zero-Restart Self-Healing Audio Watchdog:** Continuous unthrottled 1-second heartbeat monitors `AudioContext` state, hardware audio clock progress (`currentTime` stall detection), `NaN`/`Infinity` DSP poisoning, ended input tracks, and disconnected output sinks — rebuilding or re-acquiring the live audio path in-place with **zero app restart required**.
+            - **Native Rust WASAPI Auto-Reconnect:** Process-loopback capture and shared/exclusive RAW output threads now automatically reconnect after Windows endpoint invalidations (`AUDCLNT_E_DEVICE_INVALIDATED` on USB/HDMI/default-device/sample-rate changes) instead of exiting permanently; exclusive-mode faults fail over cleanly to shared low-latency output.
+            - **Never Loses Audio When Minimized or Behind ProPresenter / OBS:** Disabled WebView2 background throttling & window-occlusion sleep, added Windows `SetThreadExecutionState` + browser Wake Lock while live, and made `Clean Standby Gate` / `Noise Gate` strictly **fail-open** when backgrounded so timers can never trap the PA muted.
+            - **NaN-Proof DSP & AudioWorklets + 1-Click Re-Sync:** Sanitized all AudioWorklet and WASAPI f32 sample paths against non-finite lockups, and added **Audio → Re-Sync Audio Path (Zero Restart)** in the menu bar.
 
-            ### Included from v1.4.0
-            - **6-Stage Real-World Signal Flow Architecture:** Interactive Signal Flow blueprint + persistent 6-stage bottom chevron spine (`Signal Flow` | `1 Mixing & Inputs` ➔ `2 DSP Processing` ➔ `3 Equalization` ➔ `4 Crossover` ➔ `5 Amplification` ➔ `6 Speakers`).
-            - **Per-Output Real-Time WebAudio DSP (`OutputRailChain`):** Independent **20-Band Parametric EQ** (`31 Hz–20 kHz`), **Independent HPF + LPF Crossover** (`LR24`/`BW18`/`LR12`), and **Power Amplifier** per output rail with traceable Bezier patchbay wiring and slim unscrollable hardware channel strip.
-            - Installed v1.4.0 desktop apps auto-update cleanly to v1.4.1.
+            ### Included from v1.4.0 – v1.4.1
+            - 6-Stage Real-World Signal Flow Blueprint, 20-Band Per-Output Parametric EQ, Independent HPF/LPF Crossovers, Power Amp Racks, Traceable Bezier Output Patchbay, Slim Unscrollable Hardware Channel Strip, `ChannelFxRack` zero-pedal passthrough fix, automatic `PA ON` unity output, and virtual-cable output-hijack prevention.
+            - Installed v1.4.0 / v1.4.1 desktop apps auto-update cleanly to v1.4.2.
           releaseDraft: false
           prerelease: false
 

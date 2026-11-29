@@ -5,6 +5,25 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-11-29 — Live-Service Audio Stability & Zero-Restart Self-Healing Engine
+
+### Added
+
+- **Zero-Restart Self-Healing Audio Watchdog (`LiveAudioEngine`):** Runs an unthrottled 1-second Web Worker heartbeat (with automatic fallback timer) whenever the engine is live. Automatically detects and recovers in-place from:
+  - `AudioContext` suspensions / OS interruptions (`onstatechange` + auto-resume + full context rebuild after 3s).
+  - Chromium / WebView2 hardware audio clock freezes (`ctx.currentTime` stall detection after 2s — rebuilds `AudioContext`, DSP graph, channel strips, and output router seamlessly without restarting the app).
+  - Non-finite (`NaN` / `Infinity`) DSP buffer poisoning (instant clean graph reset before IIR filters can latch permanently silent).
+  - Live `MediaStreamTrack` disconnects (`track.onended` + dead-stream eviction and automatic re-acquisition on `live-mic` and `specialized-interface` inputs).
+  - Disconnected speaker output sinks (automatic failover to the next available physical speaker on `devicechange`, plus automatic resume of paused aux/stream `HTMLAudioElement` sinks).
+  - Manual **Audio → Re-Sync Audio Path (Zero Restart)** operator escape hatch in `AppMenuBar`.
+- **Rust Native WASAPI Auto-Reconnect (`src-tauri/src/win_audio.rs`):** Both process-loopback capture (`capture_pump`) and native shared/exclusive RAW output (`raw_output_pump`) now run inside self-healing reconnect loops with bounded backoff (`250ms–1000ms`) instead of exiting permanently on `AUDCLNT_E_DEVICE_INVALIDATED` (HDMI wake, USB plug/unplug, default device switch, or sample-rate reset). Exclusive WASAPI failures mid-service automatically fail over to shared low-latency output rather than going silent.
+- **Anti-Background-Throttling & Live-Service Awake Protection (`src-tauri/src/lib.rs`, `useAudioEngine.ts`):** Disabled WebView2 background timer throttling and occluded-window renderer backgrounding so minimizing HKM behind ProPresenter/OBS never stalls audio; added Windows `SetThreadExecutionState` system-awake protection + browser `navigator.wakeLock` while live.
+
+### Fixed
+
+- **Fail-Open Standby & Noise Gates While Backgrounded (`TelemetryAnalyzer`):** Immediately releases `standbyGateGainNode` and `gateGainNode` to unity (`1.0`) whenever the console window is hidden or main-thread timers stall (`> 1.0s`), preventing browser background throttling from ever locking the sanctuary PA behind a closed gate.
+- **NaN-Proof AudioWorklets & WASAPI Sample Decoding:** Sanitized all floating-point audio samples and envelope/ring-buffer states in `desktop-loopback-worklet.js`, `raw-output-tap-worklet.js`, `fx-worklets.js`, `audioUtils.ts`, and `win_audio.rs` so corrupt driver frames can never poison filters or gates silent.
+
 ## [1.4.1] - 2026-11-29 — Live Input & Output Audio Path Reliability Fix
 
 ### Fixed
