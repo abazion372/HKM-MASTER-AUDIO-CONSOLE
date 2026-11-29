@@ -1,22 +1,28 @@
 //! HKM Audio System — Tauri 2 desktop shell.
 //!
-//! Architecture:
+//! Architecture (v1.5 — native audio engine):
 //! - The web console (Next.js, `src/`) runs on a local HTTP server managed by
 //!   [`server::ManagedServer`] and is displayed in the main webview window.
+//! - **All audio runs in Rust** (`engine` module): WASAPI capture threads →
+//!   rtrb rings → the DSP graph on the primary render thread → WASAPI render
+//!   (primary + aux zone sinks + OBS stream bus). The webview is a PURE
+//!   control surface — it swaps `EngineConfig` snapshots in over
+//!   `engine_apply_config` and polls `engine_get_meters`/`engine_get_telemetry`.
+//!   No audio byte ever crosses the IPC boundary.
 //! - The frontend detects the shell via `window.__TAURI__.core.invoke`
-//!   (`withGlobalTauri: true`) and unlocks the native desktop features:
-//!   WASAPI process-exclusion loopback, per-app capture, source isolation,
-//!   raw output, APO management and the native state API bridge.
-//! - All commands implement the exact contract in
-//!   `src/hkm/utils/{appApi,nativeDesktopAudio,appUpdater,systemMetrics}.ts`.
+//!   (`withGlobalTauri: true`) and unlocks the native engine, per-app process
+//!   loopback, APO management and the native state API bridge.
 
 mod apo;
+pub mod engine;
 mod http_api;
 mod server;
 mod sys_cmds;
+#[allow(dead_code)] // legacy v1.4 capture/raw-output engines retained as reference; the IPC audio bridge is unwired
 mod win_audio;
 mod win_sessions;
 
+use engine::params::EngineConfig;
 use serde::Serialize;
 use tauri::{
     webview::{PermissionKind, PermissionResponse},
@@ -26,8 +32,7 @@ use tauri::{
 /// Shared runtime state managed on the Tauri app.
 pub struct DesktopState {
     pub http: reqwest::Client,
-    pub captures: win_audio::CaptureRegistry,
-    pub raw_output: win_audio::RawOutputEngine,
+    pub engine: std::sync::Arc<engine::NativeEngine>,
 }
 
 #[derive(Serialize)]
@@ -89,14 +94,19 @@ async fn desktop_api_request(
 fn desktop_audio_status(state: tauri::State<'_, DesktopState>) -> DesktopAudioStatus {
     #[cfg(windows)]
     {
-        let os_build = os_build_number();
+        let engine = state.engine.status();
         DesktopAudioStatus {
             supported: true,
-            os_build,
+            os_build: os_build_number(),
             apo_active: apo::get_apo_status().apo_registered_any,
-            active_streams: state.captures.active_keys(),
-            raw_output_mode: state.raw_output.current_status(),
-            reason: None,
+            active_streams: engine.captures,
+            raw_output_mode: Some(format!(
+                "{} {}ch {}",
+                engine.render_mode.as_deref().unwrap_or("off"),
+                engine.render_channels,
+                engine.sample_rate
+            )),
+            reason: engine.last_error,
         }
     }
     #[cfg(not(windows))]
@@ -113,29 +123,81 @@ fn desktop_audio_status(state: tauri::State<'_, DesktopState>) -> DesktopAudioSt
     }
 }
 
+// ---------------------------------------------------------------------------
+// Native engine commands (pure control plane — no audio bytes over IPC)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn engine_list_devices() -> Vec<engine::params::EngineDeviceInfo> {
+    engine::io::enumerate_devices()
+}
+
+#[tauri::command]
+fn engine_start(
+    state: tauri::State<'_, DesktopState>,
+    config: EngineConfig,
+) -> Result<engine::params::EngineStatus, String> {
+    // Sync command → Tauri runs it on the blocking thread pool (WASAPI open
+    // calls must never run on the async runtime).
+    state.engine.start(config)
+}
+
+#[tauri::command]
+fn engine_stop(state: tauri::State<'_, DesktopState>) -> engine::params::EngineStatus {
+    state.engine.stop()
+}
+
+#[tauri::command]
+fn engine_apply_config(
+    state: tauri::State<'_, DesktopState>,
+    config: EngineConfig,
+) -> engine::params::EngineStatus {
+    state.engine.apply_config(config)
+}
+
+#[tauri::command]
+fn engine_get_status(state: tauri::State<'_, DesktopState>) -> engine::params::EngineStatus {
+    state.engine.status()
+}
+
+#[tauri::command]
+fn engine_get_meters(state: tauri::State<'_, DesktopState>) -> engine::FastMeters {
+    state.engine.fast_meters()
+}
+
+#[tauri::command]
+fn engine_get_telemetry(
+    state: tauri::State<'_, DesktopState>,
+) -> engine::analyzer::SignalTelemetry {
+    state.engine.telemetry()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpectrumPayload {
+    frequencies: Vec<f32>,
+    pre_db: Vec<f32>,
+    post_db: Vec<f32>,
+}
+
+#[tauri::command]
+fn engine_get_spectrum(state: tauri::State<'_, DesktopState>) -> SpectrumPayload {
+    let (frequencies, pre_db, post_db) = state.engine.spectrum();
+    SpectrumPayload {
+        frequencies,
+        pre_db,
+        post_db,
+    }
+}
+
+#[tauri::command]
+fn engine_restart(state: tauri::State<'_, DesktopState>) -> Result<engine::params::EngineStatus, String> {
+    state.engine.restart()
+}
+
 #[tauri::command]
 fn list_desktop_audio_sessions() -> Vec<win_sessions::DesktopAudioSession> {
     win_sessions::list_sessions()
-}
-
-#[tauri::command]
-fn start_desktop_audio_capture(
-    state: tauri::State<'_, DesktopState>,
-    stream_key: String,
-    target_pid: Option<u32>,
-    audio_channel: tauri::ipc::Channel<tauri::ipc::Response>,
-) -> Result<(), String> {
-    state.captures.start(&stream_key, target_pid, audio_channel)
-}
-
-#[tauri::command]
-fn stop_desktop_audio_capture(state: tauri::State<'_, DesktopState>, stream_key: String) {
-    state.captures.stop(&stream_key);
-}
-
-#[tauri::command]
-fn stop_all_desktop_audio_captures(state: tauri::State<'_, DesktopState>) {
-    state.captures.stop_all();
 }
 
 #[tauri::command]
@@ -171,54 +233,6 @@ fn list_jack_descriptions() -> Vec<DesktopJackDescription> {
 }
 
 #[tauri::command]
-async fn start_raw_output(
-    state: tauri::State<'_, DesktopState>,
-    endpoint_id: Option<String>,
-    channels: Option<u16>,
-    exclusive: Option<bool>,
-) -> Result<(), String> {
-    apo::set_raw_output_active(true);
-    // Stereo is the classic web-worklet contract; 3..=32 arms the discrete
-    // multichannel path (WAVEFORMATEXTENSIBLE speaker-mask stream) for
-    // per-jack rendering on 5.1/7.1/pro cards. `exclusive` opens the endpoint
-    // in exclusive WASAPI (bit-perfect per-jack delivery, no shared mixer or
-    // APO interference — the v2 native engine path).
-    let ch = channels.unwrap_or(2).clamp(2, 32);
-    state
-        .raw_output
-        .start(endpoint_id, ch, exclusive.unwrap_or(false))
-}
-
-/// Receives raw 48 kHz interleaved Float32 blocks (10 ms / 480 frames — stereo
-/// or N-channel matching the armed jack layout) from the web `raw-output-tap`
-/// AudioWorklet via the raw IPC body.
-///
-/// NOTE: on newer tauri versions the parameter is `tauri::ipc::Request` without
-/// a lifetime — drop `<'_>` if the compiler complains.
-#[tauri::command]
-async fn push_raw_output_pcm(
-    state: tauri::State<'_, DesktopState>,
-    request: tauri::ipc::Request<'_>,
-) -> Result<(), String> {
-    match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => {
-            if bytes.len() % 8 != 0 {
-                return Ok(());
-            }
-            state.raw_output.push(bytes.to_vec())
-        }
-        _ => Err("push_raw_output_pcm expects a raw binary body.".to_string()),
-    }
-}
-
-#[tauri::command]
-async fn stop_raw_output(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
-    apo::set_raw_output_active(false);
-    state.raw_output.stop();
-    Ok(())
-}
-
-#[tauri::command]
 fn open_windows_sound_settings(page: String) -> bool {
     sys_cmds::open_windows_sound_settings(&page)
 }
@@ -230,11 +244,10 @@ fn system_cpu_usage() -> Option<f64> {
 
 #[tauri::command]
 fn prepare_for_update(app: AppHandle) {
-    // Cleanly stop audio captures and raw output before the NSIS passive updater
-    // launches so no audio or file handle remains locked during in-place update.
+    // Cleanly stop the native engine before the NSIS passive updater launches
+    // so no audio stream or device handle remains locked during in-place update.
     if let Some(state) = app.try_state::<DesktopState>() {
-        state.captures.stop_all();
-        state.raw_output.stop();
+        state.engine.stop();
     }
     let _ = win_sessions::isolation_singleton().set_isolation(false);
 }
@@ -396,8 +409,7 @@ pub(crate) fn chrono_local_timestamp() -> String {
 fn shutdown_everything(app: &AppHandle) {
     win_audio::set_system_awake(false);
     if let Some(state) = app.try_state::<DesktopState>() {
-        state.captures.stop_all();
-        state.raw_output.stop();
+        state.engine.stop();
     }
     let _ = win_sessions::isolation_singleton().set_isolation(false);
     if let Some(server) = app.try_state::<server::ManagedServer>() {
@@ -441,8 +453,7 @@ pub fn run() {
             let http = reqwest::Client::new();
             let state = DesktopState {
                 http,
-                captures: win_audio::CaptureRegistry::new(),
-                raw_output: win_audio::RawOutputEngine::new(),
+                engine: engine::NativeEngine::new(),
             };
             app.manage(state);
 
@@ -484,19 +495,22 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             desktop_api_request,
             desktop_audio_status,
+            engine_list_devices,
+            engine_start,
+            engine_stop,
+            engine_apply_config,
+            engine_get_status,
+            engine_get_meters,
+            engine_get_telemetry,
+            engine_get_spectrum,
+            engine_restart,
             list_desktop_audio_sessions,
-            start_desktop_audio_capture,
-            stop_desktop_audio_capture,
-            stop_all_desktop_audio_captures,
             set_desktop_audio_source_isolation,
             get_apo_status,
             set_apo_dry_suppression,
             install_system_apo,
             uninstall_system_apo,
             list_jack_descriptions,
-            start_raw_output,
-            push_raw_output_pcm,
-            stop_raw_output,
             open_windows_sound_settings,
             system_cpu_usage,
             prepare_for_update,

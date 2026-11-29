@@ -79,17 +79,38 @@ export interface DesktopJackDescription {
   location: string;
 }
 
-interface TauriRuntimeCore {
-  invoke<T>(command: string, args?: unknown): Promise<T>;
-  Channel?: new <T = unknown>(onmessage?: (msg: T) => void) => {
-    id: number;
-    onmessage: (msg: T) => void;
-    toJSON?: () => string;
-  };
-  transformCallback?: <T = unknown>(cb?: (response: T) => void, once?: boolean) => number;
+/** Native engine endpoint (WASAPI MMDevice), enumerated by the Rust shell. */
+export interface EngineDeviceInfo {
+  id: string;
+  label: string;
+  /** 'render' | 'capture' | 'loopback' */
+  direction: string;
+  channels: number;
+  sampleRate: number;
+  isDefault: boolean;
+  isLoopback: boolean;
 }
 
-function getTauriCore(): TauriRuntimeCore | undefined {
+/** Native engine status (see src-tauri/src/engine/params.rs). */
+export interface EngineStatus {
+  running: boolean;
+  sampleRate: number;
+  periodFrames: number;
+  renderChannels: number;
+  renderEndpoint: string | null;
+  renderMode: string | null;
+  captures: string[];
+  underruns: number;
+  overruns: number;
+  recoveries: number;
+  lastError: string | null;
+}
+
+interface TauriRuntimeCore {
+  invoke<T>(command: string, args?: unknown): Promise<T>;
+}
+
+export function getTauriCore(): TauriRuntimeCore | undefined {
   if (typeof window === 'undefined') return undefined;
   return window.__TAURI__?.core as unknown as TauriRuntimeCore | undefined;
 }
@@ -144,64 +165,15 @@ export async function listDesktopJackDescriptions(): Promise<DesktopJackDescript
   }
 }
 
-export async function startNativeDesktopCapture(
-  streamKey: string,
-  targetPid: number | null,
-  onChunk: (buf: ArrayBuffer) => void
-): Promise<boolean> {
+/** Enumerate native WASAPI endpoints (render + capture). Web: []. */
+export async function listEngineDevices(): Promise<EngineDeviceInfo[]> {
+  if (!isDesktopApp()) return [];
   const core = getTauriCore();
-  if (!core?.invoke) return false;
-
-  // Prefer global Tauri Channel constructor or @tauri-apps/api fallback
-  let channelObj: unknown = null;
-  if (typeof core.Channel === 'function') {
-    const ch = new core.Channel<ArrayBuffer>();
-    ch.onmessage = (buf) => {
-      if (buf instanceof ArrayBuffer) {
-        onChunk(buf);
-      } else if (ArrayBuffer.isView(buf)) {
-        const view = buf as ArrayBufferView;
-        const copy = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
-        onChunk(copy.buffer);
-      }
-    };
-    channelObj = ch;
-  } else {
-    const { Channel } = await import('@tauri-apps/api/core');
-    const ch = new Channel<ArrayBuffer>();
-    ch.onmessage = (buf) => {
-      if (buf instanceof ArrayBuffer) {
-        onChunk(buf);
-      }
-    };
-    channelObj = ch;
-  }
-
-  await core.invoke('start_desktop_audio_capture', {
-    streamKey,
-    targetPid,
-    audioChannel: channelObj,
-  });
-  return true;
-}
-
-export async function stopNativeDesktopCapture(streamKey: string): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
+  if (!core?.invoke) return [];
   try {
-    await core.invoke('stop_desktop_audio_capture', { streamKey });
+    return await core.invoke<EngineDeviceInfo[]>('engine_list_devices');
   } catch {
-    // ignore cleanup errors
-  }
-}
-
-export async function stopAllNativeDesktopCaptures(): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
-  try {
-    await core.invoke('stop_all_desktop_audio_captures');
-  } catch {
-    // ignore
+    return [];
   }
 }
 
@@ -254,44 +226,6 @@ export async function uninstallSystemApo(endpointId: string): Promise<string> {
     throw new Error('Requires Windows desktop app.');
   }
   return core.invoke<string>('uninstall_system_apo', { endpointId });
-}
-
-export async function startRawOutput(
-  endpointId?: string,
-  channels?: number,
-  exclusive?: boolean
-): Promise<boolean> {
-  const core = getTauriCore();
-  if (!core?.invoke) return false;
-  // channels: 2 = classic stereo tap; 3..32 arms the discrete multichannel
-  // per-jack stream. exclusive: bit-perfect event-driven WASAPI (v2 native
-  // engine — no shared mixer / APO interference on the jack layout).
-  await core.invoke('start_raw_output', {
-    endpointId: endpointId || null,
-    channels: Number.isFinite(channels) ? channels : null,
-    exclusive: exclusive === true,
-  });
-  return true;
-}
-
-export async function pushRawOutputPcm(buffer: ArrayBuffer): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
-  try {
-    await core.invoke('push_raw_output_pcm', buffer);
-  } catch {
-    // ignore transient drop if render thread stopping
-  }
-}
-
-export async function stopRawOutput(): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
-  try {
-    await core.invoke('stop_raw_output');
-  } catch {
-    // ignore
-  }
 }
 
 export async function openWindowsSoundSettings(

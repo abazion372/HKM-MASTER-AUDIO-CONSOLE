@@ -71,3 +71,7 @@ server.log
 # uploaded screenshots / verification artifacts
 /upload/
 tests/leftpanel-inputs.png
+
+# Rust scratch check-crate for the native engine (dev tooling)
+/engine-check/target/
+/src-tauri/engine-core/
