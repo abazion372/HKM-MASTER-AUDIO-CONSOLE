@@ -881,61 +881,12 @@ export const SpeakerZonesModule: React.FC<SpeakerZonesModuleProps> = ({
                     <option value="stage-monitor">Stage Monitor</option>
                     <option value="overflow">Overflow / Aux</option>
                   </select>
-                  <select
-                    aria-label="Assigned System Output Port"
-                    value={
-                      selectedZone.outputJackId
-                        ? `jack::${selectedZone.outputJackId}`
-                        : selectedZone.hardwareOutputId ?? ''
-                    }
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (raw.startsWith('jack::')) {
-                        const jackId = raw.slice('jack::'.length);
-                        const jack = outputJackEndpoints.find((j) => j.jackId === jackId);
-                        // Clear any other zone occupying this physical jack pair
-                        for (const z of zones) {
-                          if (z.id !== selectedZone.id && z.outputJackId === jackId) {
-                            onUpdateZone(z.id, { outputJackId: undefined });
-                          }
-                        }
-                        onUpdateZone(selectedZone.id, {
-                          outputJackId: jackId,
-                          hardwareOutputId: jack?.parentDeviceId,
-                          hardwareOutput: jack
-                            ? `${jack.label} (${jack.jackColorName} Jack)`
-                            : 'Discrete PCIe Jack',
-                        });
-                        return;
-                      }
-                      const devId = raw;
-                      const dev = outputDevices.find((d) => d.deviceId === devId);
-                      onUpdateZone(selectedZone.id, {
-                        outputJackId: undefined,
-                        hardwareOutputId: devId || undefined,
-                        hardwareOutput: dev?.label || (devId ? devId : 'System Default'),
-                      });
-                    }}
-                    className="bg-[#0D121F] border border-slate-700 rounded px-1.5 py-1 text-sky-200"
+                  <div
+                    title="Output wiring is managed in the single Traceable Output Patchbay (Matrix tab)"
+                    className="bg-[#0A0F1A] border border-slate-800 rounded px-2 py-1 text-sky-300 font-mono text-[10px] truncate"
                   >
-                    <option value="">System Default (Primary PA)</option>
-                    {outputJackEndpoints.length > 0 && (
-                      <optgroup label="Discrete PCIe Card Jacks (Separated Channels)">
-                        {outputJackEndpoints.map((j) => (
-                          <option key={j.jackId} value={`jack::${j.jackId}`}>
-                            {j.label} [{j.jackColorName} · CH {j.channelIndices[0]}/{j.channelIndices[1]}] — {j.parentDeviceLabel}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                    <optgroup label="Physical Output Devices (Simultaneous Multi-Output)">
-                      {outputDevices.map((d, idx) => (
-                        <option key={`${d.deviceId}-${idx}`} value={d.deviceId}>
-                          {d.label || `Output Port ${idx + 1}`}
-                        </option>
-                      ))}
-                    </optgroup>
-                  </select>
+                    WIRED: {selectedZone.hardwareOutput || 'System Default (Primary PA)'}
+                  </div>
                 </div>
                 {onRemoveZone && zones.length > 1 && (
                   <button

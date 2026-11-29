@@ -1314,6 +1314,7 @@ export default function App() {
                     onRemoveZone={session.handleRemoveZone}
                     inputDevices={hardware.inputDevices}
                     outputDevices={hardware.outputDevices}
+                    outputJackEndpoints={hardware.outputJackEndpoints}
                     preferredOutputDeviceId={hardware.preferredOutputDeviceId}
                     preferredStreamOutputDeviceId={hardware.preferredStreamOutputDeviceId}
                     onSelectOutputDevice={hardware.handleSelectOutputDevice}
@@ -1321,6 +1322,7 @@ export default function App() {
                     onScanAudioDevices={hardware.refreshAudioDevices}
                     zones={session.zones}
                     dsp={session.dsp}
+                    engineRunning={audio.engineRunning}
                     onOpenSignalJourney={(chId) => setSignalJourneyChannelId(chId)}
                   />
                 ) : activeModule === 'recorder' ? (

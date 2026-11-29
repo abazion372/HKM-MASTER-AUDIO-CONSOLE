@@ -480,25 +480,18 @@ const TopBarInner: React.FC<TopBarProps> = ({
                   </div>
                 )}
 
-                {outputDevices && outputDevices.length > 0 && onSelectOutputDevice && (
+                {outputDevices && outputDevices.length > 0 && (
                   <div>
-                    <label className="flex items-center gap-1.5 text-[10px] text-slate-400 uppercase mb-1">
+                    <div className="flex items-center gap-1.5 text-[10px] text-slate-400 uppercase mb-1">
                       <Volume2 className="w-3 h-3 text-emerald-400" />
-                      <span>Master PA Speaker Destination</span>
-                    </label>
-                    <select
-                      aria-label="Master Speaker Destination (Front PA)"
-                      value={activeOutputDeviceId || ''}
-                      onChange={(e) => onSelectOutputDevice(e.target.value)}
-                      className="w-full h-8 px-2 rounded border border-[#293544] bg-[#090D12] text-slate-200 text-[11px] focus:outline-none focus:border-teal-400"
+                      <span>Master PA Output (Matrix Patchbay)</span>
+                    </div>
+                    <div
+                      title="Output routing is managed in Matrix → Traceable Output Patchbay"
+                      className="w-full px-2 py-1.5 rounded border border-[#293544] bg-[#090D12] text-emerald-300 text-[11px] font-mono truncate"
                     >
-                      <option value="">Default System Output</option>
-                      {outputDevices.map((d, idx) => (
-                        <option key={`out-pop-${d.deviceId}-${idx}`} value={d.deviceId}>
-                          {d.label || `Output Port (${d.deviceId.slice(0, 6)})`}
-                        </option>
-                      ))}
-                    </select>
+                      {outputDevices.find((d) => d.deviceId === activeOutputDeviceId)?.label || 'Default System Output'}
+                    </div>
                   </div>
                 )}
               </div>

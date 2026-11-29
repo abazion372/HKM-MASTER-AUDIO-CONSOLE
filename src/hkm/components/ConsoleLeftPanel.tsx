@@ -1251,69 +1251,21 @@ export const ConsoleLeftPanel: React.FC<ConsoleLeftPanelProps> = ({
                                 style={{ width: `${meterPct}%` }}
                               />
                             </div>
-                            {onUpdateZone ? (
-                              <select
-                                aria-label={`${jack.label} jack zone assignment`}
-                                value={zoneOnJack?.id ?? ''}
-                                disabled={locked}
-                                onChange={(e) => {
-                                  const nextZoneId = e.target.value;
-                                  // Conflict-free swap: clear whatever zone
-                                  // currently occupies this jack, then land the
-                                  // chosen zone on it (one zone per jack).
-                                  if (zoneOnJack && zoneOnJack.id !== nextZoneId) {
-                                    onUpdateZone(zoneOnJack.id, { outputJackId: undefined });
-                                  }
-                                  if (nextZoneId) {
-                                    onUpdateZone(nextZoneId, { outputJackId: jack.jackId });
-                                  }
-                                }}
-                                title={`Assign a speaker zone to the ${jack.jackColorName} ${jack.label} jack — one zone per jack (selecting swaps automatically)`}
-                                className="w-[86px] h-6 px-1 rounded border border-[#293544] bg-[#0B1017] text-slate-200 text-[8.5px] cursor-pointer disabled:opacity-45 shrink-0"
-                              >
-                                <option value="">— open jack —</option>
-                                {zones.map((z) => (
-                                  <option key={z.id} value={z.id}>
-                                    {z.name}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <span className="font-mono text-[8px] text-slate-500 shrink-0">
-                                {zoneOnJack ? zoneOnJack.name : 'open'}
-                              </span>
-                            )}
+                            <span
+                              className={`font-mono text-[8px] shrink-0 px-1.5 py-0.5 rounded border ${
+                                zoneOnJack
+                                  ? 'bg-teal-950/50 border-teal-500/40 text-teal-200 font-bold'
+                                  : 'bg-[#090D12] border-[#293544] text-slate-500'
+                              }`}
+                              title="Edit jack wiring in Matrix → Traceable Output Patchbay"
+                            >
+                              {zoneOnJack ? zoneOnJack.name : 'open'}
+                            </span>
                           </div>
                         );
                       })}
 
-                      {/* Bay footer: auto-assign, sink activation, Windows config */}
-                      <div className="flex items-center gap-1">
-                        {onUpdateZone && autoPatches.length > 0 && (
-                          <button
-                            type="button"
-                            disabled={locked}
-                            onClick={() => {
-                              for (const p of autoPatches) onUpdateZone(p.zoneId, p.patch);
-                            }}
-                            title="Church-install auto patch: Main PA → FRONT (green), Sub → CENTER/SUB (orange), Overflow/Rear-fill → REAR (black), Stage monitor → SIDE (grey). Aux jacks are manual-assign only."
-                            className="flex-1 h-6 rounded border border-teal-500/45 bg-teal-950/35 hover:bg-teal-900/50 text-teal-200 font-mono text-[8px] font-bold cursor-pointer disabled:opacity-45"
-                          >
-                            AUTO-ASSIGN ZONES
-                          </button>
-                        )}
-                        {!isSink && onSelectOutputDevice && (
-                          <button
-                            type="button"
-                            disabled={locked}
-                            onClick={() => onSelectOutputDevice(deviceId)}
-                            title="Make this multi-channel card the Master PA sink — its jacks then carry the zone patch above"
-                            className="flex-1 h-6 rounded border border-emerald-500/45 bg-emerald-950/35 hover:bg-emerald-900/50 text-emerald-200 font-mono text-[8px] font-bold cursor-pointer disabled:opacity-45"
-                          >
-                            SET AS MASTER PA
-                          </button>
-                        )}
-                      </div>
+                      {/* Bay footer: read-only status — wiring is managed in Matrix → Traceable Output Patchbay */}
                       <div
                         className="flex items-center gap-1.5 px-1 py-0.5 rounded border border-[#2A3644] bg-[#0C1118] font-mono text-[7px] font-bold tracking-wider text-slate-400"
                         title={`${jackRouterStatus} · ${
@@ -1554,34 +1506,6 @@ export const ConsoleLeftPanel: React.FC<ConsoleLeftPanelProps> = ({
                       )}
                     </div>
 
-                    {onUpdateZone && zones.length > 0 && (
-                      <div className="pt-0.5">
-                        <select
-                          aria-label={`Route speaker zone simultaneously to ${devLabel}`}
-                          value=""
-                          disabled={locked}
-                          onChange={(e) => {
-                            const zoneId = e.target.value;
-                            if (!zoneId) return;
-                            onUpdateZone(zoneId, {
-                              hardwareOutputId: dev.deviceId,
-                              hardwareOutput: devLabel,
-                              outputJackId: undefined,
-                              mute: false,
-                            });
-                          }}
-                          className="w-full h-6 px-1.5 rounded border border-[#2C394A] bg-[#0B1017] text-teal-200 font-mono text-[8.5px] cursor-pointer disabled:opacity-45"
-                        >
-                          <option value="">+ ROUTE ZONE…</option>
-                          {zones.map((z) => (
-                            <option key={z.id} value={z.id}>
-                              {z.hardwareOutputId === dev.deviceId ? `✓ ${z.name} (${z.role})` : `→ ${z.name} (${z.role})`}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-
                     {(isMasterOut || isStreamOut) && (
                       <div className="space-y-0.5 pt-0.5">
                         <div className="flex justify-between text-[8px] font-mono text-slate-400">
@@ -1599,32 +1523,20 @@ export const ConsoleLeftPanel: React.FC<ConsoleLeftPanelProps> = ({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-2 gap-1 pt-0.5">
-                      <button
-                        type="button"
-                        disabled={locked}
-                        onClick={() => onSelectOutputDevice(dev.deviceId)}
-                        className={`py-1 rounded font-mono text-[8.5px] font-bold cursor-pointer disabled:opacity-45 ${
-                          isMasterOut
-                            ? 'bg-emerald-600 text-white border border-emerald-300'
-                            : 'hw-top-btn'
-                        }`}
-                      >
-                        {isMasterOut ? '✓ Master PA' : 'Set Master PA'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={locked}
-                        onClick={() => onSelectStreamOutputDevice(isStreamOut ? '' : dev.deviceId)}
-                        className={`py-1 rounded font-mono text-[8.5px] font-bold cursor-pointer disabled:opacity-45 ${
-                          isStreamOut
-                            ? 'bg-violet-600 text-white border border-violet-300'
-                            : 'hw-top-btn'
-                        }`}
-                      >
-                        {isStreamOut ? '✓ Stream OBS' : 'Set Stream OBS'}
-                      </button>
-                    </div>
+                    {(isMasterOut || isStreamOut) && (
+                      <div className="flex items-center gap-1 pt-0.5 font-mono text-[8px]">
+                        {isMasterOut && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-600/25 text-emerald-300 border border-emerald-500/40 font-bold">
+                            ✓ Master PA
+                          </span>
+                        )}
+                        {isStreamOut && (
+                          <span className="px-1.5 py-0.5 rounded bg-violet-600/25 text-violet-300 border border-violet-500/40 font-bold">
+                            ✓ Stream OBS
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })

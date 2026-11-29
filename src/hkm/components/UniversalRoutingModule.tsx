@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { Cable, GitBranch, Mic, Plus, RefreshCw, ShieldCheck, Sliders, Speaker, Trash2 } from 'lucide-react';
 import type { DspConfig, InputChannel, SpeakerZone } from '../types/audio.ts';
+import type { OutputJackEndpoint } from '../utils/jackTopology';
 import { RotaryKnob } from './StudioControls.tsx';
 import { openHelpTopic } from './HelpDeskModule.tsx';
+import { TraceableOutputPatchbay } from './TraceableOutputPatchbay';
 
 interface UniversalRoutingModuleProps {
   channels: InputChannel[];
@@ -14,6 +16,7 @@ interface UniversalRoutingModuleProps {
   onRemoveZone?: (id: string) => void;
   inputDevices?: MediaDeviceInfo[];
   outputDevices?: MediaDeviceInfo[];
+  outputJackEndpoints?: OutputJackEndpoint[];
   preferredOutputDeviceId?: string;
   preferredStreamOutputDeviceId?: string;
   onSelectOutputDevice?: (deviceId: string) => void;
@@ -24,6 +27,7 @@ interface UniversalRoutingModuleProps {
   ) => Promise<{ inputs: MediaDeviceInfo[]; outputs: MediaDeviceInfo[] }>;
   zones: SpeakerZone[];
   dsp: DspConfig;
+  engineRunning?: boolean;
   onOpenSignalJourney: (channelId: string) => void;
 }
 
@@ -53,6 +57,7 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
   onRemoveZone,
   inputDevices = [],
   outputDevices = [],
+  outputJackEndpoints = [],
   preferredOutputDeviceId = '',
   preferredStreamOutputDeviceId = '',
   onSelectOutputDevice,
@@ -60,6 +65,7 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
   onScanAudioDevices,
   zones,
   dsp,
+  engineRunning = false,
   onOpenSignalJourney,
 }) => {
   const [selectedChannelId, setSelectedChannelId] = useState(channels[0]?.id ?? 'ch-1');
@@ -364,202 +370,32 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
           </div>
         </div>
 
-        {/* OUTPUT SPEAKERS / PORTS: Auto-Scanned at Startup + Manual Assignment (Unlimited) */}
-        <div className="p-4 rounded-xl border border-violet-500/30 bg-[#080C14] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Speaker className="w-4 h-4 text-violet-400" />
-              <div>
-                <h3
-                  className="font-display text-sm font-bold text-white"
-                  title="Output Speaker & Port Assignment"
-                >
-                  OUTPUT ZONES · PORTS ({zones.length})
-                </h3>
-                <p className="font-mono text-[10px] text-slate-400 hw-engraved">
-                  {outputDevices.length} PORTS · FRONT / REAR / SUBS / FREE
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-              <button
-                type="button"
-                disabled={scanningPorts}
-                onClick={() => void handleScanAndAutoAssignOutputs(false)}
-                title="Scan output devices"
-                className="px-2 py-1 rounded font-bold cursor-pointer disabled:opacity-50 hw-key"
-              >
-                SCAN
-              </button>
-              <button
-                type="button"
-                disabled={scanningPorts}
-                onClick={() => void handleScanAndAutoAssignOutputs(true)}
-                title="Scan and auto-assign zones to output ports"
-                className="px-2 py-1 rounded font-bold cursor-pointer disabled:opacity-50 hw-key !bg-none !border-emerald-400/50 !bg-emerald-500/20 !text-emerald-200"
-              >
-                AUTO-ASSIGN
-              </button>
-              {onAddZone && (
-                <div className="flex items-center gap-1">
-                  <select
-                    aria-label="New Speaker Role"
-                    value={newZoneRole}
-                    onChange={(e) => setNewZoneRole(e.target.value as SpeakerZone['role'])}
-                    className="bg-[#0D121F] border border-violet-500/40 rounded px-1.5 py-1 text-violet-200 text-[10px]"
-                  >
-                    {SPEAKER_ROLE_OPTIONS.map((r) => (
-                      <option key={r.value} value={r.value}>
-                        {r.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const roleLabel =
-                        SPEAKER_ROLE_OPTIONS.find((r) => r.value === newZoneRole)?.label ?? 'Speaker';
-                      onAddZone(`${roleLabel} ${zones.length + 1}`, newZoneRole);
-                    }}
-                    title="Add speaker zone"
-                    className="px-2 py-1 rounded font-bold flex items-center gap-1 cursor-pointer hw-key !bg-none !border-violet-400/60 !bg-violet-500/25 !text-violet-100"
-                  >
-                    <Plus className="w-3 h-3" />
-                    ADD
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="p-2.5 rounded-lg border border-emerald-500/30 bg-emerald-950/20 grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[10px]">
-            <label className="space-y-1 block">
-              <span
-                className="text-slate-300 font-bold uppercase block hw-engraved"
-                title="1. Physical speaker / PA output (built-in / DAC)"
-              >
-                1 · MAIN PA OUT
-              </span>
-              <select
-                aria-label="Physical Speaker Output"
-                title="Physical speaker / PA output (built-in / DAC)"
-                value={preferredOutputDeviceId}
-                onChange={(e) => onSelectOutputDevice?.(e.target.value)}
-                className="w-full bg-[#070A10] border border-slate-700 rounded px-2 py-1 text-slate-200"
-              >
-                <option value="">System Default</option>
-                {outputDevices.map((d, idx) => (
-                  <option key={`phys-${d.deviceId}-${idx}`} value={d.deviceId}>
-                    {d.label || `Speaker Output ${idx + 1}`}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="space-y-1 block">
-              <span
-                className="text-emerald-300 font-bold uppercase block hw-engraved !text-emerald-300"
-                title="2. Optional secondary playback device"
-              >
-                2 · SECONDARY OUT
-              </span>
-              <select
-                aria-label="Optional Secondary Stream Output Device"
-                title="Optional secondary playback device — not needed for OBS app capture"
-                value={preferredStreamOutputDeviceId}
-                onChange={(e) => onSelectStreamOutputDevice?.(e.target.value)}
-                className="w-full bg-[#070A10] border border-emerald-500/40 rounded px-2 py-1 text-emerald-200"
-              >
-                <option value="">Disabled</option>
-                {outputDevices.map((d, idx) => (
-                  <option key={`vb-${d.deviceId}-${idx}`} value={d.deviceId}>
-                    {d.label || `Virtual / Stream Output ${idx + 1}`}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          {/* OBS capture note — engraved chip; full OBS route explained in
-              Help Desk → Livestream */}
-          <div className="flex items-center justify-between gap-2 px-1">
-            <span
-              className="flex items-center gap-1.5 font-mono text-[9px] font-bold tracking-wider text-slate-400"
-              title="OBS can capture HKM's processed application audio with its built-in Application Audio Capture source. This optional second playback route is not an OBS input and does not require a virtual cable."
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              OBS APP CAPTURE · ROUTE 2 OPTIONAL · NO CABLE
-            </span>
-            <button
-              type="button"
-              onClick={() => openHelpTopic('routing')}
-              title="Routing & OBS second-route guide — Help Desk"
-              className="px-2 py-0.5 rounded border border-[#2A3646] bg-[#0A0F16] text-slate-300 hover:text-white hover:border-teal-400/50 font-mono text-[9px] font-bold tracking-wider cursor-pointer shrink-0"
-            >
-              ROUTE GUIDE
-            </button>
-          </div>
-
-          <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-            {zones.map((z) => (
-              <div
-                key={z.id}
-                className="grid grid-cols-12 items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-800 bg-[#0D121F] font-mono text-[11px]"
-              >
-                <input
-                  type="text"
-                  value={z.name}
-                  onChange={(e) => onUpdateZone?.(z.id, { name: e.target.value })}
-                  aria-label={`Speaker Zone ${z.name} Name`}
-                  className="col-span-3 bg-[#070A10] border border-slate-700 rounded px-2 py-1 text-white text-[11px] focus:outline-none focus:border-violet-400"
-                />
-                <select
-                  aria-label={`Speaker Zone ${z.name} Role`}
-                  value={z.role}
-                  onChange={(e) =>
-                    onUpdateZone?.(z.id, { role: e.target.value as SpeakerZone['role'] })
-                  }
-                  className="col-span-3 bg-[#070A10] border border-slate-700 rounded px-1.5 py-1 text-violet-200 text-[10px] focus:outline-none focus:border-violet-400"
-                >
-                  {SPEAKER_ROLE_OPTIONS.map((r) => (
-                    <option key={r.value} value={r.value}>
-                      {r.label}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label={`Speaker Zone ${z.name} System Output Port`}
-                  value={z.hardwareOutputId ?? ''}
-                  onChange={(e) => {
-                    const devId = e.target.value;
-                    const dev = outputDevices.find((d) => d.deviceId === devId);
-                    onUpdateZone?.(z.id, {
-                      hardwareOutputId: devId || undefined,
-                      hardwareOutput: dev?.label || (devId ? devId : 'System Default'),
-                    });
-                  }}
-                  className="col-span-5 bg-[#070A10] border border-slate-700 rounded px-1.5 py-1 text-slate-200 text-[11px] focus:outline-none focus:border-violet-400"
-                >
-                  <option value="">System Default Output</option>
-                  {outputDevices.map((d, idx) => (
-                    <option key={`${d.deviceId}-${idx}`} value={d.deviceId}>
-                      {d.label || `System Output ${idx + 1}`}
-                    </option>
-                  ))}
-                </select>
-                <div className="col-span-1 flex justify-end">
-                  {onRemoveZone && zones.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => onRemoveZone(z.id)}
-                      title="Remove Speaker Output"
-                      className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
+        {/* TRACEABLE OUTPUT WIRING PATCHBAY: Single Source of Truth */}
+        <div className="xl:col-span-2">
+          <TraceableOutputPatchbay
+            zones={zones}
+            outputDevices={outputDevices}
+            outputJackEndpoints={outputJackEndpoints}
+            preferredOutputDeviceId={preferredOutputDeviceId}
+            preferredStreamOutputDeviceId={preferredStreamOutputDeviceId}
+            onSelectOutputDevice={onSelectOutputDevice}
+            onSelectStreamOutputDevice={onSelectStreamOutputDevice}
+            onUpdateZone={onUpdateZone}
+            onAddZone={
+              onAddZone
+                ? (name, role) =>
+                    onAddZone(
+                      name || `Speaker Zone ${zones.length + 1}`,
+                      role || 'main-lr'
+                    )
+                : undefined
+            }
+            onRemoveZone={onRemoveZone}
+            onScanAudioDevices={
+              onScanAudioDevices ? () => onScanAudioDevices(true, 'slot-new') : undefined
+            }
+            engineRunning={engineRunning}
+          />
         </div>
       </div>
 
