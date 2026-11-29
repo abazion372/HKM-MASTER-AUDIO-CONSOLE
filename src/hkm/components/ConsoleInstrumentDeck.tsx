@@ -637,7 +637,7 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
                           max={10}
                           step={0.5}
                           disabled={locked}
-                          value={ch.faderDb}
+                          value={typeof ch.faderDb === 'number' && Number.isFinite(ch.faderDb) ? ch.faderDb : 0}
                           onChange={(e) => onUpdateChannel(ch.id, { faderDb: Number(e.target.value) })}
                           className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize"
                           style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
