@@ -3,7 +3,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Cable,
+  Disc,
   Guitar,
+  Mic,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Sliders,
@@ -21,7 +25,7 @@ import type {
 } from '../types/audio.ts';
 import { countEngagedFx } from '../audio/fx/fxDefinition.ts';
 import { ChannelFxRackPanel } from './ChannelFxRack.tsx';
-import { ConsolePushButton, RotaryKnob, SegmentedLedMeter } from './StudioControls.tsx';
+import { RotaryKnob, SegmentedLedMeter } from './StudioControls.tsx';
 
 export interface StageMixingConsoleProps {
   channels: InputChannel[];
@@ -45,12 +49,38 @@ export interface StageMixingConsoleProps {
   onNextStage: () => void;
 }
 
-const DCA_OPTIONS: DcaGroupName[] = [
+const DCA_CYCLE: DcaGroupName[] = [
   'None',
   'DCA 1 · Vox',
   'DCA 2 · Band',
   'DCA 3 · Choir',
   'DCA 4 · Speech',
+];
+
+const CATEGORY_CYCLE: InputSourceCategory[] = ['mic', 'instrument', 'media', 'line', 'additional'];
+
+const CATEGORY_META: Record<
+  InputSourceCategory,
+  { short: string; label: string; icon: React.FC<{ className?: string }> }
+> = {
+  mic: { short: 'VOX', label: 'Microphone', icon: Mic },
+  instrument: { short: 'INST', label: 'Instrument', icon: Guitar },
+  media: { short: 'MEDIA', label: 'Media / PC', icon: Disc },
+  line: { short: 'LINE', label: 'Line In', icon: Cable },
+  additional: { short: 'AUX', label: 'Additional', icon: MoreHorizontal },
+};
+
+const PRECISION_FADER_MARKS = [
+  { label: '+10', pct: 97 },
+  { label: '+5', pct: 89 },
+  { label: '0', pct: 81 },
+  { label: '-3', pct: 74 },
+  { label: '-6', pct: 67 },
+  { label: '-12', pct: 55 },
+  { label: '-18', pct: 44 },
+  { label: '-24', pct: 33 },
+  { label: '-36', pct: 18 },
+  { label: '-∞', pct: 4 },
 ];
 
 function inferCategory(ch: InputChannel): InputSourceCategory {
@@ -88,6 +118,57 @@ function inferCategory(ch: InputChannel): InputSourceCategory {
   return 'additional';
 }
 
+interface TactileSiliconeKeyProps {
+  label: string;
+  active: boolean;
+  tone: 'slate' | 'amber' | 'violet' | 'red' | 'emerald' | 'sky';
+  disabled?: boolean;
+  onClick: () => void;
+  title?: string;
+  compact?: boolean;
+}
+
+const TactileSiliconeKey: React.FC<TactileSiliconeKeyProps> = ({
+  label,
+  active,
+  tone,
+  disabled,
+  onClick,
+  title,
+  compact = false,
+}) => {
+  const activeStyles: Record<TactileSiliconeKeyProps['tone'], string> = {
+    slate:
+      'bg-gradient-to-b from-[#6C809C] to-[#4A5C75] border-[#9BB0CC] text-white shadow-[0_0_10px_rgba(148,163,184,0.45),inset_0_1px_0_rgba(255,255,255,0.35)]',
+    amber:
+      'bg-gradient-to-b from-[#E8943A] to-[#B86318] border-[#FFCA80] text-slate-950 shadow-[0_0_12px_rgba(245,158,11,0.55),inset_0_1px_0_rgba(255,255,255,0.45)]',
+    violet:
+      'bg-gradient-to-b from-[#9B4CE8] to-[#6B21A8] border-[#D8B4FE] text-white shadow-[0_0_12px_rgba(168,85,247,0.55),inset_0_1px_0_rgba(255,255,255,0.35)]',
+    red:
+      'bg-gradient-to-b from-[#EF4444] to-[#B91C1C] border-[#FCA5A5] text-white shadow-[0_0_12px_rgba(239,68,68,0.6),inset_0_1px_0_rgba(255,255,255,0.35)]',
+    emerald:
+      'bg-gradient-to-b from-[#22C55E] to-[#15803D] border-[#86EFAC] text-slate-950 shadow-[0_0_12px_rgba(34,197,94,0.55),inset_0_1px_0_rgba(255,255,255,0.4)]',
+    sky:
+      'bg-gradient-to-b from-[#38BDF8] to-[#0284C7] border-[#BAE6FD] text-slate-950 shadow-[0_0_12px_rgba(56,189,248,0.55),inset_0_1px_0_rgba(255,255,255,0.4)]',
+  };
+
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      title={title}
+      className={`${compact ? 'h-6 text-[8.5px]' : 'h-7 text-[9.5px]'} rounded-md border font-mono font-black tracking-wider flex items-center justify-center transition-all cursor-pointer active:translate-y-px disabled:opacity-35 ${
+        active
+          ? activeStyles[tone]
+          : 'bg-gradient-to-b from-[#3B4B62] to-[#233042] border-[#4E627D]/70 text-slate-200 hover:border-sky-400/60 shadow-[inset_0_1px_0_rgba(255,255,255,0.18),0_2px_4px_rgba(0,0,0,0.45)]'
+      }`}
+    >
+      {label}
+    </button>
+  );
+};
+
 export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   channels,
   inputDevices,
@@ -107,17 +188,17 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   onNextStage,
 }) => {
   const [showBindInactivePopover, setShowBindInactivePopover] = useState(false);
+  const [editingName, setEditingName] = useState(false);
 
   const availableDeviceIds = useMemo(
     () => new Set(inputDevices.map((d) => d.deviceId).filter(Boolean)),
     [inputDevices]
   );
 
-  // Determine which input channels are actively available (connected hardware input
-  // or active desktop/test source). Inactive/empty channels stay hidden from the active tabs.
+  // Only available / connected input channels appear active in the top tab rail
   const { activeChannels, inactiveChannels } = useMemo(() => {
-    const anyExplicitlyBound = channels.some(
-      (c) => Boolean(c.hardwareInputId && availableDeviceIds.has(c.hardwareInputId))
+    const anyExplicitlyBound = channels.some((c) =>
+      Boolean(c.hardwareInputId && availableDeviceIds.has(c.hardwareInputId))
     );
     const active: InputChannel[] = [];
     const inactive: InputChannel[] = [];
@@ -149,7 +230,6 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
     [activeChannels, channels, selectedChannelId]
   );
 
-  // Keep selectedChannelId synced to an available active channel tab
   useEffect(() => {
     if (activeChannel && activeChannel.id !== selectedChannelId) {
       onSelectChannel(activeChannel.id);
@@ -178,11 +258,16 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   const chLvl = channelLevels[activeChannel.index - 1];
   const chRms = engineRunning && chLvl && Number.isFinite(chLvl.rmsDb) ? chLvl.rmsDb : -96;
   const chPeak = engineRunning && chLvl && Number.isFinite(chLvl.peakDb) ? chLvl.peakDb : -96;
+  const chMeterPct =
+    engineRunning && !activeChannel.mute
+      ? Math.max(0, Math.min(100, ((chRms + 60) / 60) * 100))
+      : 0;
+
   const faderDb =
     typeof activeChannel.faderDb === 'number' && Number.isFinite(activeChannel.faderDb)
       ? activeChannel.faderDb
       : 0;
-  const faderPct = Math.max(4, Math.min(96, ((faderDb + 48) / 58) * 100));
+  const faderPct = Math.max(3, Math.min(97, ((faderDb + 48) / 58) * 100));
   const gainDb =
     typeof activeChannel.gainDb === 'number' && Number.isFinite(activeChannel.gainDb)
       ? activeChannel.gainDb
@@ -193,37 +278,130 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
       : 0;
   const mode: ChannelInputMode = activeChannel.inputMode || 'mic';
   const cat = inferCategory(activeChannel);
+  const CatIcon = CATEGORY_META[cat].icon;
 
   const postL = Number.isFinite(telemetry.postLRmsDb) ? telemetry.postLRmsDb : -96;
   const postR = Number.isFinite(telemetry.postRRmsDb) ? telemetry.postRRmsDb : -96;
   const postPeakL = Number.isFinite(telemetry.postLPeakDb) ? telemetry.postLPeakDb : -96;
   const postPeakR = Number.isFinite(telemetry.postRPeakDb) ? telemetry.postRPeakDb : -96;
+  const masterMeterPct = engineRunning
+    ? Math.max(0, Math.min(100, ((Math.max(postL, postR) + 60) / 60) * 100))
+    : 0;
+
   const engagedFxCount = activeChannel.fxRack ? countEngagedFx(activeChannel.fxRack) : 0;
 
+  const cycleDca = () => {
+    const cur = DCA_CYCLE.indexOf(activeChannel.dcaGroup);
+    const next = DCA_CYCLE[(cur + 1) % DCA_CYCLE.length];
+    onUpdateChannel(activeChannel.id, { dcaGroup: next });
+  };
+
+  const cycleCategory = () => {
+    const cur = CATEGORY_CYCLE.indexOf(cat);
+    const next = CATEGORY_CYCLE[(cur + 1) % CATEGORY_CYCLE.length];
+    onUpdateChannel(activeChannel.id, { inputCategory: next });
+  };
+
+  const cycleInputMode = () => {
+    const modes: ChannelInputMode[] = ['mic', 'line', 'inst'];
+    const next = modes[(modes.indexOf(mode) + 1) % modes.length];
+    onUpdateChannel(activeChannel.id, {
+      inputMode: next,
+      phantom48v: next === 'inst' ? false : activeChannel.phantom48v,
+    });
+  };
+
   return (
-    <div className="h-full flex flex-col gap-2.5 p-3 bg-[#060B14] overflow-hidden">
-      {/* TOP BAR: Unified Stage 1 Header + Capture Mode + Scan */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl border border-cyan-500/35 bg-[#091222]">
-        <div className="flex items-center gap-2.5">
-          <Sliders className="w-4 h-4 text-cyan-400" />
-          <div>
-            <div className="font-mono text-[9.5px] font-bold uppercase tracking-widest text-cyan-400">
-              STAGE 1 OF 6 · UNIFIED INPUT &amp; MIXING CONSOLE
-            </div>
-            <h2 className="font-mono text-sm font-black text-white">
-              Active Input Selector, Reusable Channel Strip &amp; Dedicated FX Insert Rack
-            </h2>
+    <div className="h-full flex flex-col gap-2 p-2.5 bg-[#050911] overflow-hidden">
+      {/* TOP BAR: Compact Stage Header + Active Input Channel Tabs Combined Cleanly */}
+      <div className="shrink-0 relative flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl border border-[#1B355B] bg-[#071122]">
+        <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">
+          <div className="flex items-center gap-1.5 pr-2 border-r border-slate-800">
+            <Sliders className="w-3.5 h-3.5 text-sky-400" />
+            <span className="font-mono text-[10px] font-black uppercase tracking-wider text-sky-300">
+              STAGE 1 · ACTIVE INPUTS ({activeChannels.length})
+            </span>
           </div>
+
+          {activeChannels.map((ch) => {
+            const isSelected = ch.id === activeChannel.id;
+            const lvl = channelLevels[ch.index - 1];
+            const hasSignal = engineRunning && lvl && Number.isFinite(lvl.rmsDb) && lvl.rmsDb > -55;
+            const fxCount = ch.fxRack ? countEngagedFx(ch.fxRack) : 0;
+            const tabCat = CATEGORY_META[inferCategory(ch)].short;
+
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => {
+                  setEditingName(false);
+                  onSelectChannel(ch.id);
+                }}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-mono text-[10.5px] font-bold transition-all cursor-pointer ${
+                  isSelected
+                    ? 'border-[#3898FF] bg-gradient-to-b from-[#174280] to-[#0D2852] text-white shadow-[0_0_14px_rgba(56,152,255,0.45)]'
+                    : 'border-[#1E3454] bg-[#0B172B] text-slate-300 hover:border-sky-400/60 hover:text-white'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    ch.mute
+                      ? 'bg-rose-500'
+                      : hasSignal
+                        ? 'bg-[#39FF14] shadow-[0_0_8px_#39FF14]'
+                        : 'bg-emerald-500/70'
+                  }`}
+                />
+                <span className="text-sky-300 text-[9.5px]">
+                  {ch.index}·{tabCat}
+                </span>
+                <span className="max-w-[120px] truncate">{ch.name}</span>
+                {ch.mute && (
+                  <span className="px-1 rounded bg-rose-950 text-rose-300 text-[8px]">M</span>
+                )}
+                {ch.solo && (
+                  <span className="px-1 rounded bg-emerald-950 text-emerald-300 text-[8px]">S</span>
+                )}
+                {fxCount > 0 && (
+                  <span className="px-1 rounded bg-violet-950 text-violet-300 text-[8px]">
+                    FX:{fxCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+
+          {inactiveChannels.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowBindInactivePopover((v) => !v)}
+              className="px-2 py-1 rounded-lg border border-slate-800 bg-[#050A14] text-slate-500 hover:text-slate-300 hover:border-slate-600 font-mono text-[9.5px] cursor-pointer"
+              title="Inactive input slots have no connected hardware input. Click to bind an available hardware port."
+            >
+              {inactiveChannels.length} Inactive
+            </button>
+          )}
+          {!locked && (
+            <button
+              type="button"
+              onClick={() => onAddChannel(`Input ${channels.length + 1}`, 'Vocal Mic')}
+              className="flex items-center gap-0.5 px-2 py-1 rounded-lg bg-sky-600/20 hover:bg-sky-600 border border-sky-500/40 text-sky-200 hover:text-white font-mono text-[9.5px] font-bold cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+              ADD
+            </button>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-          {/* Source Mode Switch */}
+        {/* Right Controls: Capture Mode, Scan, Clear Solos, Stage 2 Next */}
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] shrink-0">
           <div className="flex items-center rounded-lg border border-slate-700 bg-[#050910] p-0.5">
             {(
               [
-                { id: 'live-mic', label: 'Hardware' },
-                { id: 'desktop-audio', label: 'Media / PC' },
-                { id: 'pink-noise', label: 'Pink Noise' },
+                { id: 'live-mic', label: 'HW' },
+                { id: 'desktop-audio', label: 'PC' },
+                { id: 'pink-noise', label: 'Pink' },
               ] as const
             ).map((src) => (
               <button
@@ -231,7 +409,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                 type="button"
                 disabled={locked}
                 onClick={() => onChangeAudioSource(src.id)}
-                className={`px-2 py-1 rounded font-bold cursor-pointer disabled:opacity-40 ${
+                className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 ${
                   audioSource === src.id
                     ? 'bg-sky-600 text-white'
                     : 'text-slate-400 hover:text-white'
@@ -245,10 +423,10 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
           <button
             type="button"
             onClick={onScanAudioDevices}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-700 bg-[#0C1524] hover:bg-slate-800 text-cyan-300 font-bold cursor-pointer"
+            className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-700 bg-[#0C1524] hover:bg-slate-800 text-cyan-300 font-bold cursor-pointer"
           >
             <RefreshCw className="w-3 h-3" />
-            SCAN ({inputDevices.length})
+            {inputDevices.length}
           </button>
 
           {anySolo && (
@@ -256,123 +434,42 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
               type="button"
               disabled={locked}
               onClick={onClearSolos}
-              className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/60 text-amber-200 font-bold cursor-pointer"
+              className="px-2 py-1 rounded-lg bg-amber-500/20 border border-amber-400/60 text-amber-200 font-bold cursor-pointer"
             >
-              CLEAR SOLOS
+              CLR SOLO
             </button>
           )}
 
           <button
             type="button"
             onClick={onNextStage}
-            className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
+            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
           >
-            Stage 2: Main DSP
-            <ArrowRight className="w-3.5 h-3.5" />
+            Stage 2: DSP
+            <ArrowRight className="w-3 h-3" />
           </button>
         </div>
-      </div>
 
-      {/* ACTIVE INPUT CHANNEL TABS RAIL (Only available inputs appear active; empty slots stay inactive) */}
-      <div className="shrink-0 relative flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border border-slate-800 bg-[#080F1C]">
-        <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">
-          <span className="font-mono text-[9.5px] font-bold uppercase tracking-wider text-emerald-400 px-1.5">
-            ACTIVE INPUTS ({activeChannels.length}):
-          </span>
-
-          {activeChannels.map((ch) => {
-            const isSelected = ch.id === activeChannel.id;
-            const lvl = channelLevels[ch.index - 1];
-            const hasSignal = engineRunning && lvl && Number.isFinite(lvl.rmsDb) && lvl.rmsDb > -55;
-            const fxCount = ch.fxRack ? countEngagedFx(ch.fxRack) : 0;
-
-            return (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => onSelectChannel(ch.id)}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border font-mono text-[11px] font-bold transition-all cursor-pointer ${
-                  isSelected
-                    ? 'border-cyan-400 bg-gradient-to-r from-cyan-600/35 to-sky-700/35 text-white shadow-[0_0_14px_rgba(34,211,238,0.28)]'
-                    : 'border-slate-700/80 bg-[#0D1627] text-slate-300 hover:border-cyan-500/50 hover:text-white'
-                }`}
-              >
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    ch.mute
-                      ? 'bg-rose-500'
-                      : hasSignal
-                        ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
-                        : 'bg-emerald-500/60'
-                  }`}
-                />
-                <span className="text-cyan-300 text-[10px]">IN {ch.index}</span>
-                <span className="max-w-[130px] truncate">{ch.name}</span>
-                {ch.mute && (
-                  <span className="px-1 rounded bg-rose-950 text-rose-300 text-[8.5px]">M</span>
-                )}
-                {ch.solo && (
-                  <span className="px-1 rounded bg-emerald-950 text-emerald-300 text-[8.5px]">S</span>
-                )}
-                {fxCount > 0 && (
-                  <span className="px-1 rounded bg-violet-950 text-violet-300 text-[8.5px]">
-                    FX:{fxCount}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Inactive Slots Indicator + Bind Hardware Input Control */}
-        <div className="flex items-center gap-1.5 font-mono text-[10px] shrink-0">
-          {inactiveChannels.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowBindInactivePopover((v) => !v)}
-              className="px-2.5 py-1 rounded-lg border border-slate-800 bg-[#060A12] text-slate-500 hover:text-slate-300 hover:border-slate-600 cursor-pointer"
-              title="Inactive input channels have no connected hardware input. Click to bind an available hardware port."
-            >
-              {inactiveChannels.length} Inactive
-            </button>
-          )}
-          {!locked && (
-            <button
-              type="button"
-              onClick={() => {
-                onAddChannel(`Input ${channels.length + 1}`, 'Vocal Mic');
-              }}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600/25 hover:bg-sky-600 border border-sky-500/40 text-sky-200 hover:text-white font-bold cursor-pointer"
-            >
-              <Plus className="w-3 h-3" />
-              ADD INPUT
-            </button>
-          )}
-        </div>
-
-        {/* Compact Popover to Bind an Inactive Slot to a Detected Hardware Input */}
+        {/* Inactive Slots Bind Popover */}
         {showBindInactivePopover && inactiveChannels.length > 0 && (
-          <div className="absolute right-2 top-full mt-1.5 z-40 w-80 rounded-xl border border-slate-700 bg-[#0B1220] p-3 shadow-2xl space-y-2 font-mono text-[10px]">
+          <div className="absolute left-6 top-full mt-1.5 z-40 w-80 rounded-xl border border-sky-500/40 bg-[#0A1528] p-3 shadow-2xl space-y-2 font-mono text-[10px]">
             <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
-              <span className="font-bold text-slate-300 uppercase">
+              <span className="font-bold text-sky-200 uppercase">
                 Inactive Input Slots ({inactiveChannels.length})
               </span>
               <button
                 type="button"
                 onClick={() => setShowBindInactivePopover(false)}
-                className="text-slate-500 hover:text-white cursor-pointer"
+                className="text-slate-400 hover:text-white cursor-pointer"
               >
                 Close
               </button>
             </div>
-            <p className="text-[9.5px] text-slate-400">
-              Bind a detected hardware device below to activate an inactive channel tab:
-            </p>
             <div className="space-y-1.5 max-h-52 overflow-y-auto">
               {inactiveChannels.map((ic) => (
                 <div
                   key={ic.id}
-                  className="p-2 rounded-lg border border-slate-800 bg-[#070C16] flex items-center justify-between gap-2 opacity-80"
+                  className="p-2 rounded-lg border border-slate-800 bg-[#060D1A] flex items-center justify-between gap-2"
                 >
                   <span className="text-slate-400 font-bold truncate">
                     IN {ic.index} · {ic.name}
@@ -384,7 +481,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                     onChange={(e) => {
                       if (e.target.value) handleActivateInactiveChannel(ic, e.target.value);
                     }}
-                    className="max-w-[140px] bg-[#05080F] border border-slate-700 rounded px-1.5 py-1 text-[9.5px] text-sky-200"
+                    className="max-w-[140px] bg-[#040810] border border-slate-700 rounded px-1.5 py-1 text-[9.5px] text-sky-200"
                   >
                     <option value="">
                       {inputDevices.length === 0 ? 'No HW inputs' : 'Bind HW port…'}
@@ -402,167 +499,363 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
         )}
       </div>
 
-      {/* MAIN 3-ZONE UNIFIED CONSOLE LAYOUT (Zero Interference Between Mixing & FX Inserts) */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 overflow-y-auto lg:overflow-hidden">
-        {/* ZONE A (Cols 1–4): SINGLE REUSABLE INPUT STAGEBOX & VERTICAL FADER BAY */}
-        <div className="lg:col-span-4 min-h-0 flex flex-col gap-2.5 overflow-y-auto pr-0.5">
-          {/* Input Source & Preamp Stagebox Card */}
-          <div className="rounded-xl border border-sky-500/35 bg-[#09111F] p-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="px-2 py-0.5 rounded bg-cyan-950 border border-cyan-500/40 font-mono text-[10px] font-black text-cyan-300">
-                IN {activeChannel.index} · ACTIVE
+      {/* ========================================================================
+          FIXED UNSCROLLABLE CONSOLE DECK (4 CLEAN NON-INTERFERING HARDWARE UNITS):
+          [1. SLIM LONG-FADER INPUT STRIP (216px)]
+          [2. SLIM MASTER STRIP (100px)]
+          [3. CHANNEL STRIP KNOBS & DYNAMICS RACK (246px)]
+          [4. DEDICATED FX INSERTS PEDALBOARD BAY (flex-1)]
+          ======================================================================== */}
+      <div className="flex-1 min-h-0 flex gap-2.5 overflow-hidden">
+        {/* 1. SLIM, FIXED, UNSCROLLABLE COBALT-BLUE HARDWARE INPUT STRIP (TRUE REAL-CONSOLE PROPORTIONS) */}
+        <div className="w-[216px] shrink-0 h-full overflow-hidden rounded-2xl border-2 border-[#2D8CFF]/85 bg-gradient-to-b from-[#0E2D5E] via-[#091E40] to-[#061328] shadow-[0_0_24px_rgba(37,99,235,0.32),inset_0_1px_0_rgba(147,197,253,0.45)] p-2 flex flex-col gap-1.5">
+          {/* Top Illuminated Cap ("1 VOX" + Icon + Channel Name) */}
+          <div className="shrink-0 rounded-xl border border-[#3B82F6]/45 bg-gradient-to-b from-[#133A73] to-[#0B2347] px-2 py-1.5 flex flex-col items-center gap-1 shadow-[inset_0_1px_0_rgba(191,219,254,0.3)] relative">
+            {channels.length > 1 && !locked && (
+              <button
+                type="button"
+                onClick={() => onRemoveChannel(activeChannel.id)}
+                title="Remove Channel"
+                className="absolute right-1.5 top-1.5 p-1 rounded text-slate-400 hover:text-rose-400 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={locked}
+              onClick={cycleCategory}
+              title="Click to cycle icon (VOX / INST / MEDIA / LINE / AUX)"
+              className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#091E40] border border-[#4EA1FF]/55 cursor-pointer hover:border-sky-300"
+            >
+              <span className="font-mono text-xs font-black text-white">{activeChannel.index}</span>
+              <CatIcon className="w-3.5 h-3.5 text-sky-300" />
+              <span className="font-mono text-[9px] font-bold tracking-widest text-sky-300">
+                {CATEGORY_META[cat].short}
               </span>
+            </button>
+
+            {editingName && !locked ? (
               <input
+                autoFocus
                 type="text"
-                disabled={locked}
                 value={activeChannel.name}
                 onChange={(e) => onUpdateChannel(activeChannel.id, { name: e.target.value })}
-                aria-label="Selected Input Channel Name"
-                className="flex-1 min-w-0 bg-[#050911] border border-slate-700 rounded px-2 py-1 font-mono text-xs font-bold text-white focus:outline-none focus:border-cyan-400"
-              />
-              {channels.length > 1 && !locked && (
-                <button
-                  type="button"
-                  onClick={() => onRemoveChannel(activeChannel.id)}
-                  title="Remove Input Channel"
-                  className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block font-mono text-[9px] uppercase text-slate-400 mb-1">
-                  Source Category
-                </label>
-                <select
-                  disabled={locked}
-                  aria-label="Input Source Category"
-                  value={cat}
-                  onChange={(e) =>
-                    onUpdateChannel(activeChannel.id, {
-                      inputCategory: e.target.value as InputSourceCategory,
-                    })
-                  }
-                  className="w-full bg-[#050911] border border-slate-700 rounded px-2 py-1 font-mono text-[10.5px] text-sky-200 focus:outline-none focus:border-cyan-400"
-                >
-                  <option value="mic">Microphone (Vocal)</option>
-                  <option value="instrument">Instrument (Guitar/Bass)</option>
-                  <option value="media">Media Player (USB/PC)</option>
-                  <option value="line">Line In (Aux/Other)</option>
-                  <option value="additional">Additional Input</option>
-                </select>
-              </div>
-              <div>
-                <label className="block font-mono text-[9px] uppercase text-slate-400 mb-1">
-                  DCA Group
-                </label>
-                <select
-                  disabled={locked}
-                  aria-label="Channel DCA Group"
-                  value={activeChannel.dcaGroup}
-                  onChange={(e) =>
-                    onUpdateChannel(activeChannel.id, {
-                      dcaGroup: e.target.value as DcaGroupName,
-                    })
-                  }
-                  className="w-full bg-[#050911] border border-slate-700 rounded px-2 py-1 font-mono text-[10.5px] text-slate-200 focus:outline-none focus:border-cyan-400"
-                >
-                  {DCA_OPTIONS.map((d) => (
-                    <option key={d} value={d}>
-                      {d}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block font-mono text-[9px] uppercase text-slate-400 mb-1">
-                Physical Hardware Input Port
-              </label>
-              <select
-                disabled={locked}
-                aria-label="Physical Hardware Input Port"
-                value={activeChannel.hardwareInputId ?? ''}
-                onChange={(e) => {
-                  const devId = e.target.value;
-                  const dev = inputDevices.find((d) => d.deviceId === devId);
-                  onUpdateChannel(activeChannel.id, {
-                    hardwareInputId: devId || undefined,
-                    hardwareInputLabel: dev?.label || (devId ? devId : undefined),
-                  });
+                onBlur={() => setEditingName(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') setEditingName(false);
                 }}
-                className="w-full bg-[#050911] border border-slate-700 rounded px-2 py-1.5 font-mono text-[10.5px] text-slate-200 focus:outline-none focus:border-cyan-400"
+                aria-label="Edit Channel Name"
+                className="w-full text-center bg-[#040D1C] border border-sky-400 rounded px-1 py-0.5 font-mono text-[11px] font-black uppercase text-white focus:outline-none"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={() => !locked && setEditingName(true)}
+                title="Click to rename channel"
+                className="w-full font-mono text-[11px] font-black uppercase tracking-wide text-white hover:text-sky-200 truncate text-center cursor-pointer"
               >
-                <option value="">System Default Capture / Virtual Bus</option>
-                {inputDevices.map((d, i) => (
-                  <option key={`${d.deviceId}-${i}`} value={d.deviceId}>
-                    {d.label || `Audio Input ${i + 1}`}
-                  </option>
-                ))}
-              </select>
+                {activeChannel.name}
+              </button>
+            )}
+          </div>
+
+          {/* Backlit Silicone Hardware Keys (Exact Illuminated Hardware Strip Keys!) */}
+          <div className="shrink-0 grid grid-cols-3 gap-1">
+            <TactileSiliconeKey
+              label={mode.toUpperCase()}
+              active={true}
+              tone="sky"
+              compact
+              disabled={locked}
+              onClick={cycleInputMode}
+              title="Cycle MIC / LINE / INST input mode"
+            />
+            <TactileSiliconeKey
+              label="+48V"
+              active={activeChannel.phantom48v}
+              tone="amber"
+              compact
+              disabled={locked || mode === 'inst'}
+              onClick={() =>
+                onUpdateChannel(activeChannel.id, { phantom48v: !activeChannel.phantom48v })
+              }
+            />
+            <TactileSiliconeKey
+              label="PAD"
+              active={activeChannel.padDb}
+              tone="violet"
+              compact
+              disabled={locked}
+              onClick={() => onUpdateChannel(activeChannel.id, { padDb: !activeChannel.padDb })}
+            />
+            <TactileSiliconeKey
+              label="Ø"
+              active={activeChannel.polarityInverted}
+              tone="violet"
+              compact
+              disabled={locked}
+              onClick={() =>
+                onUpdateChannel(activeChannel.id, {
+                  polarityInverted: !activeChannel.polarityInverted,
+                })
+              }
+              title="Invert Polarity"
+            />
+            <TactileSiliconeKey
+              label="SOLO"
+              active={activeChannel.solo}
+              tone="emerald"
+              compact
+              disabled={locked}
+              onClick={() => onUpdateChannel(activeChannel.id, { solo: !activeChannel.solo })}
+            />
+            <TactileSiliconeKey
+              label="MUTE"
+              active={activeChannel.mute}
+              tone="red"
+              compact
+              disabled={locked}
+              onClick={() => onUpdateChannel(activeChannel.id, { mute: !activeChannel.mute })}
+            />
+          </div>
+
+          {/* Dual Pan Indicator Pill Bar (Direct Visual Echo of Reference Strip!) */}
+          <div className="shrink-0 rounded-lg border border-[#1A437A]/80 bg-[#040E1D] px-2 py-1 flex items-center justify-between font-mono text-[8.5px]">
+            <span className="text-sky-300/80 font-bold">
+              PAN{' '}
+              {Math.abs(pan) < 0.05
+                ? 'C'
+                : pan < 0
+                  ? `L${Math.round(-pan * 100)}`
+                  : `R${Math.round(pan * 100)}`}
+            </span>
+            <div className="flex items-center gap-1">
+              <span
+                className={`w-4 h-1.5 rounded-full ${
+                  pan <= 0.15 ? 'bg-[#22c55e] shadow-[0_0_6px_#22c55e]' : 'bg-emerald-950'
+                }`}
+              />
+              <span
+                className={`w-4 h-1.5 rounded-full ${
+                  pan >= -0.15 ? 'bg-[#22c55e] shadow-[0_0_6px_#22c55e]' : 'bg-emerald-950'
+                }`}
+              />
+            </div>
+          </div>
+
+          {/* HERO FULL-HEIGHT PRECISION LONG-THROW FADER + PARALLEL NEON-GREEN METER WELL */}
+          <div className="flex-1 min-h-0 rounded-xl border border-[#1A437A] bg-[#030C18] shadow-[inset_0_3px_10px_rgba(0,0,0,0.85)] px-2 py-2 flex gap-2 overflow-hidden">
+            {/* Left Half: Recessed Neon-Green Tube Meter + Segmented LED Ladder */}
+            <div className="w-[62px] shrink-0 h-full flex flex-col items-center justify-between gap-1 border-r border-[#122C50] pr-1.5">
+              <div className="font-mono text-xs font-black tabular-nums leading-none text-white">
+                {engineRunning && !activeChannel.mute ? Math.round(chRms) : '—'}
+                <span className="text-[7.5px] text-slate-400">dB</span>
+              </div>
+
+              <div className="flex-1 min-h-0 w-full flex items-stretch justify-center gap-2 py-1">
+                {/* Glowing Solid Neon-Green Tube Bar */}
+                <div className="relative h-full w-3.5 rounded-full bg-[#061C12] border border-emerald-900/80 overflow-hidden shadow-[inset_0_2px_6px_rgba(0,0,0,0.9)]">
+                  <div
+                    className="absolute bottom-0 left-0 right-0 rounded-full transition-all duration-75"
+                    style={{
+                      height: `${chMeterPct}%`,
+                      background:
+                        chMeterPct > 88
+                          ? 'linear-gradient(to top, #22c55e, #4ade80 65%, #facc15 85%, #ef4444)'
+                          : 'linear-gradient(to top, #16a34a, #39ff14)',
+                      boxShadow: chMeterPct > 2 ? '0 0 12px rgba(57, 255, 20, 0.75)' : 'none',
+                    }}
+                  />
+                </div>
+                {/* Parallel Segmented LED Ladder */}
+                <div className="flex items-center">
+                  <SegmentedLedMeter
+                    levelDb={chRms}
+                    peakDb={chPeak}
+                    muted={activeChannel.mute || !engineRunning}
+                    height={210}
+                    segments={22}
+                  />
+                </div>
+              </div>
             </div>
 
-            {/* Preamp Domain Switches + Preamp Gain */}
-            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800/80">
-              <div className="flex-1 space-y-1.5">
-                <div className="grid grid-cols-3 gap-1">
-                  {(['mic', 'line', 'inst'] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      disabled={locked}
-                      onClick={() =>
-                        onUpdateChannel(activeChannel.id, {
-                          inputMode: m,
-                          phantom48v: m === 'inst' ? false : activeChannel.phantom48v,
-                        })
-                      }
-                      className={`py-1 rounded font-mono text-[9.5px] font-bold uppercase border cursor-pointer disabled:opacity-40 ${
-                        mode === m
-                          ? 'bg-sky-600/35 border-sky-400 text-white'
-                          : 'bg-[#060A12] border-slate-800 text-slate-400'
+            {/* Right Half: EXTRA-LONG HIGH-PRECISION CALIBRATED VERTICAL FADER */}
+            <div className="flex-1 h-full relative flex items-center justify-center">
+              {PRECISION_FADER_MARKS.map((m) => (
+                <div
+                  key={m.label}
+                  className="absolute left-0 right-0 flex items-center justify-between pointer-events-none"
+                  style={{ bottom: `${m.pct}%`, transform: 'translateY(50%)' }}
+                >
+                  <div className="flex items-center gap-1">
+                    <span
+                      className={`font-mono text-[8px] font-bold w-5 text-right ${
+                        m.label === '0' ? 'text-sky-300' : 'text-slate-400'
                       }`}
                     >
-                      {m}
-                    </button>
-                  ))}
-                </div>
-                <div className="grid grid-cols-3 gap-1">
-                  <ConsolePushButton
-                    label="+48V"
-                    active={activeChannel.phantom48v}
-                    tone="red"
-                    disabled={locked || mode === 'inst'}
-                    onClick={() =>
-                      onUpdateChannel(activeChannel.id, { phantom48v: !activeChannel.phantom48v })
-                    }
-                  />
-                  <ConsolePushButton
-                    label="PAD"
-                    active={activeChannel.padDb}
-                    tone="amber"
-                    disabled={locked}
-                    onClick={() =>
-                      onUpdateChannel(activeChannel.id, { padDb: !activeChannel.padDb })
-                    }
-                  />
-                  <ConsolePushButton
-                    label="Ø INV"
-                    active={activeChannel.polarityInverted}
-                    tone="sky"
-                    disabled={locked}
-                    onClick={() =>
-                      onUpdateChannel(activeChannel.id, {
-                        polarityInverted: !activeChannel.polarityInverted,
-                      })
-                    }
+                      {m.label}
+                    </span>
+                    <span
+                      className={`h-px ${
+                        m.label === '0' ? 'w-3 bg-sky-400' : 'w-2 bg-slate-500/70'
+                      }`}
+                    />
+                  </div>
+                  <span
+                    className={`h-px ${
+                      m.label === '0' ? 'w-3.5 bg-sky-400' : 'w-2.5 bg-slate-500/70'
+                    }`}
                   />
                 </div>
+              ))}
+
+              {/* Long Recessed Fader Slot */}
+              <div className="h-[94%] w-2.5 rounded-full bg-[#010409] border border-slate-700/80 shadow-[inset_0_2px_8px_rgba(0,0,0,0.95)]" />
+
+              {/* Sculpted 3D Hardware Fader Cap */}
+              <div
+                className="w-10 h-6 rounded-sm border border-sky-200/70 bg-gradient-to-b from-[#6C84A3] via-[#3E526E] to-[#1D2A3D] shadow-[0_4px_12px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.45)] flex items-center justify-center pointer-events-none"
+                style={{ position: 'absolute', bottom: `calc(${faderPct}% - 12px)` }}
+              >
+                <div className="w-7 h-0.5 bg-sky-200 rounded-full shadow-[0_0_5px_rgba(186,230,253,0.95)]" />
               </div>
+
+              <input
+                type="range"
+                aria-label={`Channel ${activeChannel.index} precision fader`}
+                min={-48}
+                max={10}
+                step={0.25}
+                disabled={locked}
+                value={faderDb}
+                onChange={(e) =>
+                  onUpdateChannel(activeChannel.id, { faderDb: Number(e.target.value) })
+                }
+                className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize"
+                style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
+              />
+            </div>
+          </div>
+
+          {/* Bottom Recessed Sage-LCD Readout Chip (Exact Reference Strip Footer) */}
+          <div className="shrink-0 rounded-lg border border-[#5B7D7D]/80 bg-gradient-to-b from-[#6B8C8C] to-[#4E6C6C] py-1 px-2 text-center shadow-[inset_0_2px_4px_rgba(0,0,0,0.45)]">
+            <span className="font-mono text-sm font-black tracking-wider tabular-nums text-[#081717]">
+              {activeChannel.mute ? 'MUTED' : `${faderDb > 0 ? '+' : ''}${faderDb.toFixed(1)} dB`}
+            </span>
+          </div>
+        </div>
+
+        {/* 2. MATCHING SLIM FIXED COBALT-BLUE MASTER BUS SUM STRIP (UNSCROLLABLE) */}
+        <div className="w-[100px] shrink-0 h-full overflow-hidden rounded-2xl border-2 border-[#2D8CFF]/60 bg-gradient-to-b from-[#0C2650] via-[#081A38] to-[#051022] shadow-[0_0_18px_rgba(37,99,235,0.2),inset_0_1px_0_rgba(147,197,253,0.35)] p-2 flex flex-col justify-between gap-1.5">
+          <div className="shrink-0 rounded-xl border border-[#3B82F6]/45 bg-[#0C2752] py-1.5 px-1 text-center">
+            <div className="font-mono text-[11px] font-black text-white">MAIN</div>
+            <div className="font-mono text-[8px] font-bold text-sky-300 flex items-center justify-center gap-0.5">
+              <Volume2 className="w-2.5 h-2.5" />
+              SUM
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 rounded-xl border border-[#1A437A] bg-[#030C18] shadow-[inset_0_3px_10px_rgba(0,0,0,0.85)] p-1.5 flex flex-col items-center justify-between gap-1.5 overflow-hidden">
+            <div className="font-mono text-xs font-black tabular-nums text-white">
+              {engineRunning ? Math.round(Math.max(postL, postR)) : '—'}
+              <span className="text-[7.5px] text-slate-400">dB</span>
+            </div>
+
+            <div className="flex-1 min-h-0 flex items-stretch justify-center gap-2 py-1">
+              <div className="relative h-full w-2.5 rounded-full bg-[#061C12] border border-emerald-900/80 overflow-hidden">
+                <div
+                  className="absolute bottom-0 left-0 right-0 rounded-full transition-all duration-75"
+                  style={{
+                    height: `${masterMeterPct}%`,
+                    background: 'linear-gradient(to top, #16a34a, #39ff14)',
+                    boxShadow: masterMeterPct > 2 ? '0 0 10px rgba(57,255,20,0.75)' : 'none',
+                  }}
+                />
+              </div>
+              <div className="flex items-center gap-1">
+                <SegmentedLedMeter
+                  levelDb={engineRunning ? postL : -96}
+                  peakDb={engineRunning ? postPeakL : -96}
+                  muted={!engineRunning}
+                  height={230}
+                  segments={22}
+                />
+                <SegmentedLedMeter
+                  levelDb={engineRunning ? postR : -96}
+                  peakDb={engineRunning ? postPeakR : -96}
+                  muted={!engineRunning}
+                  height={230}
+                  segments={22}
+                />
+              </div>
+            </div>
+
+            <div className="font-mono text-[7.5px] font-bold tracking-wider">
+              <span className={telemetry.clippingEvents > 0 ? 'text-rose-400' : 'text-emerald-400'}>
+                {telemetry.clippingEvents > 0 ? `${telemetry.clippingEvents} CLIP` : 'CLIP FREE'}
+              </span>
+            </div>
+          </div>
+
+          <div className="shrink-0 rounded-lg border border-[#5B7D7D]/80 bg-gradient-to-b from-[#6B8C8C] to-[#4E6C6C] py-1 px-1 text-center shadow-[inset_0_2px_4px_rgba(0,0,0,0.45)]">
+            <div className="font-mono text-[11px] font-black text-[#081717] tabular-nums">
+              {engineRunning ? `${postL.toFixed(1)}` : 'STBY'}
+            </div>
+            <div className="font-mono text-[7px] font-bold text-[#0F2A2A] uppercase">➔ DSP</div>
+          </div>
+        </div>
+
+        {/* 3. FIXED UNSCROLLABLE CHANNEL KNOBS & DYNAMICS POD RACK (248px) */}
+        <div className="w-[248px] shrink-0 h-full overflow-hidden rounded-2xl border border-[#1E3B68] bg-gradient-to-b from-[#0A1A36] to-[#061022] p-2.5 flex flex-col justify-between gap-2">
+          {/* Embedded Hardware Port & DCA Header */}
+          <div className="shrink-0 space-y-1.5 border-b border-[#183158] pb-2">
+            <div className="flex items-center justify-between font-mono text-[8.5px] font-black uppercase tracking-widest text-sky-300">
+              <span>IN {activeChannel.index} · KNOBS &amp; PORT</span>
+              <button
+                type="button"
+                disabled={locked}
+                onClick={cycleDca}
+                className="px-1.5 py-0.5 rounded bg-[#0D2347] border border-sky-500/40 text-sky-200 hover:border-sky-300 cursor-pointer"
+                title={`Current DCA: ${activeChannel.dcaGroup} (click to cycle)`}
+              >
+                {activeChannel.dcaGroup === 'None'
+                  ? 'DCA: NONE'
+                  : activeChannel.dcaGroup.replace('DCA ', 'D').split(' · ')[0]}
+              </button>
+            </div>
+            <select
+              aria-label="Physical Hardware Input Port"
+              disabled={locked}
+              value={activeChannel.hardwareInputId ?? ''}
+              onChange={(e) => {
+                const devId = e.target.value;
+                const dev = inputDevices.find((d) => d.deviceId === devId);
+                onUpdateChannel(activeChannel.id, {
+                  hardwareInputId: devId || undefined,
+                  hardwareInputLabel: dev?.label || (devId ? devId : undefined),
+                });
+              }}
+              className="w-full bg-[#040D1C] border border-sky-500/35 rounded-md px-2 py-1 font-mono text-[9.5px] font-bold text-sky-200 focus:outline-none focus:border-sky-300 cursor-pointer"
+            >
+              <option value="" className="bg-[#071224]">
+                PORT: System Default Capture
+              </option>
+              {inputDevices.map((d, i) => (
+                <option key={`${d.deviceId}-${i}`} value={d.deviceId} className="bg-[#071224]">
+                  PORT: {d.label || `Audio Input ${i + 1}`}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Pod A: Preamp, HPF, Pan */}
+          <div className="rounded-xl border border-[#193A69] bg-[#051021] p-2 space-y-1">
+            <div className="font-mono text-[8px] font-bold uppercase tracking-widest text-sky-400/80">
+              PREAMP · HPF · PAN
+            </div>
+            <div className="grid grid-cols-3 gap-1 place-items-center">
               <RotaryKnob
                 label="PREAMP"
                 value={gainDb}
@@ -571,71 +864,24 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                 step={0.5}
                 defaultValue={20}
                 unit="dB"
-                size={52}
+                size={42}
                 accent="sky"
                 disabled={locked}
                 onChange={(next) => onUpdateChannel(activeChannel.id, { gainDb: next })}
               />
-            </div>
-          </div>
-
-          {/* Single Reusable Tactile Channel Fader & Mute/Solo Deck */}
-          <div className="flex-1 min-h-[210px] rounded-xl border border-cyan-500/35 bg-[#09111F] p-3 flex items-center justify-around gap-3">
-            {/* Twin Live Input Channel LED Meter */}
-            <div className="flex flex-col items-center gap-1.5 bg-[#05080F] border border-slate-800 rounded-lg px-3 py-2.5">
-              <div className="flex items-center gap-2">
-                <SegmentedLedMeter
-                  levelDb={chRms}
-                  peakDb={chPeak}
-                  muted={activeChannel.mute || !engineRunning}
-                  height={165}
-                  segments={20}
-                />
-                <SegmentedLedMeter
-                  levelDb={chRms}
-                  peakDb={chPeak}
-                  muted={activeChannel.mute || !engineRunning}
-                  height={165}
-                  segments={20}
-                />
-              </div>
-              <span className="font-mono text-[9.5px] font-bold text-emerald-300 tabular-nums">
-                {engineRunning ? `${chRms.toFixed(1)} dB` : 'IDLE'}
-              </span>
-            </div>
-
-            {/* Milled Vertical Channel Fader */}
-            <div className="flex flex-col items-center gap-2">
-              <div className="relative h-[175px] w-12 flex items-center justify-center rounded-lg bg-[#05080F] border border-slate-800">
-                <div className="hw-fader-slot h-[155px] w-2 rounded-full" />
-                <div
-                  className="hw-fader-cap w-9 h-5 rounded-xs pointer-events-none"
-                  style={{ position: 'absolute', bottom: `calc(${faderPct}% - 10px)` }}
-                />
-                <input
-                  type="range"
-                  aria-label={`Active channel IN ${activeChannel.index} fader`}
-                  min={-48}
-                  max={10}
-                  step={0.5}
-                  disabled={locked}
-                  value={faderDb}
-                  onChange={(e) =>
-                    onUpdateChannel(activeChannel.id, { faderDb: Number(e.target.value) })
-                  }
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize"
-                  style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
-                />
-              </div>
-              <div className="hw-lcd rounded px-2.5 py-1 text-center font-mono text-xs font-black tabular-nums text-sky-300 min-w-[78px]">
-                {activeChannel.mute
-                  ? 'MUTED'
-                  : `${faderDb > 0 ? '+' : ''}${faderDb.toFixed(1)} dB`}
-              </div>
-            </div>
-
-            {/* PAN + MUTE / SOLO Stack */}
-            <div className="flex flex-col items-center justify-between gap-3">
+              <RotaryKnob
+                label="HPF"
+                value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 80}
+                min={20}
+                max={300}
+                step={5}
+                defaultValue={80}
+                unit="Hz"
+                size={42}
+                accent="amber"
+                disabled={locked}
+                onChange={(next) => onUpdateChannel(activeChannel.id, { hpfHz: next })}
+              />
               <RotaryKnob
                 label="PAN"
                 value={pan}
@@ -643,7 +889,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                 max={1}
                 step={0.05}
                 defaultValue={0}
-                size={52}
+                size={42}
                 accent="emerald"
                 disabled={locked}
                 formatValue={(v) =>
@@ -655,50 +901,82 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                 }
                 onChange={(next) => onUpdateChannel(activeChannel.id, { pan: next })}
               />
-              <div className="flex flex-col gap-2 w-24">
-                <ConsolePushButton
-                  label={activeChannel.mute ? 'MUTED' : 'MUTE'}
-                  active={activeChannel.mute}
-                  tone="red"
-                  disabled={locked}
-                  onClick={() => onUpdateChannel(activeChannel.id, { mute: !activeChannel.mute })}
-                />
-                <ConsolePushButton
-                  label={activeChannel.solo ? 'SOLO ON' : 'SOLO'}
-                  active={activeChannel.solo}
-                  tone="emerald"
-                  disabled={locked}
-                  onClick={() => onUpdateChannel(activeChannel.id, { solo: !activeChannel.solo })}
-                />
-              </div>
             </div>
           </div>
-        </div>
 
-        {/* ZONE B (Cols 5–7): CHANNEL TONE EQ, DYNAMICS & MASTER BUS SUM */}
-        <div className="lg:col-span-3 min-h-0 flex flex-col gap-2.5 overflow-y-auto pr-0.5">
-          {/* Channel Strip Tone & Dynamics */}
-          <div className="rounded-xl border border-slate-800 bg-[#09111F] p-3 space-y-3">
-            <div className="font-mono text-[10px] font-black uppercase tracking-wider text-emerald-300 border-b border-slate-800 pb-1.5">
-              Channel Tone &amp; Dynamics (IN {activeChannel.index})
+          {/* Pod B: 3-Band Channel Tone EQ */}
+          <div className="rounded-xl border border-[#193A69] bg-[#051021] p-2 space-y-1">
+            <div className="font-mono text-[8px] font-bold uppercase tracking-widest text-emerald-400/80">
+              CHANNEL TONE EQ
             </div>
-
-            <div className="grid grid-cols-2 gap-y-3 gap-x-2 place-items-center">
+            <div className="grid grid-cols-3 gap-1 place-items-center">
               <RotaryKnob
-                label="HPF CUT"
-                value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 80}
-                min={20}
-                max={300}
-                step={5}
-                defaultValue={80}
-                unit="Hz"
-                size={48}
-                accent="amber"
+                label="LOW"
+                value={Number.isFinite(activeChannel.eqLowDb) ? activeChannel.eqLowDb : 0}
+                min={-12}
+                max={12}
+                step={0.5}
+                defaultValue={0}
+                unit="dB"
+                size={42}
+                accent="emerald"
                 disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { hpfHz: next })}
+                onChange={(next) => onUpdateChannel(activeChannel.id, { eqLowDb: next })}
               />
               <RotaryKnob
-                label="STRIP GATE"
+                label="MID"
+                value={Number.isFinite(activeChannel.eqMidDb) ? activeChannel.eqMidDb : 0}
+                min={-12}
+                max={12}
+                step={0.5}
+                defaultValue={0}
+                unit="dB"
+                size={42}
+                accent="emerald"
+                disabled={locked}
+                onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidDb: next })}
+              />
+              <RotaryKnob
+                label="HIGH"
+                value={Number.isFinite(activeChannel.eqHighDb) ? activeChannel.eqHighDb : 0}
+                min={-12}
+                max={12}
+                step={0.5}
+                defaultValue={0}
+                unit="dB"
+                size={42}
+                accent="emerald"
+                disabled={locked}
+                onChange={(next) => onUpdateChannel(activeChannel.id, { eqHighDb: next })}
+              />
+            </div>
+          </div>
+
+          {/* Pod C: Sweep Mid Freq + Strip Gate + Strip Comp */}
+          <div className="rounded-xl border border-[#193A69] bg-[#051021] p-2 space-y-1">
+            <div className="font-mono text-[8px] font-bold uppercase tracking-widest text-violet-300/80">
+              MID FREQ · GATE · COMP
+            </div>
+            <div className="grid grid-cols-3 gap-1 place-items-center">
+              <RotaryKnob
+                label="MID HZ"
+                value={
+                  Number.isFinite(activeChannel.eqMidFreqHz) ? activeChannel.eqMidFreqHz : 1200
+                }
+                min={200}
+                max={6000}
+                step={50}
+                defaultValue={1200}
+                size={42}
+                accent="amber"
+                disabled={locked}
+                formatValue={(v) =>
+                  v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`
+                }
+                onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidFreqHz: next })}
+              />
+              <RotaryKnob
+                label="GATE"
                 value={
                   Number.isFinite(activeChannel.gateThresholdDb)
                     ? activeChannel.gateThresholdDb
@@ -709,52 +987,13 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                 step={1}
                 defaultValue={-60}
                 unit="dB"
-                size={48}
+                size={42}
                 accent="sky"
                 disabled={locked}
                 onChange={(next) => onUpdateChannel(activeChannel.id, { gateThresholdDb: next })}
               />
               <RotaryKnob
-                label="EQ LOW"
-                value={Number.isFinite(activeChannel.eqLowDb) ? activeChannel.eqLowDb : 0}
-                min={-12}
-                max={12}
-                step={0.5}
-                defaultValue={0}
-                unit="dB"
-                size={48}
-                accent="emerald"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { eqLowDb: next })}
-              />
-              <RotaryKnob
-                label="EQ MID"
-                value={Number.isFinite(activeChannel.eqMidDb) ? activeChannel.eqMidDb : 0}
-                min={-12}
-                max={12}
-                step={0.5}
-                defaultValue={0}
-                unit="dB"
-                size={48}
-                accent="emerald"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidDb: next })}
-              />
-              <RotaryKnob
-                label="EQ HIGH"
-                value={Number.isFinite(activeChannel.eqHighDb) ? activeChannel.eqHighDb : 0}
-                min={-12}
-                max={12}
-                step={0.5}
-                defaultValue={0}
-                unit="dB"
-                size={48}
-                accent="emerald"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { eqHighDb: next })}
-              />
-              <RotaryKnob
-                label="STRIP COMP"
+                label="COMP"
                 value={
                   Number.isFinite(activeChannel.compThresholdDb)
                     ? activeChannel.compThresholdDb
@@ -765,64 +1004,17 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                 step={1}
                 defaultValue={-18}
                 unit="dB"
-                size={48}
+                size={42}
                 accent="fuchsia"
                 disabled={locked}
                 onChange={(next) => onUpdateChannel(activeChannel.id, { compThresholdDb: next })}
               />
             </div>
           </div>
-
-          {/* Master Bus Sum Monitor */}
-          <div className="flex-1 rounded-xl border border-sky-500/35 bg-gradient-to-b from-[#0B172A] to-[#08101E] p-3 flex flex-col justify-between gap-2">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-1.5 font-mono">
-              <span className="flex items-center gap-1.5 text-[10px] font-black text-sky-300">
-                <Volume2 className="w-3.5 h-3.5" />
-                MASTER BUS SUM
-              </span>
-              <span className="text-[9px] text-slate-400">➔ Stage 2 DSP</span>
-            </div>
-
-            <div className="flex-1 flex items-center justify-center gap-5 py-2 rounded-lg bg-[#05080F] border border-slate-800">
-              <div className="flex flex-col items-center gap-1">
-                <SegmentedLedMeter
-                  levelDb={engineRunning ? postL : -96}
-                  peakDb={engineRunning ? postPeakL : -96}
-                  muted={!engineRunning}
-                  height={110}
-                  segments={14}
-                />
-                <span className="font-mono text-[9px] text-slate-400">L</span>
-              </div>
-              <div className="flex flex-col items-center gap-1">
-                <SegmentedLedMeter
-                  levelDb={engineRunning ? postR : -96}
-                  peakDb={engineRunning ? postPeakR : -96}
-                  muted={!engineRunning}
-                  height={110}
-                  segments={14}
-                />
-                <span className="font-mono text-[9px] text-slate-400">R</span>
-              </div>
-            </div>
-
-            <div className="hw-lcd rounded p-1.5 text-center font-mono flex items-center justify-between px-3">
-              <span className="text-[10.5px] font-black text-emerald-300 tabular-nums">
-                {engineRunning ? `${postL.toFixed(1)} dBFS` : 'STANDBY'}
-              </span>
-              <span
-                className={`text-[9px] font-bold ${
-                  telemetry.clippingEvents > 0 ? 'text-rose-400' : 'text-emerald-400'
-                }`}
-              >
-                {telemetry.clippingEvents > 0 ? `${telemetry.clippingEvents} CLIPS` : 'CLIP FREE'}
-              </span>
-            </div>
-          </div>
         </div>
 
-        {/* ZONE C (Cols 8–12): DEDICATED NON-INTERFERING FX INSERTS PEDALBOARD BAY */}
-        <div className="lg:col-span-5 min-h-0 rounded-xl border border-violet-500/35 bg-[#090E1C] flex flex-col overflow-hidden">
+        {/* 4. DEDICATED NON-INTERFERING FX INSERTS PEDALBOARD BAY (flex-1) */}
+        <div className="flex-1 min-w-0 h-full rounded-2xl border border-violet-500/40 bg-[#090E1C] flex flex-col overflow-hidden">
           <div className="shrink-0 flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-[#0D1326] font-mono">
             <div className="flex items-center gap-2">
               <Guitar className="w-4 h-4 text-violet-400" />
@@ -831,7 +1023,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                   FX INSERTS BAY · IN {activeChannel.index} ({activeChannel.name})
                 </div>
                 <div className="text-[8.5px] text-slate-400">
-                  Dedicated per-input pedalboard insert — isolated from console faders
+                  Dedicated per-input pedalboard insert — isolated from slim channel strip
                 </div>
               </div>
             </div>
