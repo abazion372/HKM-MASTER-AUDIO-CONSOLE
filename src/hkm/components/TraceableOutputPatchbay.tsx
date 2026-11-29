@@ -49,10 +49,12 @@ interface Point {
 }
 
 const SPEAKER_ROLE_OPTIONS: { value: SpeakerZone['role']; label: string }[] = [
-  { value: 'main-lr', label: 'Front Main L/R' },
-  { value: 'sub', label: 'Subwoofer Array' },
+  { value: 'main-lr', label: 'Main Speakers' },
+  { value: 'sub', label: 'Subwoofers' },
+  { value: 'midrange', label: 'Midrange Speakers' },
+  { value: 'rear-fill', label: 'Fill Speakers' },
+  { value: 'delay', label: 'Delay Speakers' },
   { value: 'center', label: 'Center Cluster' },
-  { value: 'rear-fill', label: 'Rear Fill' },
   { value: 'stage-monitor', label: 'Stage Monitor' },
   { value: 'overflow', label: 'Overflow / Aux' },
 ];
@@ -63,14 +65,18 @@ function getRoleColor(role: SpeakerZone['role']): string {
       return '#38bdf8'; // sky-400
     case 'sub':
       return '#f59e0b'; // amber-500
-    case 'center':
-      return '#fb923c'; // orange-400
+    case 'midrange':
+      return '#10b981'; // emerald-500
     case 'rear-fill':
       return '#a855f7'; // purple-500
+    case 'delay':
+      return '#f43f5e'; // rose-500
+    case 'center':
+      return '#fb923c'; // orange-400
     case 'stage-monitor':
       return '#14b8a6'; // teal-500
     case 'overflow':
-      return '#f43f5e'; // rose-500
+      return '#ec4899'; // pink-500
     default:
       return '#38bdf8';
   }

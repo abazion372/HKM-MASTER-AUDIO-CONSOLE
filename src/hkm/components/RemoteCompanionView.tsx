@@ -38,9 +38,11 @@ type ContentTab = 'channels' | 'zones';
 
 const ZONE_ROLE_LABELS: Record<SpeakerZone['role'], string> = {
   'main-lr': 'MAIN L/R',
+  sub: 'SUBWOOFER',
+  midrange: 'MIDRANGE',
+  'rear-fill': 'FILL',
+  delay: 'DELAY',
   center: 'CENTER',
-  sub: 'SUB',
-  'rear-fill': 'REAR FILL',
   'stage-monitor': 'STAGE MONITOR',
   overflow: 'OVERFLOW',
 };

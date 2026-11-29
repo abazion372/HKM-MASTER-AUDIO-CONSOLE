@@ -6,6 +6,7 @@ import type {
   DspConfig,
   HardwareDevice,
   InputChannel,
+  OutputRailTelemetry,
   SignalTelemetry,
   SpeakerZone,
 } from '../types/audio.ts';
@@ -103,6 +104,9 @@ export function useAudioEngine({
   const [engineRunning, setEngineRunning] = useState(false);
   const [monitorAudible, setMonitorAudible] = useState(false);
   const [audioError, setAudioErrorState] = useState<string | null>(null);
+  const [outputRailTelemetry, setOutputRailTelemetry] = useState<
+    Record<string, OutputRailTelemetry>
+  >({});
   // Every engine failure that reaches the operator's error banner also lands
   // in the flight recorder, so System Info → Support Log tells the full story
   // of a mid-service incident (what failed, when, in which order).
@@ -301,6 +305,7 @@ export function useAudioEngine({
       if (!silentSig || silentSig !== lastSilentSigRef.current) {
         lastSilentSigRef.current = silentSig;
         setTelemetry(snap.telemetry);
+        setOutputRailTelemetry(liveAudioEngine.sampleOutputRailTelemetry());
         // While the input stays silent the spectrum is a flat noise floor:
         // repeatedly committing new Float32Array objects at 5Hz only burns
         // CPU/GC and re-renders spectrum consumers for zero visual change.
@@ -640,6 +645,7 @@ export function useAudioEngine({
     setAudioError,
     telemetry,
     setTelemetry,
+    outputRailTelemetry,
     spectrum,
     setSpectrum,
     systemCpuPercent,

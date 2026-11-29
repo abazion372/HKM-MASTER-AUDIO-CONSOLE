@@ -1,4 +1,8 @@
-import type { AudioSourceSimulation, SpeakerZone } from '../types/audio.ts';
+import type {
+  AudioSourceSimulation,
+  OutputRailTelemetry,
+  SpeakerZone,
+} from '../types/audio.ts';
 import { isDesktopApp } from '../utils/appApi.ts';
 import { pushRawOutputPcm, startRawOutput, stopRawOutput } from '../utils/nativeDesktopAudio.ts';
 import {
@@ -9,6 +13,7 @@ import {
   type OutputJackSlot,
 } from '../utils/jackTopology.ts';
 import { clamp, dbToLinear } from './audioUtils.ts';
+import { OutputRailChain } from './outputRailChain.ts';
 import {
   INITIAL_DESKTOP_BRIDGE_STATE,
   evaluateDesktopLoopbackSafety,
@@ -18,25 +23,16 @@ import {
 } from './systemAudioBridge.ts';
 
 interface JackZoneDspChain {
-  filterA: BiquadFilterNode;
-  filterB: BiquadFilterNode;
-  gain: GainNode;
-  delay: DelayNode;
+  rail: OutputRailChain;
   splitter: ChannelSplitterNode;
-  centerLfeSubFilterA?: BiquadFilterNode;
-  centerLfeSubFilterB?: BiquadFilterNode;
-  centerLfeSubGain?: GainNode;
-  centerLfeSubDelay?: DelayNode;
-  analyser: AnalyserNode;
-  buf: Float32Array<ArrayBuffer>;
+  centerLfeSubRail?: OutputRailChain;
+  centerLfeSubSplitter?: ChannelSplitterNode;
+  centerLfeCompanionZoneId?: string;
 }
 
 interface AuxZoneHardwareSink {
   deviceId: string;
-  filterA: BiquadFilterNode;
-  filterB: BiquadFilterNode;
-  delay: DelayNode;
-  gain: GainNode;
+  rail: OutputRailChain;
   dest: MediaStreamAudioDestinationNode;
   audioEl: HTMLAudioElement;
 }
@@ -68,11 +64,14 @@ export class OutputRouter {
   private postAnalyser: AnalyserNode | null = null;
 
   private monitorGain: GainNode | null = null;
-  private paZoneFilterA: BiquadFilterNode | null = null;
-  private paZoneFilterB: BiquadFilterNode | null = null;
-  private paZoneDelayNode: DelayNode | null = null;
-  private paZoneGainNode: GainNode | null = null;
+  private paRailChain: OutputRailChain | null = null;
+  private paZoneId: string | null = null;
   private lastZones: SpeakerZone[] = [];
+
+  // Virtual metering chains for zones not currently driving an active hardware sink,
+  // ensuring all 5+ independent Output Rails show live WebAudio EQ/Crossover/Amp VU telemetry.
+  private virtualMonitorRails = new Map<string, OutputRailChain>();
+  private virtualSilentSink: GainNode | null = null;
 
   private streamOutputGain: GainNode | null = null;
   private streamMediaDest: MediaStreamAudioDestinationNode | null = null;
@@ -144,6 +143,8 @@ export class OutputRouter {
 
   public attachGraph(ctx: AudioContext, postAnalyser: AnalyserNode): void {
     this.teardownAuxZoneSinks();
+    this.teardownVirtualMonitorRails();
+    this.paRailChain?.disconnect();
     this.ctx = ctx;
     this.postAnalyser = postAnalyser;
 
@@ -153,19 +154,11 @@ export class OutputRouter {
     this.monitorGain.channelCountMode = 'explicit';
     this.monitorGain.channelInterpretation = 'speakers';
 
-    this.paZoneFilterA = ctx.createBiquadFilter();
-    this.paZoneFilterA.type = 'allpass';
-    this.paZoneFilterB = ctx.createBiquadFilter();
-    this.paZoneFilterB.type = 'allpass';
+    this.paRailChain = new OutputRailChain(ctx);
 
-    this.paZoneDelayNode = ctx.createDelay(0.5);
-    this.paZoneDelayNode.delayTime.value = 0;
-
-    this.paZoneGainNode = ctx.createGain();
-    this.paZoneGainNode.gain.value = 1;
-    this.paZoneGainNode.channelCount = 2;
-    this.paZoneGainNode.channelCountMode = 'explicit';
-    this.paZoneGainNode.channelInterpretation = 'speakers';
+    this.virtualSilentSink = ctx.createGain();
+    this.virtualSilentSink.gain.value = 0;
+    this.virtualSilentSink.connect(ctx.destination);
 
     this.streamOutputGain = ctx.createGain();
     this.streamOutputGain.gain.value = 0;
@@ -175,13 +168,10 @@ export class OutputRouter {
 
     this.streamMediaDest = ctx.createMediaStreamDestination();
 
-    // Wire Post-DSP output to PA Monitor + PA Zone Crossover/Delay/Trim -> Speakers, plus isolated Stream/OBS bus
+    // Wire Post-DSP output -> PA Monitor -> Stage 4/5/6 OutputRailChain -> Speakers, plus isolated Stream/OBS bus
     this.postAnalyser.connect(this.monitorGain);
-    this.monitorGain.connect(this.paZoneFilterA);
-    this.paZoneFilterA.connect(this.paZoneFilterB);
-    this.paZoneFilterB.connect(this.paZoneDelayNode);
-    this.paZoneDelayNode.connect(this.paZoneGainNode);
-    this.paZoneGainNode.connect(ctx.destination);
+    this.monitorGain.connect(this.paRailChain.input);
+    this.paRailChain.output.connect(ctx.destination);
 
     this.postAnalyser.connect(this.streamOutputGain);
     this.streamOutputGain.connect(this.streamMediaDest);
@@ -200,50 +190,64 @@ export class OutputRouter {
     }
   }
 
-  private configureZoneCrossoverFilters(
-    filterA: BiquadFilterNode,
-    filterB: BiquadFilterNode,
-    zone: SpeakerZone,
-    now: number
-  ): void {
-    const fc = clamp(zone.crossoverHz || 80, 35, 400);
-    if (zone.role === 'sub') {
-      // Subwoofer role ALWAYS low-passes at crossoverHz (24 dB/oct Linkwitz-Riley cascade)
-      filterA.type = 'lowpass';
-      filterB.type = 'lowpass';
-      filterA.frequency.setTargetAtTime(fc, now, 0.015);
-      filterB.frequency.setTargetAtTime(fc, now, 0.015);
-      filterA.Q.setTargetAtTime(0.7071, now, 0.015);
-      filterB.Q.setTargetAtTime(0.7071, now, 0.015);
-    } else if (zone.crossoverSlope && zone.crossoverSlope !== 'None') {
-      // Main / Center / Rear / Stage Monitor high-passed above subwoofer crossover
-      filterA.type = 'highpass';
-      filterB.type = zone.crossoverSlope === 'LR24' ? 'highpass' : 'allpass';
-      filterA.frequency.setTargetAtTime(fc, now, 0.015);
-      filterB.frequency.setTargetAtTime(fc, now, 0.015);
-      filterA.Q.setTargetAtTime(0.7071, now, 0.015);
-      filterB.Q.setTargetAtTime(0.7071, now, 0.015);
-    } else {
-      // Full-range transparent pass-through
-      filterA.type = 'lowpass';
-      filterB.type = 'lowpass';
-      filterA.frequency.setTargetAtTime(20000, now, 0.015);
-      filterB.frequency.setTargetAtTime(20000, now, 0.015);
-      filterA.Q.setTargetAtTime(0.7071, now, 0.015);
-      filterB.Q.setTargetAtTime(0.7071, now, 0.015);
+  private teardownVirtualMonitorRails(): void {
+    for (const rail of this.virtualMonitorRails.values()) {
+      rail.disconnect();
+    }
+    this.virtualMonitorRails.clear();
+    try {
+      this.virtualSilentSink?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.virtualSilentSink = null;
+  }
+
+  private syncVirtualMonitorRails(zones: SpeakerZone[], coveredZoneIds: Set<string>): void {
+    if (!this.ctx || !this.postAnalyser || !this.virtualSilentSink) return;
+    const now = this.ctx.currentTime;
+    const wantedIds = new Set<string>();
+
+    for (const z of zones) {
+      if (coveredZoneIds.has(z.id)) continue;
+      wantedIds.add(z.id);
+      let rail = this.virtualMonitorRails.get(z.id);
+      if (!rail) {
+        rail = new OutputRailChain(this.ctx);
+        this.postAnalyser.connect(rail.input);
+        rail.output.connect(this.virtualSilentSink);
+        this.virtualMonitorRails.set(z.id, rail);
+      }
+      rail.applyZone(z, now);
+    }
+
+    for (const [id, rail] of this.virtualMonitorRails.entries()) {
+      if (!wantedIds.has(id)) {
+        rail.disconnect();
+        this.virtualMonitorRails.delete(id);
+      }
     }
   }
 
   public applySpeakerZones(zones: SpeakerZone[]): void {
     this.lastZones = zones;
-    if (!this.ctx || !this.paZoneDelayNode || !this.paZoneGainNode || zones.length === 0) return;
+    if (!this.ctx || !this.paRailChain || zones.length === 0) return;
+
+    const coveredZoneIds = new Set<string>();
 
     // 1. Sync simultaneous auxiliary hardware output sinks (zones routed to a distinct physical output device)
     this.syncAuxZoneHardwareSinks(zones);
+    for (const zoneId of this.auxZoneSinks.keys()) coveredZoneIds.add(zoneId);
 
     // 2. Discrete PCIe jack path: rebuild graph if the slot->zone patch changed
     if (this.reconcileJackGraph(zones)) {
       this.applyZoneValuesToJackChains(zones);
+      for (const zoneId of this.jackSlotZones.values()) coveredZoneIds.add(zoneId);
+      for (const chain of this.jackZoneChains.values()) {
+        if (chain.centerLfeCompanionZoneId) coveredZoneIds.add(chain.centerLfeCompanionZoneId);
+      }
+      this.paZoneId = null;
+      this.syncVirtualMonitorRails(zones, coveredZoneIds);
       return;
     }
 
@@ -260,15 +264,10 @@ export class OutputRouter {
     if (!mainZone) return;
 
     const now = this.ctx.currentTime;
-    const delaySec = clamp((mainZone.delayMs || 0) / 1000, 0, 0.5);
-    const sign = mainZone.polarityInverted ? -1 : 1;
-    const gainLinear = mainZone.mute ? 0 : dbToLinear(clamp(mainZone.levelDb ?? 0, -48, 12)) * sign;
-
-    if (this.paZoneFilterA && this.paZoneFilterB) {
-      this.configureZoneCrossoverFilters(this.paZoneFilterA, this.paZoneFilterB, mainZone, now);
-    }
-    this.paZoneDelayNode.delayTime.setTargetAtTime(delaySec, now, 0.015);
-    this.paZoneGainNode.gain.setTargetAtTime(gainLinear, now, 0.015);
+    this.paZoneId = mainZone.id;
+    this.paRailChain.applyZone(mainZone, now);
+    coveredZoneIds.add(mainZone.id);
+    this.syncVirtualMonitorRails(zones, coveredZoneIds);
   }
 
   // =========================================================================
@@ -321,22 +320,16 @@ export class OutputRouter {
       }
 
       if (!sink) {
-        const filterA = ctx.createBiquadFilter();
-        const filterB = ctx.createBiquadFilter();
-        const delay = ctx.createDelay(0.5);
-        const gain = ctx.createGain();
+        const rail = new OutputRailChain(ctx);
         const dest = ctx.createMediaStreamDestination();
         const audioEl = new Audio();
         audioEl.autoplay = true;
         audioEl.srcObject = dest.stream;
 
-        this.monitorGain.connect(filterA);
-        filterA.connect(filterB);
-        filterB.connect(delay);
-        delay.connect(gain);
-        gain.connect(dest);
+        this.monitorGain.connect(rail.input);
+        rail.output.connect(dest);
 
-        sink = { deviceId: targetDevId, filterA, filterB, delay, gain, dest, audioEl };
+        sink = { deviceId: targetDevId, rail, dest, audioEl };
         this.auxZoneSinks.set(zone.id, sink);
 
         void (async () => {
@@ -352,12 +345,7 @@ export class OutputRouter {
         })();
       }
 
-      this.configureZoneCrossoverFilters(sink.filterA, sink.filterB, zone, now);
-      const delaySec = clamp((zone.delayMs || 0) / 1000, 0, 0.5);
-      const sign = zone.polarityInverted ? -1 : 1;
-      const gainLinear = zone.mute ? 0 : dbToLinear(clamp(zone.levelDb ?? 0, -48, 12)) * sign;
-      sink.delay.delayTime.setTargetAtTime(delaySec, now, 0.015);
-      sink.gain.gain.setTargetAtTime(gainLinear, now, 0.015);
+      sink.rail.applyZone(zone, now);
 
       if (sink.audioEl.paused && this.monitorAudible && !this.emergencyMuted) {
         void sink.audioEl.play().catch(() => {});
@@ -377,10 +365,7 @@ export class OutputRouter {
     try {
       sink.audioEl.pause();
       sink.audioEl.srcObject = null;
-      sink.filterA.disconnect();
-      sink.filterB.disconnect();
-      sink.delay.disconnect();
-      sink.gain.disconnect();
+      sink.rail.disconnect();
       sink.dest.disconnect();
     } catch {
       // ignore cleanup errors
@@ -523,7 +508,7 @@ export class OutputRouter {
    * - Otherwise, the assigned zone feeds both channels of that jack with its role crossover filter applied.
    */
   private buildJackGraph(zones: SpeakerZone[]): void {
-    if (!this.ctx || !this.monitorGain || !this.paZoneGainNode) return;
+    if (!this.ctx || !this.monitorGain || !this.paRailChain) return;
     const ctx = this.ctx;
     const channels = this.jackLayoutChannels;
     if (channels < 4 || this.jackSlotZones.size === 0) return;
@@ -539,37 +524,15 @@ export class OutputRouter {
       const indices = slotChannelIndices(slot, channels);
       if (!indices || indices[1] >= channels) continue;
 
-      const filterA = ctx.createBiquadFilter();
-      const filterB = ctx.createBiquadFilter();
-
-      const zoneGain = ctx.createGain();
-      zoneGain.gain.value = 1;
-      zoneGain.channelCount = 2;
-      zoneGain.channelCountMode = 'explicit';
-      zoneGain.channelInterpretation = 'speakers';
-
-      const zoneDelay = ctx.createDelay(0.5);
-      zoneDelay.delayTime.value = 0;
-
+      const rail = new OutputRailChain(ctx);
       const splitter = ctx.createChannelSplitter(2);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
 
-      this.monitorGain.connect(filterA);
-      filterA.connect(filterB);
-      filterB.connect(zoneGain);
-      zoneGain.connect(zoneDelay);
-      zoneDelay.connect(splitter);
-      zoneDelay.connect(analyser);
+      this.monitorGain.connect(rail.input);
+      rail.output.connect(splitter);
 
       const chainRecord: JackZoneDspChain = {
-        filterA,
-        filterB,
-        gain: zoneGain,
-        delay: zoneDelay,
+        rail,
         splitter,
-        analyser,
-        buf: new Float32Array(analyser.fftSize) as Float32Array<ArrayBuffer>,
       };
 
       // On the Orange CENTER/SUB jack (channels 2 = Center FC, 3 = Subwoofer LFE),
@@ -584,32 +547,23 @@ export class OutputRouter {
             : undefined;
 
       if (slot === 'center-lfe' && assignedZone && companionSubZone) {
-        const subFilterA = ctx.createBiquadFilter();
-        const subFilterB = ctx.createBiquadFilter();
-        const subGain = ctx.createGain();
-        const subDelay = ctx.createDelay(0.5);
+        const subRail = new OutputRailChain(ctx);
         const subSplitter = ctx.createChannelSplitter(2);
 
-        this.monitorGain.connect(subFilterA);
-        subFilterA.connect(subFilterB);
-        subFilterB.connect(subGain);
-        subGain.connect(subDelay);
-        subDelay.connect(subSplitter);
+        this.monitorGain.connect(subRail.input);
+        subRail.output.connect(subSplitter);
 
         if (assignedZone.role === 'center') {
-          // assignedZone is Center (Ch 2 FC), companion is Sub (Ch 3 LFE)
           splitter.connect(merger, 0, indices[0]);
           subSplitter.connect(merger, 0, indices[1]);
         } else {
-          // assignedZone is Sub (Ch 3 LFE), companion is Center (Ch 2 FC)
           subSplitter.connect(merger, 0, indices[0]);
           splitter.connect(merger, 0, indices[1]);
         }
 
-        chainRecord.centerLfeSubFilterA = subFilterA;
-        chainRecord.centerLfeSubFilterB = subFilterB;
-        chainRecord.centerLfeSubGain = subGain;
-        chainRecord.centerLfeSubDelay = subDelay;
+        chainRecord.centerLfeSubRail = subRail;
+        chainRecord.centerLfeSubSplitter = subSplitter;
+        chainRecord.centerLfeCompanionZoneId = companionSubZone.id;
       } else {
         splitter.connect(merger, 0, indices[0]); // L -> jack channel A
         splitter.connect(merger, 1, indices[1]); // R -> jack channel B
@@ -632,7 +586,7 @@ export class OutputRouter {
     }
 
     try {
-      this.paZoneGainNode.disconnect(ctx.destination);
+      this.paRailChain.output.disconnect(ctx.destination);
     } catch {
       // not connected
     }
@@ -677,16 +631,10 @@ export class OutputRouter {
     }
     for (const chain of this.jackZoneChains.values()) {
       try {
-        chain.filterA.disconnect();
-        chain.filterB.disconnect();
-        chain.gain.disconnect();
-        chain.delay.disconnect();
+        chain.rail.disconnect();
         chain.splitter.disconnect();
-        chain.centerLfeSubFilterA?.disconnect();
-        chain.centerLfeSubFilterB?.disconnect();
-        chain.centerLfeSubGain?.disconnect();
-        chain.centerLfeSubDelay?.disconnect();
-        chain.analyser.disconnect();
+        chain.centerLfeSubRail?.disconnect();
+        chain.centerLfeSubSplitter?.disconnect();
       } catch {
         // ignore
       }
@@ -707,27 +655,17 @@ export class OutputRouter {
       this.rawTapFeed = 'master';
     }
 
-    if (
-      this.ctx &&
-      this.monitorGain &&
-      this.paZoneFilterA &&
-      this.paZoneFilterB &&
-      this.paZoneDelayNode &&
-      this.paZoneGainNode
-    ) {
+    if (this.ctx && this.monitorGain && this.paRailChain) {
       try {
-        this.monitorGain.connect(this.paZoneFilterA);
-        this.paZoneFilterA.connect(this.paZoneFilterB);
-        this.paZoneFilterB.connect(this.paZoneDelayNode);
-        this.paZoneDelayNode.connect(this.paZoneGainNode);
-        this.paZoneGainNode.connect(this.ctx.destination);
+        this.monitorGain.connect(this.paRailChain.input);
+        this.paRailChain.output.connect(this.ctx.destination);
       } catch {
         // ignore
       }
     }
   }
 
-  /** Per-zone crossover/trim/delay/polarity/mute onto the active jack chains. */
+  /** Per-zone Parametric EQ + HPF/LPF Crossover + Amp onto the active jack chains. */
   private applyZoneValuesToJackChains(zones: SpeakerZone[]): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
@@ -736,38 +674,15 @@ export class OutputRouter {
       const zone = zones.find((z) => z.id === zoneId);
       if (!chain || !zone) continue;
 
-      this.configureZoneCrossoverFilters(chain.filterA, chain.filterB, zone, now);
-      const delaySec = clamp((zone.delayMs || 0) / 1000, 0, 0.5);
-      const sign = zone.polarityInverted ? -1 : 1;
-      const gainLinear = zone.mute ? 0 : dbToLinear(clamp(zone.levelDb ?? 0, -48, 12)) * sign;
-      chain.delay.delayTime.setTargetAtTime(delaySec, now, 0.015);
-      chain.gain.gain.setTargetAtTime(gainLinear, now, 0.015);
+      chain.rail.applyZone(zone, now);
 
-      if (
-        slot === 'center-lfe' &&
-        chain.centerLfeSubFilterA &&
-        chain.centerLfeSubFilterB &&
-        chain.centerLfeSubGain &&
-        chain.centerLfeSubDelay
-      ) {
+      if (slot === 'center-lfe' && chain.centerLfeSubRail) {
         const companion =
           zone.role === 'center'
             ? zones.find((z) => z.role === 'sub')
             : zones.find((z) => z.role === 'center');
         if (companion) {
-          this.configureZoneCrossoverFilters(
-            chain.centerLfeSubFilterA,
-            chain.centerLfeSubFilterB,
-            companion,
-            now
-          );
-          const compDelay = clamp((companion.delayMs || 0) / 1000, 0, 0.5);
-          const compSign = companion.polarityInverted ? -1 : 1;
-          const compGain = companion.mute
-            ? 0
-            : dbToLinear(clamp(companion.levelDb ?? 0, -48, 12)) * compSign;
-          chain.centerLfeSubDelay.delayTime.setTargetAtTime(compDelay, now, 0.015);
-          chain.centerLfeSubGain.gain.setTargetAtTime(compGain, now, 0.015);
+          chain.centerLfeSubRail.applyZone(companion, now);
         }
       }
     }
@@ -779,13 +694,38 @@ export class OutputRouter {
     for (const [slot, zoneId] of this.jackSlotZones) {
       const chain = this.jackZoneChains.get(slot);
       if (!chain) continue;
-      chain.analyser.getFloatTimeDomainData(chain.buf);
-      let sum = 0;
-      for (let i = 0; i < chain.buf.length; i++) sum += chain.buf[i] * chain.buf[i];
-      const rms = Math.sqrt(sum / chain.buf.length);
-      out.push({ slot, zoneId, rmsDb: rms > 0 ? 20 * Math.log10(rms) : -96 });
+      const t = chain.rail.readTelemetry(zoneId);
+      out.push({ slot, zoneId, rmsDb: t.rmsDb });
     }
     return out;
+  }
+
+  /** Real-time Stage 4/5/6 telemetry (RMS, Peak, Limiter GR, Clip) for EVERY Output Rail. */
+  public sampleOutputRailTelemetry(): Record<string, OutputRailTelemetry> {
+    const map: Record<string, OutputRailTelemetry> = {};
+
+    if (this.paRailChain && this.paZoneId) {
+      map[this.paZoneId] = this.paRailChain.readTelemetry(this.paZoneId);
+    }
+    for (const [zoneId, sink] of this.auxZoneSinks.entries()) {
+      map[zoneId] = sink.rail.readTelemetry(zoneId);
+    }
+    for (const [slot, zoneId] of this.jackSlotZones.entries()) {
+      const chain = this.jackZoneChains.get(slot);
+      if (!chain) continue;
+      map[zoneId] = chain.rail.readTelemetry(zoneId);
+      if (chain.centerLfeSubRail && chain.centerLfeCompanionZoneId) {
+        map[chain.centerLfeCompanionZoneId] = chain.centerLfeSubRail.readTelemetry(
+          chain.centerLfeCompanionZoneId
+        );
+      }
+    }
+    for (const [zoneId, rail] of this.virtualMonitorRails.entries()) {
+      if (!map[zoneId]) {
+        map[zoneId] = rail.readTelemetry(zoneId);
+      }
+    }
+    return map;
   }
 
   /** Routing snapshot for the UI jack bay. */

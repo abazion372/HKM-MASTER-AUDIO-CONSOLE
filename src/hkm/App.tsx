@@ -16,24 +16,24 @@ import {
 import { checkDesktopUpdate, type UpdateInstallFn } from './utils/appUpdater.ts';
 import { liveAudioEngine } from './audio/liveAudioEngine.ts';
 import { TopBar } from './components/TopBar.tsx';
-import { Sidebar } from './components/Sidebar.tsx';
-import { ConsoleInstrumentDeck } from './components/ConsoleInstrumentDeck.tsx';
-import { CentralDspChainView } from './components/CentralDspChainView.tsx';
-import { ConsoleLeftPanel } from './components/ConsoleLeftPanel.tsx';
-import { ConsoleRightPanel } from './components/ConsoleRightPanel.tsx';
 import { ConsoleBottomBar } from './components/ConsoleBottomBar.tsx';
+import { SignalFlowPipelineBar } from './components/SignalFlowPipelineBar.tsx';
+import { SignalFlowCanvas } from './components/SignalFlowCanvas.tsx';
+import { StageInputRack } from './components/StageInputRack.tsx';
+import { StageMixingConsole } from './components/StageMixingConsole.tsx';
+import { StageMainDspRack } from './components/StageMainDspRack.tsx';
+import { StageOutputEqRack } from './components/StageOutputEqRack.tsx';
+import { StageOutputCrossoverRack } from './components/StageOutputCrossoverRack.tsx';
+import { StageOutputAmpRack } from './components/StageOutputAmpRack.tsx';
+import { TraceableOutputPatchbay } from './components/TraceableOutputPatchbay.tsx';
 import { FeedbackAnalyzerModule } from './components/FeedbackAnalyzerModule.tsx';
 import { AcousticAnalyzerModule } from './components/AcousticAnalyzerModule.tsx';
-import { SpeakerZonesModule } from './components/SpeakerZonesModule.tsx';
-import { MicrophoneIntelligenceModule } from './components/MicrophoneIntelligenceModule.tsx';
-import { InstrumentIntelligenceModule } from './components/InstrumentIntelligenceModule.tsx';
 import { LivestreamObsModule } from './components/LivestreamObsModule.tsx';
 import { AutomatedSoundCheckModule } from './components/AutomatedSoundCheckModule.tsx';
 import { PresetsServiceModule } from './components/PresetsServiceModule.tsx';
 import { AiEngineerModule } from './components/AiEngineerModule.tsx';
 import { MidiMappingModule } from './components/MidiMappingModule.tsx';
 import { HardwareDiagnosticsModule } from './components/HardwareDiagnosticsModule.tsx';
-import { VirtualDiBassModule } from './components/VirtualDiBassModule.tsx';
 import { RemoteCompanionView } from './components/RemoteCompanionView.tsx';
 import { CompanionPairingGate } from './components/CompanionPairingGate.tsx';
 import { KeyboardShortcutManager } from './components/KeyboardShortcutManager.tsx';
@@ -44,7 +44,6 @@ import { GlobalSearchModal } from './components/GlobalSearchModal.tsx';
 import { SignalJourneyModal } from './components/SignalJourneyModal.tsx';
 import { MultitrackRecorderModule } from './components/MultitrackRecorderModule.tsx';
 import { HelpDeskModule } from './components/HelpDeskModule.tsx';
-import { UniversalRoutingModule } from './components/UniversalRoutingModule.tsx';
 import { validateDspConfig } from './utils/camillaDsp.ts';
 import { Toaster } from '@/components/ui/sonner';
 import { FirstRunGuide } from './components/FirstRunGuide.tsx';
@@ -79,8 +78,13 @@ export default function App() {
   // (invalid/rotated token, revoked session) — swaps in the pairing gate.
   const [companionFatalError, setCompanionFatalError] = useState<string | null>(null);
 
-  const [activeModule, setActiveModule] = useState<ModuleId>('dsp');
+  const [activeModule, setActiveModule] = useState<ModuleId>('flow');
   const [selectedChannelId, setSelectedChannelId] = useState<string>('ch-1');
+  const [selectedOutputZoneId, setSelectedOutputZoneId] = useState<string>('zone-front-main');
+  const handleJumpToStage = useCallback((stage: ModuleId, outputZoneId?: string) => {
+    if (outputZoneId) setSelectedOutputZoneId(outputZoneId);
+    setActiveModule(stage);
+  }, []);
   const [consoleLocked, setConsoleLocked] = useState<boolean>(false);
   const [appVersion, setAppVersion] = useState<string>(APP_VERSION);
   const [showAboutModal, setShowAboutModal] = useState(false);
@@ -275,7 +279,7 @@ export default function App() {
     bufferSize: session.bufferSize,
     sampleRate: session.sampleRate,
     plugins: session.plugins,
-    needsSpectrumState: activeModule === 'feedback' || activeModule === 'virtual-di',
+    needsSpectrumState: activeModule === 'feedback',
     onSendWsTelemetry: handleSendWsTelemetry,
     logAudit,
     onAddFinding: handleAddAutoFinding,
@@ -880,17 +884,6 @@ export default function App() {
         onToggleSimulatedSurroundCard={hardware.toggleSimulatedSurroundCard}
       />
 
-      {session.navDockPosition === 'top' && (
-        <Sidebar
-          activeModule={activeModule}
-          onSelectModule={setActiveModule}
-          telemetry={audio.telemetry}
-          pendingFindingsCount={pendingFindingsCount}
-          dockPosition={session.navDockPosition}
-          onChangeDockPosition={session.setNavDockPosition}
-        />
-      )}
-
       {/* One-time orientation for fresh installs — clarifies the sample setup
           and walks the first three operator actions. Dismissal is persisted. */}
       {session.firstRunGuideOpen && (
@@ -1021,128 +1014,183 @@ export default function App() {
           </div>
         </div>
       )}
-      <div className="flex-1 min-h-0 flex flex-row overflow-hidden">
-        {session.navDockPosition === 'left' && (
-          <Sidebar
-            activeModule={activeModule}
-            onSelectModule={setActiveModule}
-            telemetry={audio.telemetry}
-            pendingFindingsCount={pendingFindingsCount}
-            dockPosition={session.navDockPosition}
-            onChangeDockPosition={session.setNavDockPosition}
-          />
-        )}
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden p-1.5">
+        <main className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col hw-deck rounded-lg">
+          <span aria-hidden="true" className="hw-screw absolute left-1.5 top-1.5 z-10" />
+          <span aria-hidden="true" className="hw-screw absolute right-1.5 top-1.5 z-10" />
+          <span aria-hidden="true" className="hw-screw absolute left-1.5 bottom-1.5 z-10" />
+          <span aria-hidden="true" className="hw-screw absolute right-1.5 bottom-1.5 z-10" />
 
-        <div className="flex-1 min-w-0 min-h-0 flex flex-row gap-1.5 p-1.5 overflow-hidden">
-          {/* FIXED LEFT PANEL: LIVE INPUTS & OUTPUTS */}
-          <ConsoleLeftPanel
-            inputDevices={hardware.inputDevices}
-            outputDevices={hardware.outputDevices}
-            channels={session.channels}
-            selectedChannelId={selectedChannel?.id ?? 'ch-1'}
-            preferredOutputDeviceId={hardware.preferredOutputDeviceId}
-            preferredStreamOutputDeviceId={hardware.preferredStreamOutputDeviceId}
-            zones={session.zones}
-            telemetry={audio.telemetry}
-            engineRunning={audio.engineRunning}
-            locked={consoleLocked}
-            desktopAudioStatus={hardware.desktopAudioStatus}
-            desktopAudioSessions={hardware.desktopAudioSessions}
-            singleSpeakerMode={hardware.singleSpeakerMode}
-            onEnableBrowserDspSpeakers={() => void handleBrowserDspToSpeakers()}
-            onSelectChannel={setSelectedChannelId}
-            onUpdateChannel={guardedUpdateChannel}
-            onUpdateChannelFx={guardedUpdateChannelFx}
-            onAddChannel={guardedAddChannel}
-            onSelectOutputDevice={(devId) => {
-              if (!consoleLocked) void hardware.handleSelectOutputDevice(devId);
-            }}
-            onSelectStreamOutputDevice={(devId) => {
-              if (!consoleLocked) void hardware.handleSelectStreamOutputDevice(devId);
-            }}
-            onScanAudioDevices={hardware.refreshAudioDevices}
-            audioSource={audio.audioSource}
-            desktopBridgeState={audio.desktopBridgeState}
-            specializedDesktopInputs={hardware.specializedDesktopInputs}
-            outputJackEndpoints={hardware.outputJackEndpoints}
-            jackProbeBusy={hardware.jackProbeBusy}
-            onProbeJacks={() =>
-              void hardware.probeOutputChannelLayouts(hardware.outputDevices, true)
-            }
-            onUpdateZone={(id, patch) => {
-              if (!consoleLocked) session.handleUpdateZone(id, patch);
-            }}
-            simulatedSurroundCard={hardware.simulatedSurroundCard}
-            onToggleSimulatedSurroundCard={hardware.toggleSimulatedSurroundCard}
-            onActivateSystemAudioBridge={() =>
-              void audio.setDesktopCaptureMethod(
-                isDesktopApp() ? 'native-wasapi' : 'display-media',
-                true
-              )
-            }
-          />
+          {[audio.audioError, hardware.outputRouteError]
+            .filter((message): message is string => Boolean(message))
+            .map((message) => (
+              <div
+                key={message}
+                className="m-1.5 p-2.5 rounded-md border border-red-500/45 bg-red-500/10 text-xs text-red-300 shrink-0"
+              >
+                {message}
+              </div>
+            ))}
 
-          {/* CENTER PANEL: ALL 16 MODULES DELIVER THEIR CONTENT HERE */}
-          <main className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col hw-deck rounded-lg">
-            {/* Deck corner screws — the console's master section is bolted in */}
-            <span aria-hidden="true" className="hw-screw absolute left-1.5 top-1.5 z-10" />
-            <span aria-hidden="true" className="hw-screw absolute right-1.5 top-1.5 z-10" />
-            <span aria-hidden="true" className="hw-screw absolute left-1.5 bottom-1.5 z-10" />
-            <span aria-hidden="true" className="hw-screw absolute right-1.5 bottom-1.5 z-10" />
-            {[audio.audioError, hardware.outputRouteError]
-              .filter((message): message is string => Boolean(message))
-              .map((message) => (
-                <div
-                  key={message}
-                  className="mb-1.5 p-2.5 rounded-md border border-red-500/45 bg-red-500/10 text-xs text-red-300 shrink-0"
-                >
-                  {message}
+          {activeModule === 'flow' ? (
+            <SignalFlowCanvas
+              channels={session.channels}
+              dsp={session.dsp}
+              zones={session.zones}
+              outputDevices={hardware.outputDevices}
+              outputJackEndpoints={hardware.outputJackEndpoints}
+              telemetry={audio.telemetry}
+              outputRailTelemetry={audio.outputRailTelemetry}
+              engineRunning={audio.engineRunning}
+              onJumpToStage={handleJumpToStage}
+              onUpdateZone={(id, patch) => {
+                if (!consoleLocked) session.handleUpdateZone(id, patch);
+              }}
+              onAddZone={(name, role) => {
+                if (!consoleLocked) session.handleAddZone(name, role);
+              }}
+            />
+          ) : activeModule === 'input' ? (
+            <StageInputRack
+              channels={session.channels}
+              inputDevices={hardware.inputDevices}
+              audioSource={audio.audioSource}
+              telemetry={audio.telemetry}
+              engineRunning={audio.engineRunning}
+              locked={consoleLocked}
+              onChangeAudioSource={audio.handleSourceChange}
+              onUpdateChannel={guardedUpdateChannel}
+              onAddChannel={guardedAddChannel}
+              onRemoveChannel={(id) => {
+                if (!consoleLocked) session.handleRemoveChannel(id);
+              }}
+              onScanAudioDevices={() => void hardware.refreshAudioDevices(true, 'slot-new')}
+              onNextStage={() => setActiveModule('mixing')}
+            />
+          ) : activeModule === 'mixing' ? (
+            <StageMixingConsole
+              channels={session.channels}
+              selectedChannelId={selectedChannel?.id ?? 'ch-1'}
+              onSelectChannel={setSelectedChannelId}
+              onUpdateChannel={guardedUpdateChannel}
+              onUpdateChannelFx={guardedUpdateChannelFx}
+              onClearSolos={session.handleClearAllSolos}
+              telemetry={audio.telemetry}
+              engineRunning={audio.engineRunning}
+              locked={consoleLocked}
+              onNextStage={() => setActiveModule('dsp')}
+            />
+          ) : activeModule === 'dsp' ? (
+            <StageMainDspRack
+              dsp={session.dsp}
+              zones={session.zones}
+              telemetry={audio.telemetry}
+              engineRunning={audio.engineRunning}
+              locked={consoleLocked}
+              onUpdateDsp={(updater) => guardedUpdateDsp(updater(session.dsp))}
+              onOpenFeedbackAnalyzer={() => setActiveModule('feedback')}
+              onNextStage={() => setActiveModule('eq')}
+            />
+          ) : activeModule === 'eq' ? (
+            <StageOutputEqRack
+              zones={session.zones}
+              selectedZoneId={selectedOutputZoneId}
+              onSelectZone={setSelectedOutputZoneId}
+              onUpdateZone={(id, patch) => {
+                if (!consoleLocked) session.handleUpdateZone(id, patch);
+              }}
+              outputRailTelemetry={audio.outputRailTelemetry}
+              engineRunning={audio.engineRunning}
+              locked={consoleLocked}
+              onNextStage={() => setActiveModule('crossover')}
+            />
+          ) : activeModule === 'crossover' ? (
+            <StageOutputCrossoverRack
+              zones={session.zones}
+              selectedZoneId={selectedOutputZoneId}
+              onSelectZone={setSelectedOutputZoneId}
+              onUpdateZone={(id, patch) => {
+                if (!consoleLocked) session.handleUpdateZone(id, patch);
+              }}
+              locked={consoleLocked}
+              onNextStage={() => setActiveModule('amplifier')}
+            />
+          ) : activeModule === 'amplifier' ? (
+            <StageOutputAmpRack
+              zones={session.zones}
+              selectedZoneId={selectedOutputZoneId}
+              onSelectZone={setSelectedOutputZoneId}
+              onUpdateZone={(id, patch) => {
+                if (!consoleLocked) session.handleUpdateZone(id, patch);
+              }}
+              outputRailTelemetry={audio.outputRailTelemetry}
+              engineRunning={audio.engineRunning}
+              locked={consoleLocked}
+              onNextStage={() => setActiveModule('speakers')}
+            />
+          ) : activeModule === 'speakers' ? (
+            <div key="stage-speakers" className="h-full overflow-y-auto p-4 space-y-3 bg-[#060B14]">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl border border-sky-500/40 bg-[#081524]">
+                <div>
+                  <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-sky-300">
+                    STAGE 7 OF 7 · PHYSICAL SPEAKERS & TRACEABLE HARDWARE PATCHBAY
+                  </div>
+                  <h2 className="font-mono text-base font-black text-white">
+                    Wire Each Independent Output Rail Directly to Physical Speakers & PCIe Jacks
+                  </h2>
                 </div>
-              ))}
-
-            {activeModule === 'dsp' && selectedChannel ? (
-              <CentralDspChainView
-                dsp={session.dsp}
-                onUpdateDsp={guardedUpdateDsp}
-                selectedChannel={selectedChannel}
-                onUpdateChannel={guardedUpdateChannel}
-                device={session.activeDevice}
-                platform={session.platform}
-                driver={session.driver}
-                sampleRate={session.sampleRate}
-                bufferSize={session.bufferSize}
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('flow')}
+                  className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-mono text-[10.5px] font-bold cursor-pointer"
+                >
+                  ◈ Back to Signal Flow Map
+                </button>
+              </div>
+              <TraceableOutputPatchbay
                 zones={session.zones}
-                telemetry={audio.telemetry}
+                outputDevices={hardware.outputDevices}
+                outputJackEndpoints={hardware.outputJackEndpoints}
+                preferredOutputDeviceId={hardware.preferredOutputDeviceId}
+                preferredStreamOutputDeviceId={hardware.preferredStreamOutputDeviceId}
+                onSelectOutputDevice={(devId) => {
+                  if (!consoleLocked) void hardware.handleSelectOutputDevice(devId);
+                }}
+                onSelectStreamOutputDevice={(devId) => {
+                  if (!consoleLocked) void hardware.handleSelectStreamOutputDevice(devId);
+                }}
+                onUpdateZone={(id, patch) => {
+                  if (!consoleLocked) session.handleUpdateZone(id, patch);
+                }}
+                onAddZone={(name, role) => {
+                  if (!consoleLocked) {
+                    session.handleAddZone(
+                      name || `Output ${session.zones.length + 1}`,
+                      role || 'overflow'
+                    );
+                  }
+                }}
+                onRemoveZone={(id) => {
+                  if (!consoleLocked) session.handleRemoveZone(id);
+                }}
+                onScanAudioDevices={() => hardware.refreshAudioDevices(true, 'slot-new')}
                 engineRunning={audio.engineRunning}
-                monitorAudible={audio.monitorAudible}
-                onToggleMonitor={audio.handleToggleMonitor}
-                emergencyMuted={session.emergencyMuted}
-                locked={consoleLocked}
-                audioSource={audio.audioSource}
-                onAddEqBand={guardedAddEqBand}
               />
-            ) : activeModule === 'console' ? (
-              <ConsoleInstrumentDeck
-                device={session.activeDevice}
-                channels={session.channels}
-                onUpdateChannel={guardedUpdateChannel}
-                dsp={session.dsp}
-                onUpdateDsp={guardedUpdateDsp}
-                telemetry={audio.telemetry}
-                presets={session.presets}
-                activePreset={session.activePreset}
-                onSelectPreset={guardedSelectPreset}
-                emergencyMuted={session.emergencyMuted}
-                onToggleEmergencyMute={session.handleToggleEmergencyMute}
-                zones={session.zones}
-                initialPhase="phase-0-live-mix"
-                selectedChannelId={selectedChannel?.id ?? 'ch-1'}
-                locked={consoleLocked}
-                audioSource={audio.audioSource}
-                onAddEqBand={guardedAddEqBand}
-                onRemoveEqBand={session.handleRemoveEqBand}
-              />
-            ) : (
+            </div>
+          ) : (
+            <div key={`util-${activeModule}`} className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#060B14]">
+              <div className="shrink-0 flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-[#09101E] font-mono text-[10.5px]">
+                <span className="text-slate-300 uppercase font-bold">
+                  CONSOLE UTILITY · {activeModule.toUpperCase()}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('flow')}
+                  className="px-2.5 py-1 rounded bg-sky-600/25 border border-sky-400/50 text-sky-200 hover:bg-sky-600 hover:text-white font-bold cursor-pointer"
+                >
+                  ← Return to 7-Stage Signal Flow
+                </button>
+              </div>
               <div className="flex-1 min-h-0 overflow-y-auto p-3.5">
                 {activeModule === 'feedback' ? (
                   <FeedbackAnalyzerModule
@@ -1169,41 +1217,6 @@ export default function App() {
                       });
                       session.logAudit('Exported Room Mode Cut', `Applied -3.5 dB modal cut @ ${freqHz} Hz from REW Analyzer`, 'operator');
                     }}
-                  />
-                ) : activeModule === 'speakers' ? (
-                  <SpeakerZonesModule
-                    zones={session.zones}
-                    onUpdateZone={(id, patch) => {
-                      if (!consoleLocked) session.handleUpdateZone(id, patch);
-                    }}
-                    onAddZone={session.handleAddZone}
-                    onRemoveZone={session.handleRemoveZone}
-                    outputDevices={hardware.outputDevices}
-                    outputJackEndpoints={hardware.outputJackEndpoints}
-                    onScanAudioDevices={hardware.refreshAudioDevices}
-                    telemetry={audio.telemetry}
-                    emergencyMuted={session.emergencyMuted}
-                    onToggleEmergencyMute={session.handleToggleEmergencyMute}
-                  />
-                ) : activeModule === 'microphones' ? (
-                  <MicrophoneIntelligenceModule
-                    device={session.activeDevice}
-                    dsp={session.dsp}
-                    onUpdateDsp={guardedUpdateDsp}
-                    channels={session.channels}
-                    onUpdateChannel={guardedUpdateChannel}
-                    telemetry={audio.telemetry}
-                    onLogAction={(detail) => session.logAudit('Microphone Intelligence', detail, 'operator')}
-                  />
-                ) : activeModule === 'instruments' ? (
-                  <InstrumentIntelligenceModule
-                    device={session.activeDevice}
-                    dsp={session.dsp}
-                    onUpdateDsp={guardedUpdateDsp}
-                    channels={session.channels}
-                    onUpdateChannel={guardedUpdateChannel}
-                    telemetry={audio.telemetry}
-                    onLogAction={(detail) => session.logAudit('Instrument & Music Intelligence', detail, 'operator')}
                   />
                 ) : activeModule === 'livestream' ? (
                   <LivestreamObsModule
@@ -1249,19 +1262,6 @@ export default function App() {
                       guardedSelectPreset(imported);
                     }}
                   />
-                ) : activeModule === 'virtual-di' ? (
-                  <VirtualDiBassModule
-                    device={session.activeDevice}
-                    bassDi={session.bassDi}
-                    onUpdateBassDi={(patch) => {
-                      if (!consoleLocked) session.setBassDi((prev) => ({ ...prev, ...patch }));
-                    }}
-                    dsp={session.dsp}
-                    onUpdateDsp={guardedUpdateDsp}
-                    telemetry={audio.telemetry}
-                    spectrum={audio.spectrum}
-                    onLogAction={(detail) => session.logAudit('Virtual DI & Bass Processor', detail, 'operator')}
-                  />
                 ) : activeModule === 'ai-engineer' ? (
                   <AiEngineerModule
                     device={session.activeDevice}
@@ -1302,28 +1302,6 @@ export default function App() {
                     lastTriggeredShortcut={shortcuts.lastTriggeredShortcut}
                     shortcutConflictNotice={shortcuts.shortcutConflictNotice}
                     tapTempo={shortcuts.tapTempo}
-                  />
-                ) : activeModule === 'routing' ? (
-                  <UniversalRoutingModule
-                    channels={session.channels}
-                    onUpdateChannel={guardedUpdateChannel}
-                    onAddChannel={guardedAddChannel}
-                    onRemoveChannel={session.handleRemoveChannel}
-                    onAddZone={session.handleAddZone}
-                    onUpdateZone={session.handleUpdateZone}
-                    onRemoveZone={session.handleRemoveZone}
-                    inputDevices={hardware.inputDevices}
-                    outputDevices={hardware.outputDevices}
-                    outputJackEndpoints={hardware.outputJackEndpoints}
-                    preferredOutputDeviceId={hardware.preferredOutputDeviceId}
-                    preferredStreamOutputDeviceId={hardware.preferredStreamOutputDeviceId}
-                    onSelectOutputDevice={hardware.handleSelectOutputDevice}
-                    onSelectStreamOutputDevice={hardware.handleSelectStreamOutputDevice}
-                    onScanAudioDevices={hardware.refreshAudioDevices}
-                    zones={session.zones}
-                    dsp={session.dsp}
-                    engineRunning={audio.engineRunning}
-                    onOpenSignalJourney={(chId) => setSignalJourneyChannelId(chId)}
                   />
                 ) : activeModule === 'recorder' ? (
                   <MultitrackRecorderModule
@@ -1396,58 +1374,18 @@ export default function App() {
                   />
                 )}
               </div>
-            )}
-          </main>
-
-          {/* FIXED RIGHT PANEL: SYSTEM TELEMETRY, PRESET RECALL & MASTER PREVIEW */}
-          <ConsoleRightPanel
-            dsp={session.dsp}
-            onUpdateDsp={guardedUpdateDsp}
-            telemetry={audio.telemetry}
-            spectrum={audio.spectrum}
-            systemCpuPercent={audio.systemCpuPercent}
-            schedulingRisk={audio.schedulingRisk}
-            bufferSize={session.bufferSize}
-            sampleRate={session.sampleRate}
-            driver={session.driver}
-            platform={session.platform}
-            appVersion={appVersion}
-            engineRunning={audio.engineRunning}
-            emergencyMuted={session.emergencyMuted}
-            locked={consoleLocked}
-            onToggleEmergencyMute={session.handleToggleEmergencyMute}
-            onToggleTotalBypass={session.handleToggleTotalBypass}
-            obsStatus={session.obsStatus}
-            presets={session.presets}
-            activePreset={session.activePreset}
-            onSelectPreset={guardedSelectPreset}
-            zones={session.zones}
-            onNavigateModule={setActiveModule}
-          />
-        </div>
-
-        {session.navDockPosition === 'right' && (
-          <Sidebar
-            activeModule={activeModule}
-            onSelectModule={setActiveModule}
-            telemetry={audio.telemetry}
-            pendingFindingsCount={pendingFindingsCount}
-            dockPosition={session.navDockPosition}
-            onChangeDockPosition={session.setNavDockPosition}
-          />
-        )}
+            </div>
+          )}
+        </main>
       </div>
 
-      {session.navDockPosition === 'bottom' && (
-        <Sidebar
-          activeModule={activeModule}
-          onSelectModule={setActiveModule}
-          telemetry={audio.telemetry}
-          pendingFindingsCount={pendingFindingsCount}
-          dockPosition={session.navDockPosition}
-          onChangeDockPosition={session.setNavDockPosition}
-        />
-      )}
+      {/* PERSISTENT 7-STAGE REAL-WORLD AUDIO SIGNAL FLOW CHEVRON SPINE */}
+      <SignalFlowPipelineBar
+        activeModule={activeModule}
+        onSelectModule={setActiveModule}
+        engineRunning={audio.engineRunning}
+        outputCount={session.zones.length}
+      />
 
       {/* FIXED BOTTOM HARDWARE CONTROL BAR */}
       <ConsoleBottomBar
@@ -1510,7 +1448,7 @@ export default function App() {
         channels={session.channels}
         device={session.activeDevice}
         onUpdateChannel={session.handleUpdateChannel}
-        onSelectChannel={() => setActiveModule('console')}
+        onSelectChannel={() => setActiveModule('mixing')}
       />
 
       {/* Global Command & Patch Search Modal (Ctrl+K) */}

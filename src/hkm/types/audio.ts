@@ -11,23 +11,26 @@ export type DriverBackend =
 export type OperatingMode = 'simple' | 'professional';
 
 export type ModuleId =
-  | 'console'
+  | 'flow'
+  | 'input'
+  | 'mixing'
   | 'dsp'
+  | 'eq'
+  | 'crossover'
+  | 'amplifier'
+  | 'speakers'
   | 'feedback'
   | 'acoustics'
-  | 'speakers'
-  | 'microphones'
-  | 'instruments'
   | 'livestream'
   | 'soundcheck'
   | 'presets'
   | 'ai-engineer'
   | 'hardware'
-  | 'virtual-di'
   | 'midi'
-  | 'routing'
   | 'recorder'
   | 'help';
+
+export type InputSourceCategory = 'mic' | 'instrument' | 'media' | 'line' | 'additional';
 
 export type HardwareTier = 1 | 2 | 3 | 4;
 
@@ -169,6 +172,8 @@ export interface InputChannel {
   hardwareInputLabel?: string;
   /** Console input source mode (physical MIC/LINE/INST switch). Older sessions default to 'mic'. */
   inputMode?: ChannelInputMode;
+  /** Categorized input source group for Stage 1 (Audio Inputs). */
+  inputCategory?: InputSourceCategory;
   /**
    * Per-channel guitar/instrument FX rack (pedalboard). Absent on older
    * sessions — normalized to the default (all bypassed) state on hydration.
@@ -326,10 +331,44 @@ export interface BroadcastDspConfig {
   avSyncOffsetMs: number;
 }
 
+export type CrossoverSlopeType = 'LR24' | 'BW18' | 'LR12';
+
+export interface OutputCrossoverConfig {
+  enabled: boolean;
+  hpfEnabled: boolean;
+  hpfHz: number;
+  hpfSlope: CrossoverSlopeType;
+  lpfEnabled: boolean;
+  lpfHz: number;
+  lpfSlope: CrossoverSlopeType;
+}
+
+export interface OutputAmpConfig {
+  standby: boolean;
+  limiterEnabled: boolean;
+  limiterCeilingDb: number;
+}
+
+export interface OutputRailTelemetry {
+  zoneId: string;
+  rmsDb: number;
+  peakDb: number;
+  limiterReductionDb: number;
+  clipping: boolean;
+}
+
 export interface SpeakerZone {
   id: string;
   name: string;
-  role: 'main-lr' | 'center' | 'sub' | 'rear-fill' | 'stage-monitor' | 'overflow';
+  role:
+    | 'main-lr'
+    | 'sub'
+    | 'midrange'
+    | 'rear-fill'
+    | 'delay'
+    | 'center'
+    | 'stage-monitor'
+    | 'overflow';
   x: number; // 0-100 on floor plan
   y: number; // 0-100 on floor plan
   rotationDeg: number;
@@ -342,6 +381,13 @@ export interface SpeakerZone {
   crossoverHz: number;
   crossoverSlope: 'LR24' | 'BW18' | 'None';
   limiterDb: number;
+  /** Stage 4: Per-output independent Parametric EQ */
+  eqEnabled?: boolean;
+  eqBands?: EqBand[];
+  /** Stage 5: Per-output independent HPF + LPF Crossover */
+  crossover?: OutputCrossoverConfig;
+  /** Stage 6: Per-output independent Power Amplifier stage */
+  amp?: OutputAmpConfig;
   hardwareOutput: string;
   hardwareOutputId?: string;
   /**

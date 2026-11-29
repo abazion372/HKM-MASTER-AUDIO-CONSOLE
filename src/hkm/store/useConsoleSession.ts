@@ -25,6 +25,12 @@ import type {
 } from '../types/audio.ts';
 import { defaultFxRackState, normalizeFxRackState } from '../audio/fx/fxDefinition.ts';
 import {
+  createDefaultOutputAmp,
+  createDefaultOutputCrossover,
+  createDefaultOutputEqBands,
+  normalizeSpeakerZone,
+} from '../utils/outputRailDefaults.ts';
+import {
   DEFAULT_BASS_DI_CONFIG,
   DEFAULT_DSP_CONFIG,
   DEFAULT_SPEAKER_ZONES,
@@ -332,26 +338,30 @@ export function useConsoleSession({
               if (rawZone.id === 'zone-main-l' || rawZone.id === 'zone-main-r') {
                 if (!mergedFrontAdded) {
                   mergedFrontAdded = true;
-                  migratedZones.push({
-                    ...rawZone,
-                    id: 'zone-front-main',
-                    name: 'Front Speakers (Main PA)',
-                    role: 'main-lr',
-                    x: 50,
-                    y: 20,
-                    rotationDeg: 180,
-                    dispersionDeg: 100,
-                    hardwareOutputId: cleanOutId,
-                    hardwareOutput: cleanOutLabel,
-                  });
+                  migratedZones.push(
+                    normalizeSpeakerZone({
+                      ...rawZone,
+                      id: 'zone-front-main',
+                      name: 'Output 1 (Main)',
+                      role: 'main-lr',
+                      x: 50,
+                      y: 20,
+                      rotationDeg: 180,
+                      dispersionDeg: 100,
+                      hardwareOutputId: cleanOutId,
+                      hardwareOutput: cleanOutLabel,
+                    })
+                  );
                 }
                 continue;
               }
-              migratedZones.push({
-                ...rawZone,
-                hardwareOutputId: cleanOutId,
-                hardwareOutput: cleanOutLabel,
-              });
+              migratedZones.push(
+                normalizeSpeakerZone({
+                  ...rawZone,
+                  hardwareOutputId: cleanOutId,
+                  hardwareOutput: cleanOutLabel,
+                })
+              );
             }
             setZones(migratedZones.length > 0 ? migratedZones : DEFAULT_SPEAKER_ZONES);
           }
@@ -1219,9 +1229,10 @@ export function useConsoleSession({
     (name?: string, role: SpeakerZone['role'] = 'overflow') => {
       setZones((prev) => {
         const idx = prev.length + 1;
-        const created: SpeakerZone = {
-          id: `zone-dyn-${Date.now()}-${idx}`,
-          name: name?.trim() || `Aux / Matrix Bus ${idx}`,
+        const newId = `zone-dyn-${Date.now()}-${idx}`;
+        const created: SpeakerZone = normalizeSpeakerZone({
+          id: newId,
+          name: name?.trim() || `Output ${idx} (${role})`,
           role,
           x: 50,
           y: 70,
@@ -1235,8 +1246,12 @@ export function useConsoleSession({
           crossoverHz: 90,
           crossoverSlope: 'LR24',
           limiterDb: -1.0,
-          hardwareOutput: `Out ${idx * 2 - 1}-${idx * 2}`,
-        };
+          eqEnabled: true,
+          eqBands: createDefaultOutputEqBands(newId),
+          crossover: createDefaultOutputCrossover(role, 90, 'LR24'),
+          amp: createDefaultOutputAmp(-1.0),
+          hardwareOutput: 'System Default Output',
+        });
         logAudit('Added Output Bus/Zone', created.name, 'operator');
         return [...prev, created];
       });

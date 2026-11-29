@@ -159,7 +159,7 @@ export function useKeyboardShortcutsManager({
       } else if (actionId === 'clear-solos') {
         onClearSolos();
       } else if (actionId === 'jump-console') {
-        onNavigateModule('console');
+        onNavigateModule('mixing');
       } else if (actionId === 'jump-dsp') {
         onNavigateModule('dsp');
       } else if (actionId === 'jump-feedback') {

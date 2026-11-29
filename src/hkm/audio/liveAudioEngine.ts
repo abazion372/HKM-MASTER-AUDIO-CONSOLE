@@ -2,6 +2,7 @@ import {
   type AudioSourceSimulation,
   type DspConfig,
   type InputChannel,
+  type OutputRailTelemetry,
   type SignalTelemetry,
   type SpeakerZone,
 } from '../types/audio.ts';
@@ -263,6 +264,10 @@ class LiveAudioEngine {
 
   public sampleJackLevels(): Array<{ slot: string; zoneId: string; rmsDb: number }> {
     return this.outputRouter.sampleJackLevels();
+  }
+
+  public sampleOutputRailTelemetry(): Record<string, OutputRailTelemetry> {
+    return this.outputRouter.sampleOutputRailTelemetry();
   }
 
   public getJackRoutingStatus() {

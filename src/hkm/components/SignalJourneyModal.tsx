@@ -29,45 +29,47 @@ export const SignalJourneyModal: React.FC<SignalJourneyModalProps> = ({
 }) => {
   if (!open || !channel) return null;
 
+  const safeGain = Number.isFinite(channel.gainDb) ? channel.gainDb : 0;
+  const safeFader = Number.isFinite(channel.faderDb) ? channel.faderDb : 0;
   const stages = [
     {
       step: '1',
-      title: `Physical Input · ${device.model}`,
-      domain: 'Hardware ADC',
+      title: `Stage 1 · Audio Input (${device.model})`,
+      domain: 'Preamp Stagebox',
       status: channel.mute ? 'MUTED' : 'LOCKED',
-      note: `${channel.name} (${channel.role}) · Preamp +${channel.gainDb} dB · ${channel.phantom48v ? '+48V ON' : '+48V OFF'}${channel.padDb ? ' · -20dB PAD' : ''}`,
-      target: 'console' as ModuleId,
+      note: `${channel.name} (${channel.role}) · Preamp +${safeGain} dB · ${channel.phantom48v ? '+48V ON' : '+48V OFF'}${channel.padDb ? ' · -20dB PAD' : ''}`,
+      target: 'input' as ModuleId,
     },
     {
       step: '2',
-      title: 'HPF / LPF & Standby Gate',
-      domain: 'DSP Phase 2',
-      status: dsp.bypassed ? 'BYPASSED' : dsp.hpfEnabled ? 'ACTIVE' : 'OPEN',
-      note: `HPF @ ${dsp.hpfHz} Hz · LPF @ ${(dsp.lpfHz / 1000).toFixed(1)} kHz · Gate @ ${dsp.gate.thresholdDb} dB`,
-      target: 'console' as ModuleId,
+      title: 'Stage 2 · Mixing Console',
+      domain: 'Channel Strip & Sum',
+      status: channel.mute ? 'MUTED' : 'LIVE',
+      note: `Fader ${safeFader.toFixed(1)} dB · HPF ${channel.hpfHz} Hz · Pan ${channel.pan}`,
+      target: 'mixing' as ModuleId,
     },
     {
       step: '3',
-      title: '4-Band PEQ & VCA Dynamics',
-      domain: 'DSP Phases 3–4',
+      title: 'Stage 3 · Main DSP Processor',
+      domain: 'Master Signal Mgmt',
       status: dsp.bypassed ? 'BYPASSED' : 'ACTIVE',
-      note: `4-Band Parametric EQ · Compressor ${dsp.compressor.enabled ? `${dsp.compressor.ratio.toFixed(1)}:1 @ ${dsp.compressor.thresholdDb} dB` : 'Bypassed'}`,
-      target: 'console' as ModuleId,
-    },
-    {
-      step: '4',
-      title: '31-Band GEQ & 3-Way Crossover',
-      domain: 'DSP Phases 5–6',
-      status: dsp.bypassed ? 'BYPASSED' : 'ACTIVE',
-      note: `GEQ ±${dsp.graphicEq31?.rangeDb ?? 12} dB · LR-24 Sub/Mid @ ${dsp.crossover?.subToMidHz ?? 80} Hz · Mid/High @ ${dsp.crossover?.midToHighHz ?? 2500} Hz`,
+      note: `Gate ${dsp.gate.enabled ? `${dsp.gate.thresholdDb} dB` : 'OFF'} · Comp ${dsp.compressor.enabled ? `${dsp.compressor.ratio.toFixed(1)}:1` : 'OFF'} · Safety Limiter ${dsp.limiter.ceilingDb.toFixed(1)} dBFS`,
       target: 'dsp' as ModuleId,
     },
     {
-      step: '5',
-      title: `Output Matrix & ${zones.length || 3} Speaker Zones`,
-      domain: 'PA / Broadcast DAC',
-      status: dsp.limiter.enabled ? 'PROTECTED' : 'OPEN',
-      note: `Fader ${channel.faderDb.toFixed(1)} dB · Limiter Ceiling ${dsp.limiter.ceilingDb.toFixed(1)} dBFS · Master Delay ${dsp.masterDelayMs} ms`,
+      step: '4–5',
+      title: `Stages 4 & 5 · Per-Output Parametric EQ & Crossover`,
+      domain: `${zones.length} Independent Outputs`,
+      status: 'INDEPENDENT',
+      note: `Every output rail runs its own 5-Band Parametric EQ and independent HPF/LPF Crossover`,
+      target: 'eq' as ModuleId,
+    },
+    {
+      step: '6–7',
+      title: `Stages 6 & 7 · Power Amplifiers & Wired Speakers`,
+      domain: 'Amp Rack & Patchbay',
+      status: 'PROTECTED',
+      note: `Per-output Power Amp gain, peak limiter, time-alignment delay, and traceable hardware wiring`,
       target: 'speakers' as ModuleId,
     },
   ];

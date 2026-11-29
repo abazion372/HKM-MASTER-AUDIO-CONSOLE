@@ -333,7 +333,9 @@ export function buildJackEndpoints(
 export const ZONE_ROLE_DEFAULT_JACK: Partial<Record<SpeakerZone['role'], NamedJackSlot>> = {
   'main-lr': 'front-lr',
   'sub': 'center-lfe',
+  'midrange': 'side-lr',
   'rear-fill': 'rear-lr',
+  'delay': 'rear-lr',
   'overflow': 'rear-lr',
   'center': 'center-lfe',
   'stage-monitor': 'side-lr',

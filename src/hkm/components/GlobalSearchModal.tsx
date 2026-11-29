@@ -12,22 +12,23 @@ interface GlobalSearchModalProps {
 }
 
 const WORKSPACE_LIST: { id: ModuleId; label: string; group: string }[] = [
-  { id: 'console', label: 'Console Instrument Deck', group: 'Live Mixing' },
-  { id: 'dsp', label: '31-Band GEQ & Crossover', group: 'DSP Processing' },
-  { id: 'feedback', label: 'Feedback Analyzer & Ring-Out', group: 'DSP Processing' },
-  { id: 'acoustics', label: 'Room Acoustics & RT60', group: 'Analysis' },
-  { id: 'speakers', label: 'Speaker Zones & Matrix', group: 'Output Routing' },
-  { id: 'microphones', label: 'Microphone Intelligence', group: 'Inputs' },
-  { id: 'instruments', label: 'Band & Instrument Profiles', group: 'Inputs' },
-  { id: 'virtual-di', label: 'Virtual DI & Bass Rig', group: 'Inputs' },
-  { id: 'livestream', label: 'Livestream & OBS Sync', group: 'Broadcast' },
-  { id: 'soundcheck', label: 'Automated Soundcheck', group: 'Operations' },
-  { id: 'presets', label: 'Service Presets & Snapshots', group: 'Operations' },
-  { id: 'ai-engineer', label: 'AI Sound Engineer', group: 'Intelligence' },
-  { id: 'midi', label: 'MIDI & Keyboard Mapping', group: 'Hardware' },
-  { id: 'hardware', label: 'Hardware & Audio Diagnostics', group: 'Hardware' },
-  { id: 'routing', label: 'Universal Bus Matrix & Patchbay', group: 'Output Routing' },
-  { id: 'recorder', label: 'Multitrack Live Service Recorder', group: 'Recording' },
+  { id: 'flow', label: 'Master Signal Flow Overview', group: 'Signal Flow' },
+  { id: 'input', label: 'Stage 1 · Audio Inputs & Preamp', group: 'Signal Flow' },
+  { id: 'mixing', label: 'Stage 2 · Mixing Console', group: 'Signal Flow' },
+  { id: 'dsp', label: 'Stage 3 · Main DSP Processor', group: 'Signal Flow' },
+  { id: 'eq', label: 'Stage 4 · Per-Output Parametric EQ', group: 'Signal Flow' },
+  { id: 'crossover', label: 'Stage 5 · Per-Output Crossover (HPF/LPF)', group: 'Signal Flow' },
+  { id: 'amplifier', label: 'Stage 6 · Per-Output Power Amplifiers', group: 'Signal Flow' },
+  { id: 'speakers', label: 'Stage 7 · Speakers & Traceable Patchbay', group: 'Signal Flow' },
+  { id: 'feedback', label: 'Feedback Analyzer & Ring-Out (RTA)', group: 'Utilities' },
+  { id: 'acoustics', label: 'Room Acoustics & RT60', group: 'Utilities' },
+  { id: 'livestream', label: 'Livestream & OBS Sync', group: 'Utilities' },
+  { id: 'soundcheck', label: 'Automated Soundcheck', group: 'Utilities' },
+  { id: 'presets', label: 'Service Presets & Snapshots', group: 'Utilities' },
+  { id: 'ai-engineer', label: 'AI Sound Engineer', group: 'Utilities' },
+  { id: 'midi', label: 'MIDI & Keyboard Mapping', group: 'Utilities' },
+  { id: 'hardware', label: 'Hardware & Audio Diagnostics', group: 'Utilities' },
+  { id: 'recorder', label: 'Multitrack Live Service Recorder', group: 'Utilities' },
 ];
 
 export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
@@ -73,7 +74,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
         title: `CH ${String(ch.index).padStart(2, '0')} · ${ch.name}`,
         subtitle: `${ch.role} · Gain +${gainDb}dB · Fader ${faderDb.toFixed(1)}dB`,
         onOpen: () => {
-          onNavigateModule('console');
+          onNavigateModule('mixing');
           onClose();
         },
         onTrace: () => {
