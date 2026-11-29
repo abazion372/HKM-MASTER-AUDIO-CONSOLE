@@ -460,8 +460,13 @@ export function useAudioEngine({
       const currentChannels = prepareChannelsForSource(channelsRef.current, currentSource);
       const currentDsp = dspRef.current;
       try {
+        // Automatically enable live PA speaker monitoring when operator starts the audio engine
+        // so audio flows straight to speakers on frame 0 instead of staying muted behind MON=false.
+        liveAudioEngine.setMonitorAudible(true);
         await liveAudioEngine.start(currentSource, currentDsp, currentChannels);
         liveAudioEngine.applyChannels(currentChannels);
+        liveAudioEngine.setMonitorAudible(true);
+        setMonitorAudible(true);
         lastSyncedBindingsRef.current =
           currentSource === 'live-mic'
             ? currentChannels.map((c) => `${c.id}:${c.hardwareInputId ?? ''}`).join('|')
@@ -495,8 +500,11 @@ export function useAudioEngine({
         const currentChannels = prepareChannelsForSource(channelsRef.current, nextSrc);
         const currentDsp = dspRef.current;
         try {
+          liveAudioEngine.setMonitorAudible(true);
           await liveAudioEngine.start(nextSrc, currentDsp, currentChannels);
           liveAudioEngine.applyChannels(currentChannels);
+          liveAudioEngine.setMonitorAudible(true);
+          setMonitorAudible(true);
           lastSyncedBindingsRef.current =
             nextSrc === 'live-mic'
               ? currentChannels.map((c) => `${c.id}:${c.hardwareInputId ?? ''}`).join('|')
@@ -529,8 +537,11 @@ export function useAudioEngine({
         onPrepareBridgeStripRef.current?.('desktop-audio');
         const preparedChannels = prepareChannelsForSource(channelsRef.current, 'desktop-audio');
         try {
+          liveAudioEngine.setMonitorAudible(true);
           await liveAudioEngine.start('desktop-audio', dspRef.current, preparedChannels);
           liveAudioEngine.applyChannels(preparedChannels);
+          liveAudioEngine.setMonitorAudible(true);
+          setMonitorAudible(true);
           lastSyncedBindingsRef.current = null;
           setEngineRunning(true);
           logAuditRef.current(
@@ -562,8 +573,11 @@ export function useAudioEngine({
         onPrepareBridgeStripRef.current?.('desktop-audio');
         const preparedChannels = prepareChannelsForSource(channelsRef.current, 'desktop-audio');
         try {
+          liveAudioEngine.setMonitorAudible(true);
           await liveAudioEngine.start('desktop-audio', dspRef.current, preparedChannels);
           liveAudioEngine.applyChannels(preparedChannels);
+          liveAudioEngine.setMonitorAudible(true);
+          setMonitorAudible(true);
           lastSyncedBindingsRef.current = null;
           setEngineRunning(true);
           logAuditRef.current(
@@ -617,8 +631,11 @@ export function useAudioEngine({
         }
       }
       try {
+        liveAudioEngine.setMonitorAudible(true);
         await liveAudioEngine.start(currentSource, dspRef.current, targetChannels);
         liveAudioEngine.applyChannels(targetChannels);
+        liveAudioEngine.setMonitorAudible(true);
+        setMonitorAudible(true);
         lastSyncedBindingsRef.current =
           currentSource === 'live-mic'
             ? targetChannels.map((c) => `${c.id}:${c.hardwareInputId ?? ''}`).join('|')

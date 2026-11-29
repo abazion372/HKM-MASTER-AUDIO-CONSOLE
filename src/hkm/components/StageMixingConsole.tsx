@@ -38,6 +38,9 @@ export interface StageMixingConsoleProps {
   onChangeAudioSource: (source: AudioSourceSimulation) => void;
   onToggleEngine?: () => void;
   onEnsureEngineStarted?: (overrideChannels?: InputChannel[]) => void;
+  monitorAudible?: boolean;
+  onToggleMonitor?: () => void;
+  activeOutputLabel?: string;
   onUpdateChannel: (id: string, patch: Partial<InputChannel>) => void;
   onUpdateChannelFx: (
     channelId: string,
@@ -182,6 +185,9 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   onChangeAudioSource,
   onToggleEngine,
   onEnsureEngineStarted,
+  monitorAudible = false,
+  onToggleMonitor,
+  activeOutputLabel = 'System Speakers',
   onUpdateChannel,
   onUpdateChannelFx,
   onAddChannel,
@@ -880,15 +886,15 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                   levelDb={engineRunning ? postL : -96}
                   peakDb={engineRunning ? postPeakL : -96}
                   muted={!engineRunning}
-                  height={230}
-                  segments={22}
+                  height={190}
+                  segments={20}
                 />
                 <SegmentedLedMeter
                   levelDb={engineRunning ? postR : -96}
                   peakDb={engineRunning ? postPeakR : -96}
                   muted={!engineRunning}
-                  height={230}
-                  segments={22}
+                  height={190}
+                  segments={20}
                 />
               </div>
             </div>
@@ -904,8 +910,28 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
             <div className="font-mono text-[11px] font-black text-[#081717] tabular-nums">
               {engineRunning ? `${postL.toFixed(1)}` : 'STBY'}
             </div>
-            <div className="font-mono text-[7px] font-bold text-[#0F2A2A] uppercase">➔ DSP</div>
+            <div
+              className="font-mono text-[6.5px] font-bold text-[#0F2A2A] truncate"
+              title={`Master PA Speaker Output: ${activeOutputLabel}`}
+            >
+              {activeOutputLabel}
+            </div>
           </div>
+
+          {onToggleMonitor && (
+            <button
+              type="button"
+              onClick={onToggleMonitor}
+              title={`Toggle Master PA Speaker Output (${activeOutputLabel})`}
+              className={`shrink-0 h-7 rounded-md border font-mono text-[8.5px] font-black tracking-wider cursor-pointer transition-all ${
+                monitorAudible && engineRunning
+                  ? 'bg-gradient-to-b from-[#22C55E] to-[#15803D] border-[#86EFAC] text-slate-950 shadow-[0_0_10px_rgba(34,197,94,0.5)]'
+                  : 'bg-gradient-to-b from-[#991B1B] to-[#7F1D1D] border-[#FCA5A5]/70 text-red-100'
+              }`}
+            >
+              {monitorAudible ? 'PA ON' : 'PA OFF'}
+            </button>
+          )}
         </div>
 
         {/* 3. FIXED UNSCROLLABLE CHANNEL KNOBS & DYNAMICS POD RACK (248px) */}

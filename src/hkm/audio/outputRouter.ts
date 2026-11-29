@@ -98,7 +98,7 @@ export class OutputRouter {
 
   // Gain & routing state
   private monitorAudible = false;
-  private monitorLevelDb = -9;
+  private monitorLevelDb = 0;
   private talkbackActive = false;
   private emergencyMuted = false;
   private rawOutputActive = false;
@@ -301,12 +301,18 @@ export class OutputRouter {
       const isOnPrimaryJack = Boolean(
         zone.outputJackId && parseJackId(zone.outputJackId)?.deviceId === primarySinkId
       );
+      const targetMeta = this.findOutputMeta(targetDevId);
+      const isVirtualCableTarget = Boolean(
+        targetMeta?.label &&
+          /\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(targetMeta.label)
+      );
       const needsAuxSink =
         Boolean(targetDevId) &&
         targetDevId !== 'default' &&
         targetDevId !== SIM_PIE_8OUT_DEVICE_ID &&
         targetDevId !== primarySinkId &&
         !isOnPrimaryJack &&
+        !isVirtualCableTarget &&
         !zone.mute;
 
       if (!needsAuxSink) continue;
@@ -402,10 +408,14 @@ export class OutputRouter {
   private resolveJackSinkDeviceId(zones: SpeakerZone[]): string | null {
     if (this.preferredOutputDeviceId) return this.preferredOutputDeviceId;
     if (this.simJackDeviceId) return this.simJackDeviceId;
-    // Check if any zone already has an outputJackId pointing to a known device
+    // Check if any zone already has an outputJackId pointing to a live non-virtual physical device
     for (const z of zones) {
       const parsed = parseJackId(z.outputJackId);
-      if (parsed?.deviceId) return parsed.deviceId;
+      if (!parsed?.deviceId) continue;
+      const meta = this.findOutputMeta(parsed.deviceId);
+      if (meta && !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(meta.label || '')) {
+        return parsed.deviceId;
+      }
     }
     const eff = this.resolveEffectiveSinkDeviceId();
     return eff || null;
@@ -444,7 +454,13 @@ export class OutputRouter {
     const simulated = Boolean(
       this.simJackDeviceId && sinkDeviceId === this.simJackDeviceId && sinkDeviceId !== null
     );
-    const channelCount = this.detectSinkChannelCount(sinkDeviceId);
+    const sinkMeta = this.findOutputMeta(sinkDeviceId || undefined);
+    const isVirtualCableSink = Boolean(
+      sinkMeta?.label && /\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(sinkMeta.label)
+    );
+    // Never hijack a virtual cable (e.g. VB-Audio CABLE In 16ch) into discrete 16ch jack mode —
+    // discrete multi-jack routing is strictly for physical multi-channel sound cards / simulated 7.1.
+    const channelCount = isVirtualCableSink ? 2 : this.detectSinkChannelCount(sinkDeviceId);
 
     const nextSlotZones = new Map<OutputJackSlot, string>();
     if (channelCount >= 4 && sinkDeviceId) {

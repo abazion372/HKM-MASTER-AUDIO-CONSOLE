@@ -1253,6 +1253,9 @@ export class ChannelFxRack {
     this.wetGain.gain.value = 0;
     upstream.connect(this.input);
     this.input.connect(this.dryGain);
+    // Keep a unity passthrough wire on the wet rail whenever 0 engines are inserted so
+    // enabling the FX rack with no engaged pedals (or while worklets load) never breaks audio.
+    this.input.connect(this.wetGain);
     this.dryGain.connect(this.output);
     this.wetGain.connect(this.output);
     this.output.connect(downstream);
@@ -1334,8 +1337,6 @@ export class ChannelFxRack {
       window.clearTimeout(this.rackTeardownTimer);
       this.rackTeardownTimer = null;
     }
-    ramp(this.dryGain.gain, 0, t, 0.015);
-    ramp(this.wetGain.gain, 1, t, 0.015);
 
     // Kick worklet module loading early when a worklet pedal wants to engage.
     const needsWorklets = FX_CHAIN_ORDER.some(
@@ -1361,6 +1362,12 @@ export class ChannelFxRack {
         if (engaged && slotState?.params) engine.applyParams(slotState.params);
       }
     }
+
+    // Only crossfade to the wet rail when at least one pedal engine is actually engaged;
+    // when the rack is enabled with 0 engaged pedals (or waiting on worklets), stay on dry unity.
+    const hasActiveEngine = Array.from(this.engines.values()).some((e) => e.isEngaged());
+    ramp(this.dryGain.gain, hasActiveEngine ? 0 : 1, t, 0.015);
+    ramp(this.wetGain.gain, hasActiveEngine ? 1 : 0, t, 0.015);
   }
 
   private teardownEngines(): void {
@@ -1368,6 +1375,14 @@ export class ChannelFxRack {
       engine.dispose();
     }
     this.engines.clear();
+    // Restore the empty-chain passthrough wire between input and wetGain after teardown.
+    if (this.input && this.wetGain) {
+      try {
+        this.input.connect(this.wetGain);
+      } catch {
+        // ignore if already connected
+      }
+    }
   }
 
   dispose(): void {

@@ -321,7 +321,12 @@ export function useHardwareManager({
   const probeOutputChannelLayouts = useCallback(
     async (devices: MediaDeviceInfo[], explicit = false) => {
       const candidates = devices.filter(
-        (d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.deviceId !== SIM_PIE_8OUT_DEVICE_ID
+        (d) =>
+          d.deviceId &&
+          d.deviceId !== 'default' &&
+          d.deviceId !== 'communications' &&
+          d.deviceId !== SIM_PIE_8OUT_DEVICE_ID &&
+          !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(d.label || '')
       );
       if (candidates.length === 0) {
         setProbedOutputJackEndpoints([]);
@@ -692,6 +697,74 @@ export function useHardwareManager({
       lastOutputSigRef.current = buildDeviceListSignature(outputs);
       setInputDevices(inputs);
       setRawOutputDevices(outputs);
+
+      // Guard against Master PA output pointing to a virtual cable (e.g. VB-Audio CABLE Input /
+      // CABLE In 16ch), a disappeared device, or an OS default that may be a virtual cable while
+      // real physical speakers exist — routing PA into a virtual cable produces silence on real
+      // speakers (or loopback if CABLE Output is also an active input).
+      const isVirtualCableLabel = (label?: string) =>
+        Boolean(label && /\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(label));
+      let persistedOutId = liveAudioEngine.getPreferredOutputDeviceId();
+      if (!persistedOutId) {
+        try {
+          persistedOutId = (window.localStorage.getItem('church_audio_output_device_id') || '').split('::')[0];
+        } catch {
+          persistedOutId = '';
+        }
+      }
+      const realPhysicalSpeaker = outputs.find(
+        (o) =>
+          o.deviceId &&
+          o.deviceId !== 'default' &&
+          o.deviceId !== 'communications' &&
+          !isVirtualCableLabel(o.label)
+      );
+      if (persistedOutId !== SIM_PIE_8OUT_DEVICE_ID && realPhysicalSpeaker) {
+        const matchedOut = persistedOutId
+          ? outputs.find((o) => o.deviceId === persistedOutId)
+          : undefined;
+        const hasVirtualCableOutput = outputs.some((o) => isVirtualCableLabel(o.label));
+        const shouldPinPhysicalSpeaker =
+          (!persistedOutId && hasVirtualCableOutput) ||
+          (Boolean(persistedOutId) && (!matchedOut || isVirtualCableLabel(matchedOut.label)));
+        if (shouldPinPhysicalSpeaker) {
+          setPreferredOutputDeviceId(realPhysicalSpeaker.deviceId);
+          try {
+            window.localStorage.setItem('church_audio_output_device_id', realPhysicalSpeaker.deviceId);
+          } catch {
+            // ignore storage errors
+          }
+          void liveAudioEngine.setOutputDevice(realPhysicalSpeaker.deviceId);
+        }
+      }
+
+      // Also guard against a persisted Stream/OBS sink feeding back into an active VB-Audio Cable input
+      let persistedStreamId = liveAudioEngine.getPreferredStreamOutputDeviceId();
+      if (!persistedStreamId) {
+        try {
+          persistedStreamId = (
+            window.localStorage.getItem('church_audio_stream_output_device_id') || ''
+          ).split('::')[0];
+        } catch {
+          persistedStreamId = '';
+        }
+      }
+      if (persistedStreamId) {
+        const matchedStream = outputs.find((o) => o.deviceId === persistedStreamId);
+        const hasVirtualCableInput = inputs.some((i) =>
+          /\b(vb-?audio|cable\s*out|virtual\s*cable|voicemeeter)\b/i.test(i.label || '')
+        );
+        if (!matchedStream || (isVirtualCableLabel(matchedStream.label) && hasVirtualCableInput)) {
+          setPreferredStreamOutputDeviceId('');
+          try {
+            window.localStorage.removeItem('church_audio_stream_output_device_id');
+          } catch {
+            // ignore storage errors
+          }
+          void liveAudioEngine.setStreamOutputDevice('');
+        }
+      }
+
       void probeOutputChannelLayouts(outputs, false);
       onSyncLiveInputsRef.current?.(inputs, true);
     };

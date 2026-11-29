@@ -291,18 +291,25 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
     }
   };
 
-  // Auto-patch helper for beginners
+  // Auto-patch helper for beginners (prioritizes real physical speakers over virtual cables)
   const handleAutoPatch = () => {
     const physical = outputDevices.filter((d) => d.deviceId && d.deviceId !== 'default');
-    if (physical.length > 0 && !preferredOutputDeviceId) {
-      onSelectOutputDevice?.(physical[0].deviceId);
+    const nonCablePhysical = physical.filter(
+      (d) => !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(d.label || '')
+    );
+    const prioritized = [...nonCablePhysical, ...physical.filter((d) => !nonCablePhysical.includes(d))];
+    if (prioritized.length > 0) {
+      onSelectOutputDevice?.(prioritized[0].deviceId);
     }
-    if (physical.length > 1 && !preferredStreamOutputDeviceId) {
-      onSelectStreamOutputDevice?.(physical[1].deviceId);
+    if (prioritized.length > 1 && !preferredStreamOutputDeviceId) {
+      onSelectStreamOutputDevice?.(prioritized[1].deviceId);
     }
+    const realJacks = outputJackEndpoints.filter(
+      (j) => !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(j.parentDeviceLabel || '')
+    );
     zones.forEach((z, idx) => {
-      if (outputJackEndpoints.length > 0) {
-        const jack = outputJackEndpoints[idx % outputJackEndpoints.length];
+      if (realJacks.length > 0) {
+        const jack = realJacks[idx % realJacks.length];
         if (jack) {
           onUpdateZone?.(z.id, {
             outputJackId: jack.jackId,
@@ -312,8 +319,8 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
           return;
         }
       }
-      if (physical.length > 0) {
-        const dev = physical[idx % physical.length];
+      if (prioritized.length > 0) {
+        const dev = prioritized[idx % prioritized.length];
         onUpdateZone?.(z.id, {
           outputJackId: undefined,
           hardwareOutputId: dev.deviceId,

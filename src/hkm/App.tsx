@@ -568,6 +568,9 @@ export default function App() {
         (ch) =>
           Boolean(ch.hardwareInputId) &&
           !isNativeDesktopInputId(ch.hardwareInputId) &&
+          !/\b(vb-?audio|cable\s*out|virtual\s*cable|voicemeeter|blackhole|soundflower)\b/i.test(
+            `${ch.hardwareInputLabel || ''} ${ch.name || ''}`
+          ) &&
           !ch.mute &&
           ch.faderDb > -47.5
       ),
@@ -586,7 +589,13 @@ export default function App() {
     if (consoleLocked) return;
     setChannels((prev) =>
       prev.map((c) =>
-        c.hardwareInputId && !isNativeDesktopInputId(c.hardwareInputId) ? { ...c, mute: true } : c
+        c.hardwareInputId &&
+        !isNativeDesktopInputId(c.hardwareInputId) &&
+        !/\b(vb-?audio|cable\s*out|virtual\s*cable|voicemeeter|blackhole|soundflower)\b/i.test(
+          `${c.hardwareInputLabel || ''} ${c.name || ''}`
+        )
+          ? { ...c, mute: true }
+          : c
       )
     );
     logAudit(
@@ -1061,6 +1070,9 @@ export default function App() {
               onEnsureEngineStarted={(overrideChannels) =>
                 void audio.ensureEngineStarted(overrideChannels)
               }
+              monitorAudible={audio.monitorAudible}
+              onToggleMonitor={audio.handleToggleMonitor}
+              activeOutputLabel={activeOutputLabel}
               onUpdateChannel={guardedUpdateChannel}
               onUpdateChannelFx={guardedUpdateChannelFx}
               onAddChannel={guardedAddChannel}
