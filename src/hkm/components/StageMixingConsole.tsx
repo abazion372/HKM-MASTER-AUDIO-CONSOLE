@@ -934,8 +934,8 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
           )}
         </div>
 
-        {/* 3. FIXED UNSCROLLABLE CHANNEL KNOBS & DYNAMICS POD RACK (248px) */}
-        <div className="w-[248px] shrink-0 h-full overflow-hidden rounded-2xl border border-[#1E3B68] bg-gradient-to-b from-[#0A1A36] to-[#061022] p-2.5 flex flex-col justify-between gap-2">
+        {/* 3. FIXED UNSCROLLABLE VERTICAL 3-COLUMN CHANNEL KNOBS & PORT RACK (264px) */}
+        <div className="w-[264px] shrink-0 h-full overflow-hidden rounded-2xl border border-[#1E3B68] bg-gradient-to-b from-[#0A1A36] to-[#061022] p-2.5 flex flex-col gap-2">
           {/* Embedded Hardware Port & DCA Header */}
           <div className="shrink-0 space-y-1.5 border-b border-[#183158] pb-2">
             <div className="flex items-center justify-between font-mono text-[8.5px] font-black uppercase tracking-widest text-sky-300">
@@ -984,165 +984,174 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
             </select>
           </div>
 
-          {/* Pod A: Preamp, HPF, Pan */}
-          <div className="rounded-xl border border-[#193A69] bg-[#051021] p-2 space-y-1">
-            <div className="font-mono text-[8px] font-bold uppercase tracking-widest text-sky-400/80">
-              PREAMP · HPF · PAN
+          {/* 3 Full-Height Vertical Hardware Knob Columns (Real Console Strip Ergonomics) */}
+          <div className="flex-1 min-h-0 grid grid-cols-3 gap-1.5">
+            {/* Vertical Column 1: INPUT (PREAMP -> HPF -> PAN) */}
+            <div className="h-full rounded-xl border border-[#193A69] bg-gradient-to-b from-[#061327] to-[#040B17] shadow-[inset_0_2px_8px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden">
+              <div className="shrink-0 py-1 px-1 text-center border-b border-[#16345E] bg-[#091D3A] font-mono text-[7.5px] font-black uppercase tracking-widest text-sky-300">
+                INPUT
+              </div>
+              <div className="flex-1 min-h-0 flex flex-col items-center justify-evenly px-1 py-1.5">
+                <RotaryKnob
+                  label="PREAMP"
+                  value={gainDb}
+                  min={0}
+                  max={60}
+                  step={0.5}
+                  defaultValue={20}
+                  unit="dB"
+                  size={46}
+                  accent="sky"
+                  disabled={locked}
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { gainDb: next })}
+                />
+                <div className="w-10 h-px bg-[#142C4F]" />
+                <RotaryKnob
+                  label="HPF"
+                  value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 80}
+                  min={20}
+                  max={300}
+                  step={5}
+                  defaultValue={80}
+                  unit="Hz"
+                  size={46}
+                  accent="amber"
+                  disabled={locked}
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { hpfHz: next })}
+                />
+                <div className="w-10 h-px bg-[#142C4F]" />
+                <RotaryKnob
+                  label="PAN"
+                  value={pan}
+                  min={-100}
+                  max={100}
+                  step={5}
+                  defaultValue={0}
+                  size={46}
+                  accent="emerald"
+                  disabled={locked}
+                  formatValue={(v) =>
+                    Math.abs(v) < 3
+                      ? 'C'
+                      : v < 0
+                        ? `L${Math.round(-v)}`
+                        : `R${Math.round(v)}`
+                  }
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { pan: next })}
+                />
+              </div>
             </div>
-            <div className="grid grid-cols-3 gap-1 place-items-center">
-              <RotaryKnob
-                label="PREAMP"
-                value={gainDb}
-                min={0}
-                max={60}
-                step={0.5}
-                defaultValue={20}
-                unit="dB"
-                size={42}
-                accent="sky"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { gainDb: next })}
-              />
-              <RotaryKnob
-                label="HPF"
-                value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 80}
-                min={20}
-                max={300}
-                step={5}
-                defaultValue={80}
-                unit="Hz"
-                size={42}
-                accent="amber"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { hpfHz: next })}
-              />
-              <RotaryKnob
-                label="PAN"
-                value={pan}
-                min={-100}
-                max={100}
-                step={5}
-                defaultValue={0}
-                size={42}
-                accent="emerald"
-                disabled={locked}
-                formatValue={(v) =>
-                  Math.abs(v) < 3
-                    ? 'C'
-                    : v < 0
-                      ? `L${Math.round(-v)}`
-                      : `R${Math.round(v)}`
-                }
-                onChange={(next) => onUpdateChannel(activeChannel.id, { pan: next })}
-              />
-            </div>
-          </div>
 
-          {/* Pod B: 3-Band Channel Tone EQ */}
-          <div className="rounded-xl border border-[#193A69] bg-[#051021] p-2 space-y-1">
-            <div className="font-mono text-[8px] font-bold uppercase tracking-widest text-emerald-400/80">
-              CHANNEL TONE EQ
+            {/* Vertical Column 2: TONE EQ (Pro Console Top-Down: HIGH -> MID -> LOW) */}
+            <div className="h-full rounded-xl border border-emerald-900/60 bg-gradient-to-b from-[#061824] to-[#040C14] shadow-[inset_0_2px_8px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden">
+              <div className="shrink-0 py-1 px-1 text-center border-b border-emerald-900/50 bg-[#08222B] font-mono text-[7.5px] font-black uppercase tracking-widest text-emerald-300">
+                TONE EQ
+              </div>
+              <div className="flex-1 min-h-0 flex flex-col items-center justify-evenly px-1 py-1.5">
+                <RotaryKnob
+                  label="HIGH"
+                  value={Number.isFinite(activeChannel.eqHighDb) ? activeChannel.eqHighDb : 0}
+                  min={-12}
+                  max={12}
+                  step={0.5}
+                  defaultValue={0}
+                  unit="dB"
+                  size={46}
+                  accent="emerald"
+                  disabled={locked}
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { eqHighDb: next })}
+                />
+                <div className="w-10 h-px bg-emerald-950/90" />
+                <RotaryKnob
+                  label="MID"
+                  value={Number.isFinite(activeChannel.eqMidDb) ? activeChannel.eqMidDb : 0}
+                  min={-12}
+                  max={12}
+                  step={0.5}
+                  defaultValue={0}
+                  unit="dB"
+                  size={46}
+                  accent="emerald"
+                  disabled={locked}
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidDb: next })}
+                />
+                <div className="w-10 h-px bg-emerald-950/90" />
+                <RotaryKnob
+                  label="LOW"
+                  value={Number.isFinite(activeChannel.eqLowDb) ? activeChannel.eqLowDb : 0}
+                  min={-12}
+                  max={12}
+                  step={0.5}
+                  defaultValue={0}
+                  unit="dB"
+                  size={46}
+                  accent="emerald"
+                  disabled={locked}
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { eqLowDb: next })}
+                />
+              </div>
             </div>
-            <div className="grid grid-cols-3 gap-1 place-items-center">
-              <RotaryKnob
-                label="LOW"
-                value={Number.isFinite(activeChannel.eqLowDb) ? activeChannel.eqLowDb : 0}
-                min={-12}
-                max={12}
-                step={0.5}
-                defaultValue={0}
-                unit="dB"
-                size={42}
-                accent="emerald"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { eqLowDb: next })}
-              />
-              <RotaryKnob
-                label="MID"
-                value={Number.isFinite(activeChannel.eqMidDb) ? activeChannel.eqMidDb : 0}
-                min={-12}
-                max={12}
-                step={0.5}
-                defaultValue={0}
-                unit="dB"
-                size={42}
-                accent="emerald"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidDb: next })}
-              />
-              <RotaryKnob
-                label="HIGH"
-                value={Number.isFinite(activeChannel.eqHighDb) ? activeChannel.eqHighDb : 0}
-                min={-12}
-                max={12}
-                step={0.5}
-                defaultValue={0}
-                unit="dB"
-                size={42}
-                accent="emerald"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { eqHighDb: next })}
-              />
-            </div>
-          </div>
 
-          {/* Pod C: Sweep Mid Freq + Strip Gate + Strip Comp */}
-          <div className="rounded-xl border border-[#193A69] bg-[#051021] p-2 space-y-1">
-            <div className="font-mono text-[8px] font-bold uppercase tracking-widest text-violet-300/80">
-              MID FREQ · GATE · COMP
-            </div>
-            <div className="grid grid-cols-3 gap-1 place-items-center">
-              <RotaryKnob
-                label="MID HZ"
-                value={
-                  Number.isFinite(activeChannel.eqMidFreqHz) ? activeChannel.eqMidFreqHz : 1200
-                }
-                min={200}
-                max={6000}
-                step={50}
-                defaultValue={1200}
-                size={42}
-                accent="amber"
-                disabled={locked}
-                formatValue={(v) =>
-                  v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`
-                }
-                onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidFreqHz: next })}
-              />
-              <RotaryKnob
-                label="GATE"
-                value={
-                  Number.isFinite(activeChannel.gateThresholdDb)
-                    ? activeChannel.gateThresholdDb
-                    : -60
-                }
-                min={-80}
-                max={-10}
-                step={1}
-                defaultValue={-60}
-                unit="dB"
-                size={42}
-                accent="sky"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { gateThresholdDb: next })}
-              />
-              <RotaryKnob
-                label="COMP"
-                value={
-                  Number.isFinite(activeChannel.compThresholdDb)
-                    ? activeChannel.compThresholdDb
-                    : -18
-                }
-                min={-48}
-                max={0}
-                step={1}
-                defaultValue={-18}
-                unit="dB"
-                size={42}
-                accent="fuchsia"
-                disabled={locked}
-                onChange={(next) => onUpdateChannel(activeChannel.id, { compThresholdDb: next })}
-              />
+            {/* Vertical Column 3: DYNAMICS & SWEEP (GATE -> MID HZ aligned with MID -> COMP) */}
+            <div className="h-full rounded-xl border border-violet-900/60 bg-gradient-to-b from-[#0D1128] to-[#050816] shadow-[inset_0_2px_8px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden">
+              <div className="shrink-0 py-1 px-1 text-center border-b border-violet-900/50 bg-[#151738] font-mono text-[7.5px] font-black uppercase tracking-widest text-violet-300">
+                DYNAMICS
+              </div>
+              <div className="flex-1 min-h-0 flex flex-col items-center justify-evenly px-1 py-1.5">
+                <RotaryKnob
+                  label="GATE"
+                  value={
+                    Number.isFinite(activeChannel.gateThresholdDb)
+                      ? activeChannel.gateThresholdDb
+                      : -60
+                  }
+                  min={-80}
+                  max={-10}
+                  step={1}
+                  defaultValue={-60}
+                  unit="dB"
+                  size={46}
+                  accent="sky"
+                  disabled={locked}
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { gateThresholdDb: next })}
+                />
+                <div className="w-10 h-px bg-violet-950/90" />
+                <RotaryKnob
+                  label="MID HZ"
+                  value={
+                    Number.isFinite(activeChannel.eqMidFreqHz) ? activeChannel.eqMidFreqHz : 1200
+                  }
+                  min={200}
+                  max={6000}
+                  step={50}
+                  defaultValue={1200}
+                  size={46}
+                  accent="amber"
+                  disabled={locked}
+                  formatValue={(v) =>
+                    v >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`
+                  }
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidFreqHz: next })}
+                />
+                <div className="w-10 h-px bg-violet-950/90" />
+                <RotaryKnob
+                  label="COMP"
+                  value={
+                    Number.isFinite(activeChannel.compThresholdDb)
+                      ? activeChannel.compThresholdDb
+                      : -18
+                  }
+                  min={-48}
+                  max={0}
+                  step={1}
+                  defaultValue={-18}
+                  unit="dB"
+                  size={46}
+                  accent="fuchsia"
+                  disabled={locked}
+                  onChange={(next) => onUpdateChannel(activeChannel.id, { compThresholdDb: next })}
+                />
+              </div>
             </div>
           </div>
         </div>
