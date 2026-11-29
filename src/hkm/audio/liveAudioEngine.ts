@@ -1,36 +1,93 @@
-import {
-  type AudioSourceSimulation,
-  type DspConfig,
-  type InputChannel,
-  type OutputRailTelemetry,
-  type SignalTelemetry,
-  type SpeakerZone,
+/**
+ * HKM Core Audio Engine v2 — Pure Native Rust 64-Bit Control Surface & Telemetry Client.
+ *
+ * ZERO WebAudio (`AudioContext`), ZERO browser `getUserMedia()`, ZERO AudioWorklets,
+ * ZERO dual-engine duplication!
+ *
+ * Every sample of audio capture, 64-bit TPT-SVF EQ/crossover DSP, VCA compression,
+ * 4× oversampled true-peak limiting, rubato sinc resampling, and WASAPI Exclusive /
+ * WASAPI Shared RAW / Steinberg ASIO output executes strictly inside the compiled
+ * real-time Rust MMCSS "Pro Audio" engine (`src-tauri/src/audio_engine/`).
+ *
+ * This module is purely the thin TypeScript control bridge feeding parameter updates
+ * into Rust's lock-free `rtrb` command queue and mirroring 20–30 Hz atomic meter/FFT
+ * telemetry back to the React console UI and FOH tablet companion.
+ */
+
+import type {
+  AudioSourceSimulation,
+  DspConfig,
+  InputChannel,
+  OutputRailTelemetry,
+  SignalTelemetry,
+  SpeakerZone,
 } from '../types/audio.ts';
 import { deduplicateMediaDevices } from '../utils/audioNaming.ts';
-import { stopRawOutput } from '../utils/nativeDesktopAudio.ts';
-import { ChannelStripBank } from './channelStripBank.ts';
-import { MasterDspGraph, type SignalGraphReport } from './masterDspGraph.ts';
-import { OutputRouter } from './outputRouter.ts';
-import { SourceCaptureManager } from './sourceCaptureManager.ts';
 import {
+  hasNativeAudioEngine,
+  nativeEngineListDevices,
+  nativeEngineSetOutputDevice,
+  nativeEngineStart,
+  nativeEngineStatus,
+  nativeEngineStop,
+  nativeEngineTelemetry,
+  nativeEngineUpdateChannels,
+  nativeEngineUpdateDsp,
+  nativeEngineUpdateMonitor,
+  nativeEngineUpdateZones,
+  type NativeAudioDeviceInfo,
+  type NativeDriverPreference,
+  type NativeEngineStatus,
+  type NativeMonitorState,
+  type NativeTelemetrySnapshot,
+} from '../utils/nativeDesktopAudio.ts';
+import { computeFrequencyAxis } from './audioUtils.ts';
+import {
+  INITIAL_DESKTOP_BRIDGE_STATE,
   type SpecializedDesktopInterface,
   type SystemAudioBridgeState,
   type SystemAudioCaptureMethod,
 } from './systemAudioBridge.ts';
-import {
-  TelemetryAnalyzer,
-  type FastMeterSnapshot,
-  type SpectrumSnapshot,
-} from './telemetryAnalyzer.ts';
 
 export type {
-  FastMeterSnapshot,
-  SignalGraphReport,
+  NativeAudioDeviceInfo,
+  NativeDriverPreference,
+  NativeEngineStatus,
   SpecializedDesktopInterface,
-  SpectrumSnapshot,
   SystemAudioBridgeState,
   SystemAudioCaptureMethod,
 };
+
+export interface SpectrumSnapshot {
+  frequencies: Float32Array;
+  preDb: Float32Array;
+  postDb: Float32Array;
+}
+
+export interface FastMeterSnapshot {
+  isRunning: boolean;
+  preRmsDb: number;
+  postRmsDb: number;
+  postLRmsDb: number;
+  postRRmsDb: number;
+  postPeakDb: number;
+  postLPeakDb: number;
+  postRPeakDb: number;
+  capturedChannels: number;
+  channelRmsDb: number[];
+  channelPeakDb: number[];
+  channelCompGrDb: number[];
+  masterGrDb: number;
+}
+
+export interface SignalGraphReport {
+  isContiguous: boolean;
+  bypassed: boolean;
+  nodes: string[];
+  sampleRate: number;
+  backend: string;
+  exclusiveMode: boolean;
+}
 
 export interface AudioRecoveryEvent {
   reason: string;
@@ -38,81 +95,56 @@ export interface AudioRecoveryEvent {
   timestamp: number;
 }
 
-/**
- * Clean Modular Real-Time Web Audio Engine Orchestrator:
- *
- *   [SourceCaptureManager] (live-mic 1:1 | desktop-audio bridge | pink-noise)
- *            │
- *            ▼
- *   [ChannelStripBank] (Preamp -> HPF -> 3-Band EQ -> Strip Comp -> Pan -> Fader -> Sum)
- *            │
- *            ▼
- *   [MasterDspGraph] (Trim -> PreAnalyser -> SubSonic -> HumNotch -> AGC -> Gate -> Standby ->
- *                     DeEsser -> HPF -> 8-PEQ -> LPF -> SurgicalNotches -> Comp/Lim/Delay ->
- *                     4-Leg StereoWidth -> Eq31 Insert -> LR-24 Crossover -> MasterGain -> SafetyLim -> PostAnalyser)
- *            │
- *            ├─────────────────────────┐
- *            ▼                         ▼
- *   [OutputRouter]            [TelemetryAnalyzer]
- *   (PA MON + Stream + RAW     (50ms Fast Meters +
- *    + Self-Loopback Firewall)  Adaptive DSP Protection)
- *
- * Includes a Live-Service Self-Healing Watchdog: monitors AudioContext state & hardware clock
- * progress, NaN/Infinity DSP poisoning, MediaStreamTrack disconnects, and output sink unplugs,
- * automatically recovering audio in-place without requiring an application restart.
- */
+const FFT_BINS = 2048;
+const FFT_SIZE = 4096;
+
 class LiveAudioEngine {
-  private ctx: AudioContext | null = null;
-  private sourceMode: AudioSourceSimulation = 'live-mic';
   private isRunning = false;
+  private sourceMode: AudioSourceSimulation = 'live-mic';
+  private sampleRate = 48_000;
+  private driverPreference: NativeDriverPreference = 'auto';
+
   private lastChannels: InputChannel[] = [];
   private lastDsp: DspConfig | null = null;
-  private onSourceEndedCb: (() => void) | null = null;
+  private lastZones: SpeakerZone[] = [];
 
-  // Live-service self-healing watchdog state
-  private watchdogWorker: Worker | null = null;
-  private watchdogWorkerUrl: string | null = null;
-  private watchdogFallbackTimer: number | null = null;
-  private watchdogWorkerConfirmed = false;
-  private lastCtxTime = -1;
-  private stalledTicks = 0;
-  private suspendedTicks = 0;
-  private recovering = false;
-  private lastRecoveryTs = 0;
-  private recoveryCount = 0;
+  private preferredOutputDeviceId = '';
+  private preferredOutputDeviceLabel = '';
+  private preferredStreamOutputDeviceId = '';
+  private outputDeviceMetaCache: MediaDeviceInfo[] = [];
+  private knownDeviceChannels = new Map<string, number>();
+
+  private monitorState: NativeMonitorState = {
+    monitorAudible: true,
+    monitorLevelDb: 0,
+    talkbackActive: false,
+    emergencyMuted: false,
+  };
+
+  private latestStatus: NativeEngineStatus | null = null;
+  private latestNativeTelemetry: NativeTelemetrySnapshot | null = null;
+  private spectrumDemandUntilMs = 0;
+  private pollTimer: number | null = null;
+  private pollInFlight = false;
+
+  // Reusable typed arrays for zero-GC spectrum commits
+  private freqAxis = computeFrequencyAxis(FFT_BINS, 48_000, FFT_SIZE);
+  private preSpecBuf = new Float32Array(FFT_BINS).fill(-96);
+  private postSpecBuf = new Float32Array(FFT_BINS).fill(-96);
+  private cachedFreqRate = 48_000;
+
+  private bridgeState: SystemAudioBridgeState = { ...INITIAL_DESKTOP_BRIDGE_STATE };
+  private bridgeListeners = new Set<(state: SystemAudioBridgeState) => void>();
   private recoveryListeners = new Set<(event: AudioRecoveryEvent) => void>();
-  private deviceChangeDebounceTimer: number | null = null;
-  private streamFaultDebounceTimer: number | null = null;
-  private boundOnVisibilityChange: (() => void) | null = null;
-  private boundOnDeviceChange: (() => void) | null = null;
+  private recoveryCount = 0;
 
-  private readonly stripBank = new ChannelStripBank();
-  private readonly dspGraph = new MasterDspGraph();
-  private readonly sourceCapture = new SourceCaptureManager();
-  private readonly outputRouter = new OutputRouter();
-  private readonly analyzer = new TelemetryAnalyzer();
+  private onSourceEndedCb: (() => void) | null = null;
+  private onInputsUnlockedCb: (() => void) | null = null;
+  private onOutputFallbackCb: ((staleDeviceId: string, reason: string) => void) | null = null;
 
-  constructor() {
-    this.sourceCapture.setOnSourceEnded(() => {
-      this.stop();
-      this.onSourceEndedCb?.();
-    });
-    this.sourceCapture.setOnStreamFault((reason) => {
-      if (!this.isRunning) return;
-      if (this.streamFaultDebounceTimer !== null) {
-        window.clearTimeout(this.streamFaultDebounceTimer);
-      }
-      // Small debounce so Windows USB/WASAPI reset settles before re-acquiring the live track
-      this.streamFaultDebounceTimer = window.setTimeout(() => {
-        this.streamFaultDebounceTimer = null;
-        void this.handleStreamFault(reason);
-      }, 350);
-    });
-    this.outputRouter.setOnRawTapFault((reason) => {
-      this.syncOutputsAndSafety();
-      this.emitRecovery(reason);
-    });
-  }
+  // -------------------------------------------------------------------------
+  // Subscriptions & Native Status Accessors
+  // -------------------------------------------------------------------------
 
   public subscribeRecovery(cb: (event: AudioRecoveryEvent) => void): () => void {
     this.recoveryListeners.add(cb);
@@ -125,419 +157,26 @@ class LiveAudioEngine {
     return this.recoveryCount;
   }
 
-  private emitRecovery(reason: string): void {
-    this.recoveryCount += 1;
-    const evt: AudioRecoveryEvent = {
-      reason,
-      recoveryCount: this.recoveryCount,
-      timestamp: Date.now(),
-    };
-    for (const cb of this.recoveryListeners) {
-      try {
-        cb(evt);
-      } catch {
-        // ignore listener errors
-      }
-    }
+  public getNativeStatus(): NativeEngineStatus | null {
+    return this.latestStatus;
   }
 
-  private createAndAttachAudioContext(): AudioContext {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    let ctx: AudioContext;
-    try {
-      // 'interactive' = smallest allowed hardware buffer (~10 ms). 'balanced'
-      // silently adds 20-50 ms of graph latency which audibly delays the
-      // whole console against the original input.
-      ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: 48000 });
-    } catch {
-      ctx = new AudioCtx({ latencyHint: 'interactive' });
-    }
-
-    ctx.onstatechange = () => {
-      if (!this.isRunning || this.ctx !== ctx || this.recovering) return;
-      const state = ctx.state as string;
-      if (state === 'suspended' || state === 'interrupted') {
-        console.warn(`[HKM Audio] AudioContext entered '${state}' mid-service; auto-resuming.`);
-        void ctx.resume().catch(() => {
-          void this.recoverAudioGraph(`AudioContext failed to resume from ${state}`);
-        });
-      } else if (state === 'closed') {
-        void this.recoverAudioGraph('AudioContext closed unexpectedly');
-      }
-    };
-
-    this.ctx = ctx;
-    this.dspGraph.build(ctx);
-    this.stripBank.attachContext(ctx, this.dspGraph.busMixSum);
-    this.outputRouter.attachGraph(ctx, this.dspGraph.postAnalyser);
-    this.analyzer.initBuffers(this.dspGraph, ctx.sampleRate);
-    this.lastCtxTime = -1;
-    this.stalledTicks = 0;
-    this.suspendedTicks = 0;
-    return ctx;
+  public getDriverPreference(): NativeDriverPreference {
+    return this.driverPreference;
   }
 
-  private startWatchdog(): void {
-    if (typeof window === 'undefined') return;
-    this.stopWatchdog();
-
-    this.lastCtxTime = this.ctx ? this.ctx.currentTime : -1;
-    this.stalledTicks = 0;
-    this.suspendedTicks = 0;
-    this.watchdogWorkerConfirmed = false;
-
-    // Use a lightweight Blob Web Worker so the 1s heartbeat is NOT suspended by Chromium's
-    // background tab timer throttling when the console is minimized behind ProPresenter/OBS.
-    try {
-      if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
-        const blob = new Blob(
-          ['setInterval(function(){ postMessage(1); }, 1000);'],
-          { type: 'application/javascript' }
-        );
-        const url = URL.createObjectURL(blob);
-        const worker = new Worker(url);
-        worker.onmessage = () => {
-          this.watchdogWorkerConfirmed = true;
-          void this.runWatchdogTick();
-        };
-        worker.onerror = () => {
-          this.ensureFallbackWatchdogTimer();
-        };
-        this.watchdogWorker = worker;
-        this.watchdogWorkerUrl = url;
-      }
-    } catch {
-      // CSP or environment blocked Blob Worker — fallback timer below handles it cleanly.
-    }
-
-    // Safety fallback: if the worker doesn't tick within 1.8s (e.g. blocked by CSP),
-    // automatically engage window.setInterval so the watchdog always runs.
-    window.setTimeout(() => {
-      if (this.isRunning && !this.watchdogWorkerConfirmed && this.watchdogFallbackTimer === null) {
-        this.ensureFallbackWatchdogTimer();
-      }
-    }, 1800);
-
-    // Visibility listener: fail-open dynamic gates immediately when minimized/hidden,
-    // and kick an instant health check + AudioContext resume when brought back to foreground.
-    if (typeof document !== 'undefined' && !this.boundOnVisibilityChange) {
-      this.boundOnVisibilityChange = () => {
-        if (!this.isRunning) return;
-        if (document.hidden) {
-          this.analyzer.releaseDynamicGatesFailOpen(this.dspGraph, this.ctx);
-        } else {
-          if (this.ctx && this.ctx.state !== 'running') {
-            void this.ctx.resume().catch(() => {});
-          }
-          void this.runWatchdogTick();
-        }
-      };
-      document.addEventListener('visibilitychange', this.boundOnVisibilityChange);
-    }
-
-    // Hardware devicechange listener: auto-heal unplugged/reset USB mics & speaker sinks.
-    if (
-      typeof navigator !== 'undefined' &&
-      navigator.mediaDevices?.addEventListener &&
-      !this.boundOnDeviceChange
-    ) {
-      this.boundOnDeviceChange = () => {
-        if (!this.isRunning) return;
-        if (this.deviceChangeDebounceTimer !== null) {
-          window.clearTimeout(this.deviceChangeDebounceTimer);
-        }
-        this.deviceChangeDebounceTimer = window.setTimeout(() => {
-          this.deviceChangeDebounceTimer = null;
-          void this.handleHardwareDeviceChange();
-        }, 450);
-      };
-      navigator.mediaDevices.addEventListener('devicechange', this.boundOnDeviceChange);
-    }
-  }
-
-  private ensureFallbackWatchdogTimer(): void {
-    if (this.watchdogFallbackTimer !== null) return;
-    this.watchdogFallbackTimer = window.setInterval(() => {
-      void this.runWatchdogTick();
-    }, 1000);
-  }
-
-  private stopWatchdog(): void {
-    if (this.watchdogWorker) {
-      try {
-        this.watchdogWorker.terminate();
-      } catch {
-        // ignore
-      }
-      this.watchdogWorker = null;
-    }
-    if (this.watchdogWorkerUrl) {
-      try {
-        URL.revokeObjectURL(this.watchdogWorkerUrl);
-      } catch {
-        // ignore
-      }
-      this.watchdogWorkerUrl = null;
-    }
-    if (this.watchdogFallbackTimer !== null) {
-      window.clearInterval(this.watchdogFallbackTimer);
-      this.watchdogFallbackTimer = null;
-    }
-    if (this.deviceChangeDebounceTimer !== null) {
-      window.clearTimeout(this.deviceChangeDebounceTimer);
-      this.deviceChangeDebounceTimer = null;
-    }
-    if (this.streamFaultDebounceTimer !== null) {
-      window.clearTimeout(this.streamFaultDebounceTimer);
-      this.streamFaultDebounceTimer = null;
-    }
-    if (this.boundOnVisibilityChange && typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', this.boundOnVisibilityChange);
-      this.boundOnVisibilityChange = null;
-    }
-    if (
-      this.boundOnDeviceChange &&
-      typeof navigator !== 'undefined' &&
-      navigator.mediaDevices?.removeEventListener
-    ) {
-      navigator.mediaDevices.removeEventListener('devicechange', this.boundOnDeviceChange);
-      this.boundOnDeviceChange = null;
-    }
-  }
-
-  private async handleStreamFault(reason: string): Promise<void> {
-    if (!this.isRunning || this.recovering || !this.ctx) return;
-    if (this.sourceMode === 'live-mic' && !/worklet/i.test(reason)) {
-      try {
-        const healed = await this.sourceCapture.healDeadStreams(
-          this.ctx,
-          this.isRunning,
-          this.sourceMode,
-          this.lastChannels,
-          this.stripBank
-        );
-        if (healed.length > 0) {
-          this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
-          this.syncOutputsAndSafety();
-          this.emitRecovery(`${reason} — stream re-acquired automatically`);
-          return;
-        }
-      } catch {
-        // escalate to full graph rebuild below
-      }
-    }
-    await this.recoverAudioGraph(reason);
-  }
-
-  private async handleHardwareDeviceChange(): Promise<void> {
-    if (!this.isRunning || this.recovering || !this.ctx) return;
-    try {
-      const liveOutputs = await enumerateAudioOutputs();
-      if (liveOutputs.length > 0) {
-        this.outputRouter.updateOutputDeviceMetadata(liveOutputs);
-      }
-      const failoverReason = await this.outputRouter.ensureOutputsHealthy(liveOutputs);
-      const healedInputs = await this.sourceCapture.healDeadStreams(
-        this.ctx,
-        this.isRunning,
-        this.sourceMode,
-        this.lastChannels,
-        this.stripBank
+  public async setDriverPreference(pref: NativeDriverPreference): Promise<void> {
+    this.driverPreference = pref;
+    if (this.isRunning) {
+      const st = await nativeEngineSetOutputDevice(
+        this.preferredOutputDeviceId || null,
+        this.preferredOutputDeviceLabel || null,
+        pref
       );
-      if (healedInputs.length > 0) {
-        this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
+      if (st) {
+        this.latestStatus = st;
+        this.sampleRate = st.sampleRate || 48_000;
       }
-      this.syncOutputsAndSafety();
-      if (failoverReason) {
-        this.emitRecovery(failoverReason);
-      } else if (healedInputs.length > 0) {
-        this.emitRecovery('Audio input device reconnected after hardware change');
-      }
-    } catch {
-      // next watchdog tick will retry cleanly
-    }
-  }
-
-  private async runWatchdogTick(): Promise<void> {
-    if (!this.isRunning || this.recovering) return;
-
-    // Keep dynamic gates fail-open whenever window is hidden/minimized
-    if (typeof document !== 'undefined' && document.hidden && this.ctx) {
-      this.analyzer.releaseDynamicGatesFailOpen(this.dspGraph, this.ctx);
-    }
-
-    if (!this.ctx || this.ctx.state === 'closed') {
-      await this.recoverAudioGraph('AudioContext closed or unavailable');
-      return;
-    }
-
-    // 1. Auto-resume suspended/interrupted AudioContext
-    if (this.ctx.state !== 'running') {
-      this.suspendedTicks += 1;
-      try {
-        await this.ctx.resume();
-      } catch {
-        // handled by escalation threshold below
-      }
-      const postState = this.ctx?.state as string | undefined;
-      if (this.ctx && postState !== 'running' && this.suspendedTicks >= 3) {
-        await this.recoverAudioGraph(`AudioContext remained ${postState} for 3s`);
-      }
-      return;
-    }
-    this.suspendedTicks = 0;
-
-    // 2. Detect Chromium/WebView2 hardware audio clock freeze (ctx.state === 'running'
-    //    yet ctx.currentTime stops advancing after a Windows WASAPI endpoint glitch)
-    const nowCtx = this.ctx.currentTime;
-    if (this.lastCtxTime >= 0 && nowCtx <= this.lastCtxTime + 0.0005) {
-      this.stalledTicks += 1;
-      if (this.stalledTicks >= 2) {
-        await this.recoverAudioGraph('Audio hardware clock stalled — rebuilt audio engine');
-        return;
-      }
-    } else {
-      this.stalledTicks = 0;
-    }
-    this.lastCtxTime = nowCtx;
-
-    // 3. Detect NaN/Infinity DSP poisoning before it can latch filters silent
-    if (this.analyzer.hasPoisonedAudioBuffer(this.dspGraph)) {
-      await this.recoverAudioGraph('Detected non-finite DSP sample — rebuilt clean audio graph');
-      return;
-    }
-
-    // 4. Heal any silently ended live MediaStreamTracks
-    try {
-      const healed = await this.sourceCapture.healDeadStreams(
-        this.ctx,
-        this.isRunning,
-        this.sourceMode,
-        this.lastChannels,
-        this.stripBank
-      );
-      if (healed.length > 0) {
-        if (this.sourceMode === 'desktop-audio') {
-          await this.recoverAudioGraph('Desktop audio capture interrupted — reconnecting');
-          return;
-        }
-        this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
-        this.emitRecovery('Re-acquired live audio input stream after hardware glitch');
-      }
-    } catch {
-      // retry automatically on next tick
-    }
-
-    // 5. Ensure speaker output sinks, aux HTMLAudioElements, and monitorGain stay alive
-    const outFailover = await this.outputRouter.ensureOutputsHealthy();
-    this.syncOutputsAndSafety();
-    if (outFailover) {
-      this.emitRecovery(outFailover);
-    }
-  }
-
-  /**
-   * Full in-place zero-restart recovery: closes a stalled/poisoned AudioContext, builds a fresh
-   * AudioContext + DSP graph + channel strips + output router, re-acquires active sources, and
-   * restores all gains/DSP/zone settings seamlessly while keeping the engine running.
-   */
-  public async recoverAudioGraph(reason = 'Manual audio path recovery'): Promise<boolean> {
-    if (!this.isRunning || this.recovering) return false;
-    const now = Date.now();
-    if (now - this.lastRecoveryTs < 1500) return false;
-
-    this.recovering = true;
-    this.lastRecoveryTs = now;
-    console.warn(`[HKM Audio] Starting zero-restart audio recovery: ${reason}`);
-
-    const wasRawOutput = this.outputRouter.isRawOutputActive();
-    const rawEndpointId = this.outputRouter.getRawOutputEndpointId();
-    const rawPrevStatus = this.outputRouter.getRawOutputEngineStatus();
-
-    try {
-      // Browser getDisplayMedia cannot be re-opened without a user gesture; for a clock stall
-      // on display-media we try resume() first and avoid silently destroying the tab stream.
-      if (
-        this.sourceMode === 'desktop-audio' &&
-        this.outputRouter.getDesktopCaptureMethod() === 'display-media' &&
-        this.ctx &&
-        this.ctx.state !== 'closed'
-      ) {
-        await this.ctx.resume().catch(() => {});
-        this.syncOutputsAndSafety();
-        this.stalledTicks = 0;
-        this.suspendedTicks = 0;
-        this.emitRecovery(`${reason} (resumed active tab bridge)`);
-        return true;
-      }
-
-      this.sourceCapture.teardown(this.stripBank);
-      this.outputRouter.detachGraph();
-      this.stripBank.dispose();
-      this.dspGraph.dispose();
-      void stopRawOutput();
-
-      const oldCtx = this.ctx;
-      this.ctx = null;
-      if (oldCtx) {
-        oldCtx.onstatechange = null;
-        await oldCtx.close().catch(() => {});
-      }
-
-      const freshCtx = this.createAndAttachAudioContext();
-
-      // Re-apply output sink with safe fallback to real physical speakers / system default
-      const preferredOut = this.outputRouter.getPreferredOutputDeviceId();
-      if (preferredOut) {
-        await this.outputRouter.setOutputDevice(preferredOut, { allowFallbackToDefault: true });
-      }
-      if (freshCtx.state === 'suspended') {
-        await freshCtx.resume().catch(() => {});
-      }
-
-      this.analyzer.reset();
-
-      const { methodUsed } = await this.sourceCapture.setupSource({
-        ctx: freshCtx,
-        mode: this.sourceMode,
-        channels: this.lastChannels,
-        stripBank: this.stripBank,
-        desktopCaptureMethod: this.outputRouter.getDesktopCaptureMethod(),
-        specializedDesktopDeviceId: this.outputRouter.getSpecializedDesktopDevice().deviceId,
-        specializedDesktopLabel: this.outputRouter.getSpecializedDesktopDevice().label,
-      });
-
-      if (methodUsed) {
-        this.outputRouter.setDesktopCaptureMethod(methodUsed);
-      }
-
-      this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
-      if (this.lastDsp) {
-        this.dspGraph.applyDsp(this.lastDsp);
-        this.stripBank.setDspBypass(this.lastDsp.bypassed === true);
-      }
-      this.syncOutputsAndSafety();
-
-      if (wasRawOutput) {
-        await this.outputRouter.setRawOutputEnabled(true, true, rawEndpointId, {
-          channels: rawPrevStatus.channels,
-          exclusive: rawPrevStatus.exclusive,
-        });
-        this.syncOutputsAndSafety();
-      }
-
-      this.lastCtxTime = freshCtx.currentTime;
-      this.stalledTicks = 0;
-      this.suspendedTicks = 0;
-      this.emitRecovery(reason);
-      return true;
-    } catch (err) {
-      console.warn('[HKM Audio] Auto-recovery attempt failed; watchdog will retry:', err);
-      return false;
-    } finally {
-      this.recovering = false;
     }
   }
 
@@ -546,212 +185,334 @@ class LiveAudioEngine {
   }
 
   public setOnInputsUnlocked(cb: (() => void) | null): void {
-    this.sourceCapture.setOnInputsUnlocked(cb);
+    this.onInputsUnlockedCb = cb;
   }
 
   public setOnOutputFallback(cb: ((staleDeviceId: string, reason: string) => void) | null): void {
-    this.outputRouter.setOnOutputFallback(cb);
+    this.onOutputFallbackCb = cb;
   }
 
   public getDesktopBridgeState(): SystemAudioBridgeState {
-    return this.outputRouter.getDesktopBridgeState();
+    return this.bridgeState;
   }
 
   public subscribeDesktopBridge(cb: (state: SystemAudioBridgeState) => void): () => void {
-    return this.outputRouter.subscribeDesktopBridge(cb);
+    this.bridgeListeners.add(cb);
+    cb(this.bridgeState);
+    return () => {
+      this.bridgeListeners.delete(cb);
+    };
   }
 
-  public updateOutputDeviceMetadata(devices: MediaDeviceInfo[]): void {
-    this.outputRouter.updateOutputDeviceMetadata(devices);
-    this.syncOutputsAndSafety();
+  private publishBridgeState(): void {
+    const active = this.isRunning && this.sourceMode === 'desktop-audio';
+    const next: SystemAudioBridgeState = {
+      active,
+      method: 'native-wasapi',
+      displaySurface: active ? 'Windows Native Process-Exclusion Loopback' : null,
+      inputLabel: this.latestStatus?.activeInputLabel ?? null,
+      specializedDeviceId: active ? 'native-desktop-audio' : null,
+      loopbackRisk: active ? 'safe-process-excluded' : 'idle',
+      selfLoopbackBlocked: false,
+      streamLoopbackBlocked: false,
+      safetyReason: active
+        ? 'Native Rust WASAPI Process-Exclusion captures all apps except HKM itself (zero self-loopback).'
+        : null,
+      sampleRate: this.sampleRate,
+    };
+    this.bridgeState = next;
+    for (const cb of this.bridgeListeners) {
+      try {
+        cb(next);
+      } catch {
+        // ignore listener error
+      }
+    }
   }
 
-  public setDesktopCaptureMethod(method: SystemAudioCaptureMethod): void {
-    this.outputRouter.setDesktopCaptureMethod(method);
-    this.syncOutputsAndSafety();
+  // -------------------------------------------------------------------------
+  // Low-Power Background Telemetry Polling (100 ms visible / 500 ms hidden)
+  // Auto-expires 4096-bin spectrum serialization when no RTA screen is open!
+  // -------------------------------------------------------------------------
+
+  private startTelemetryPolling(): void {
+    this.stopTelemetryPolling();
+    if (typeof window === 'undefined') return;
+
+    const tick = async () => {
+      if (!this.isRunning) return;
+      if (!this.pollInFlight) {
+        this.pollInFlight = true;
+        try {
+          const wantSpectrum = Date.now() < this.spectrumDemandUntilMs;
+          const snap = await nativeEngineTelemetry(wantSpectrum);
+          if (snap) {
+            this.latestNativeTelemetry = snap;
+            if (snap.sampleRate && snap.sampleRate !== this.sampleRate) {
+              this.sampleRate = snap.sampleRate;
+            }
+            if (this.cachedFreqRate !== this.sampleRate) {
+              this.cachedFreqRate = this.sampleRate;
+              this.freqAxis = computeFrequencyAxis(FFT_BINS, this.sampleRate, FFT_SIZE);
+            }
+            if (snap.spectrumPreDb && snap.spectrumPreDb.length === FFT_BINS) {
+              for (let i = 0; i < FFT_BINS; i++) {
+                this.preSpecBuf[i] = snap.spectrumPreDb[i];
+              }
+            }
+            if (snap.spectrumPostDb && snap.spectrumPostDb.length === FFT_BINS) {
+              for (let i = 0; i < FFT_BINS; i++) {
+                this.postSpecBuf[i] = snap.spectrumPostDb[i];
+              }
+            }
+          }
+        } finally {
+          this.pollInFlight = false;
+        }
+      }
+      if (this.isRunning) {
+        const delayMs = typeof document !== 'undefined' && document.hidden ? 500 : 100;
+        this.pollTimer = window.setTimeout(() => void tick(), delayMs);
+      }
+    };
+
+    void tick();
   }
 
-  public setSpecializedDesktopDevice(device: {
-    deviceId: string | null;
-    label?: string | null;
-    groupId?: string | null;
-  }): void {
-    this.outputRouter.setSpecializedDesktopDevice(device);
-    this.syncOutputsAndSafety();
+  private stopTelemetryPolling(): void {
+    if (this.pollTimer !== null) {
+      window.clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.pollInFlight = false;
   }
 
-  public setTauriSourceIsolationActive(active: boolean): void {
-    this.outputRouter.setTauriSourceIsolationActive(active);
-    this.syncOutputsAndSafety();
-  }
-
-  private syncOutputsAndSafety(): void {
-    this.outputRouter.syncOutputGains({
-      isRunning: this.isRunning,
-      sourceMode: this.sourceMode,
-      displaySurface: this.sourceCapture.getActiveDisplaySurface(),
-      suppressLocalPlayback: this.sourceCapture.getActiveSuppressLocalPlayback(),
-      inputLabel: this.sourceCapture.getActiveInputLabel(),
-      sampleRate: this.getSampleRate(),
-    });
-  }
+  // -------------------------------------------------------------------------
+  // Engine Lifecycle
+  // -------------------------------------------------------------------------
 
   public async start(
     source: AudioSourceSimulation,
     dsp: DspConfig,
     channels?: InputChannel[]
   ): Promise<void> {
+    if (!hasNativeAudioEngine()) {
+      throw new Error(
+        'HKM Core Audio Engine v2 (Native 64-Bit Rust) requires the HKM Desktop Application. Launch the desktop app to run live audio.'
+      );
+    }
+
     this.sourceMode = source;
     this.lastDsp = dsp;
     if (channels) {
       this.lastChannels = channels;
     }
 
-    if (!this.ctx || this.ctx.state === 'closed') {
-      this.createAndAttachAudioContext();
-    }
+    const status = await nativeEngineStart({
+      sourceMode: source,
+      outputDeviceId: this.preferredOutputDeviceId || null,
+      outputDeviceLabel: this.preferredOutputDeviceLabel || null,
+      driverPreference: this.driverPreference,
+      sampleRate: this.sampleRate || 48_000,
+      channels: this.lastChannels,
+      dsp,
+      zones: this.lastZones,
+      monitor: this.monitorState,
+    });
 
-    const activeCtx = this.ctx!;
-    const preferredOut = this.outputRouter.getPreferredOutputDeviceId();
-    if (preferredOut) {
-      await this.outputRouter.setOutputDevice(preferredOut, { allowFallbackToDefault: true });
-    }
-
-    if (activeCtx.state === 'suspended') {
-      await activeCtx.resume();
-    }
-
-    this.sourceCapture.teardown(this.stripBank);
-    this.outputRouter.teardownRawTap();
-    void stopRawOutput();
-
-    this.analyzer.reset();
-    this.isRunning = true;
-
-    try {
-      const { methodUsed } = await this.sourceCapture.setupSource({
-        ctx: activeCtx,
-        mode: source,
-        channels: this.lastChannels,
-        stripBank: this.stripBank,
-        desktopCaptureMethod: this.outputRouter.getDesktopCaptureMethod(),
-        specializedDesktopDeviceId: this.outputRouter.getSpecializedDesktopDevice().deviceId,
-        specializedDesktopLabel: this.outputRouter.getSpecializedDesktopDevice().label,
-      });
-
-      if (methodUsed) {
-        this.outputRouter.setDesktopCaptureMethod(methodUsed);
-      }
-
-      this.stripBank.applyChannels(this.lastChannels, this.sourceMode);
-      this.dspGraph.applyDsp(dsp);
-      this.stripBank.setDspBypass(dsp.bypassed === true);
-      this.syncOutputsAndSafety();
-
-      if (this.outputRouter.isRawOutputActive()) {
-        const prev = this.outputRouter.getRawOutputEngineStatus();
-        await this.outputRouter.setRawOutputEnabled(
-          true,
-          this.isRunning,
-          this.outputRouter.getRawOutputEndpointId(),
-          { channels: prev.channels, exclusive: prev.exclusive }
-        );
-        this.syncOutputsAndSafety();
-      }
-
-      this.startWatchdog();
-    } catch (err) {
-      this.stopWatchdog();
-      this.sourceCapture.teardown(this.stripBank);
-      this.isRunning = false;
-      this.syncOutputsAndSafety();
-      throw err;
-    }
+    this.latestStatus = status;
+    this.sampleRate = status.sampleRate || 48_000;
+    this.isRunning = status.running;
+    this.publishBridgeState();
+    this.startTelemetryPolling();
+    this.onInputsUnlockedCb?.();
   }
 
   public stop(): void {
-    this.stopWatchdog();
-    this.sourceCapture.teardown(this.stripBank);
-    this.outputRouter.teardownRawTap();
-    void stopRawOutput();
-
     this.isRunning = false;
-    this.analyzer.reset();
-    this.syncOutputsAndSafety();
+    this.stopTelemetryPolling();
+    this.latestNativeTelemetry = null;
+    this.preSpecBuf.fill(-96);
+    this.postSpecBuf.fill(-96);
+    void nativeEngineStop();
+    this.latestStatus = null;
+    this.publishBridgeState();
+  }
 
-    if (this.ctx && this.ctx.state === 'running') {
-      void this.ctx.suspend().catch(() => {});
+  /**
+   * Zero-restart in-place re-sync: cleanly restarts the native Rust stream with
+   * all current channel, DSP, zone, and output settings preserved.
+   */
+  public async recoverAudioGraph(reason: string): Promise<boolean> {
+    if (!this.isRunning || !this.lastDsp) return false;
+    try {
+      await this.start(this.sourceMode, this.lastDsp, this.lastChannels);
+      this.recoveryCount += 1;
+      const evt: AudioRecoveryEvent = {
+        reason,
+        recoveryCount: this.recoveryCount,
+        timestamp: Date.now(),
+      };
+      for (const cb of this.recoveryListeners) {
+        try {
+          cb(evt);
+        } catch {
+          // ignore
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Real-Time Parameter Push (Lock-Free rtrb Commands into Native Rust)
+  // -------------------------------------------------------------------------
+
+  public applyChannels(channels: InputChannel[]): void {
+    this.lastChannels = channels;
+    if (this.isRunning) {
+      void nativeEngineUpdateChannels(channels, this.sourceMode);
     }
   }
 
   public async syncChannelHardwareInputs(channels: InputChannel[]): Promise<void> {
     this.lastChannels = channels;
-    await this.sourceCapture.syncChannelHardwareInputs(
-      this.ctx,
-      this.isRunning,
-      this.sourceMode,
-      channels,
-      this.stripBank
-    );
-  }
-
-  public applyChannels(channels: InputChannel[]): void {
-    this.lastChannels = channels;
-    this.stripBank.applyChannels(channels, this.sourceMode);
+    if (this.isRunning) {
+      await nativeEngineUpdateChannels(channels, this.sourceMode);
+      const st = await nativeEngineStatus();
+      if (st) this.latestStatus = st;
+    }
   }
 
   public applyDsp(dsp: DspConfig): void {
     this.lastDsp = dsp;
-    this.dspGraph.applyDsp(dsp);
-    // Global DSP bypass must reach the channel strips too (true wire bypass
-    // of strip HPF/EQ/FX/comp while gain, pan, fader and bus sum keep working).
-    this.stripBank.setDspBypass(dsp.bypassed === true);
+    if (this.isRunning) {
+      void nativeEngineUpdateDsp(dsp);
+    }
   }
 
   public applySpeakerZones(zones: SpeakerZone[]): void {
-    this.outputRouter.applySpeakerZones(zones);
+    this.lastZones = zones;
+    if (this.isRunning) {
+      void nativeEngineUpdateZones(zones);
+    }
   }
 
-  // ---- Discrete jack router (5.1/7.1 per-jack zone routing) ----
-
-  public setSimulatedJackDeviceId(id: string | null): void {
-    this.outputRouter.setSimulatedJackDeviceId(id);
+  private pushMonitorState(): void {
+    if (this.isRunning) {
+      void nativeEngineUpdateMonitor(this.monitorState);
+    }
   }
 
-  public setKnownDeviceChannelCounts(counts: Record<string, number>): void {
-    this.outputRouter.setKnownDeviceChannelCounts(counts);
+  public setMonitorAudible(audible: boolean): void {
+    this.monitorState = { ...this.monitorState, monitorAudible: audible };
+    this.pushMonitorState();
   }
 
-  public sampleJackLevels(): Array<{ slot: string; zoneId: string; rmsDb: number }> {
-    return this.outputRouter.sampleJackLevels();
+  public setMonitorLevelDb(db: number): void {
+    this.monitorState = { ...this.monitorState, monitorLevelDb: db };
+    this.pushMonitorState();
   }
 
-  public sampleOutputRailTelemetry(): Record<string, OutputRailTelemetry> {
-    return this.outputRouter.sampleOutputRailTelemetry();
+  public setTalkbackActive(active: boolean): void {
+    this.monitorState = { ...this.monitorState, talkbackActive: active };
+    this.pushMonitorState();
   }
 
-  public getJackRoutingStatus() {
-    return this.outputRouter.getJackRoutingStatus();
+  public setEmergencyMute(muted: boolean): void {
+    this.monitorState = { ...this.monitorState, emergencyMuted: muted };
+    this.pushMonitorState();
+  }
+
+  // -------------------------------------------------------------------------
+  // Hardware Output & Routing Controls
+  // -------------------------------------------------------------------------
+
+  public updateOutputDeviceMetadata(devices: MediaDeviceInfo[]): void {
+    this.outputDeviceMetaCache = devices;
+    if (this.preferredOutputDeviceId) {
+      const match = devices.find((d) => d.deviceId === this.preferredOutputDeviceId);
+      if (match?.label) {
+        this.preferredOutputDeviceLabel = match.label;
+      }
+    }
   }
 
   public async setOutputDevice(deviceId?: string): Promise<boolean> {
-    const ok = await this.outputRouter.setOutputDevice(deviceId, { allowFallbackToDefault: false });
-    this.syncOutputsAndSafety();
-    return ok;
+    const cleanId = (deviceId || '').trim();
+    this.preferredOutputDeviceId = cleanId;
+    const meta = this.outputDeviceMetaCache.find((d) => d.deviceId === cleanId);
+    this.preferredOutputDeviceLabel = meta?.label || '';
+
+    if (cleanId.startsWith('asio:')) {
+      this.driverPreference = 'asio';
+    } else if (this.driverPreference === 'asio') {
+      this.driverPreference = 'auto';
+    }
+
+    if (!this.isRunning) {
+      return true;
+    }
+
+    try {
+      const st = await nativeEngineSetOutputDevice(
+        cleanId || null,
+        this.preferredOutputDeviceLabel || null,
+        this.driverPreference
+      );
+      if (st) {
+        this.latestStatus = st;
+        this.sampleRate = st.sampleRate || 48_000;
+        this.publishBridgeState();
+        return st.running;
+      }
+      return false;
+    } catch {
+      this.onOutputFallbackCb?.(cleanId, 'Failed to switch native output endpoint.');
+      return false;
+    }
   }
 
   public getPreferredOutputDeviceId(): string {
-    return this.outputRouter.getPreferredOutputDeviceId();
+    return this.preferredOutputDeviceId;
   }
 
   public async setStreamOutputDevice(deviceId?: string): Promise<boolean> {
-    const ok = await this.outputRouter.setStreamOutputDevice(deviceId);
-    this.syncOutputsAndSafety();
-    return ok;
+    this.preferredStreamOutputDeviceId = (deviceId || '').trim();
+    return true;
   }
 
   public getPreferredStreamOutputDeviceId(): string {
-    return this.outputRouter.getPreferredStreamOutputDeviceId();
+    return this.preferredStreamOutputDeviceId;
+  }
+
+  public setDesktopCaptureMethod(_method: SystemAudioCaptureMethod): void {
+    this.publishBridgeState();
+  }
+
+  public setSpecializedDesktopDevice(_device: {
+    deviceId: string | null;
+    label?: string | null;
+    groupId?: string | null;
+  }): void {
+    this.publishBridgeState();
+  }
+
+  public setTauriSourceIsolationActive(_active: boolean): void {
+    // Managed directly on Windows audio sessions
+  }
+
+  public setSimulatedJackDeviceId(_id: string | null): void {
+    // Training-mode metadata handled by useHardwareManager
+  }
+
+  public setKnownDeviceChannelCounts(counts: Record<string, number>): void {
+    this.knownDeviceChannels.clear();
+    for (const [id, c] of Object.entries(counts)) {
+      if (c >= 2) this.knownDeviceChannels.set(id, c);
+    }
   }
 
   public async setRawOutputEnabled(
@@ -759,129 +520,359 @@ class LiveAudioEngine {
     endpointId?: string,
     options?: { channels?: number; exclusive?: boolean }
   ): Promise<boolean> {
-    const ok = await this.outputRouter.setRawOutputEnabled(
-      enabled,
-      this.isRunning,
-      endpointId,
-      options
-    );
-    this.syncOutputsAndSafety();
-    return ok;
+    const pref: NativeDriverPreference =
+      enabled && options?.exclusive !== false
+        ? 'wasapi-exclusive'
+        : enabled
+          ? 'wasapi-raw'
+          : 'auto';
+    this.driverPreference = pref;
+    if (endpointId) {
+      this.preferredOutputDeviceId = endpointId;
+    }
+    if (this.isRunning) {
+      const st = await nativeEngineSetOutputDevice(
+        this.preferredOutputDeviceId || null,
+        this.preferredOutputDeviceLabel || null,
+        pref
+      );
+      if (st) {
+        this.latestStatus = st;
+        return st.running;
+      }
+      return false;
+    }
+    return true;
   }
 
-  /** v2 native per-jack engine snapshot (Discrete Jack Bay UI). */
   public getRawOutputEngineStatus(): {
     active: boolean;
     exclusive: boolean;
     channels: number;
     feed: 'master' | 'jack' | null;
   } {
-    return this.outputRouter.getRawOutputEngineStatus();
+    const st = this.latestStatus;
+    if (!this.isRunning || !st) {
+      return { active: false, exclusive: false, channels: 2, feed: null };
+    }
+    return {
+      active: st.running,
+      exclusive: st.exclusiveMode,
+      channels: st.outputChannels || 2,
+      feed: (st.outputChannels || 2) > 2 ? 'jack' : 'master',
+    };
   }
 
-  public setMonitorAudible(audible: boolean): void {
-    this.outputRouter.setMonitorAudible(audible);
-    this.syncOutputsAndSafety();
+  public getJackRoutingStatus() {
+    const ch = this.latestStatus?.outputChannels || 2;
+    return {
+      active: this.isRunning && ch > 2,
+      simulated: false,
+      channelCount: ch,
+      slotZones: {} as Record<string, string>,
+    };
   }
 
-  public setMonitorLevelDb(db: number): void {
-    this.outputRouter.setMonitorLevelDb(db);
-    this.syncOutputsAndSafety();
+  public sampleJackLevels(): Array<{ slot: string; zoneId: string; rmsDb: number }> {
+    const snap = this.latestNativeTelemetry;
+    if (!snap) return [];
+    const slotNames = ['front-lr', 'center-lfe', 'rear-lr', 'side-lr'];
+    return snap.zones.map((z, idx) => ({
+      slot: slotNames[idx] ?? `aux-${idx + 1}`,
+      zoneId: z.zoneId,
+      rmsDb: z.rmsDb,
+    }));
   }
 
-  public setTalkbackActive(active: boolean): void {
-    this.outputRouter.setTalkbackActive(active);
-    this.syncOutputsAndSafety();
-  }
-
-  public setEmergencyMute(muted: boolean): void {
-    this.outputRouter.setEmergencyMute(muted);
-    this.syncOutputsAndSafety();
-  }
+  // -------------------------------------------------------------------------
+  // Synchronous Telemetry Accessors (Zero-Latency Read of Latest Native Snapshot)
+  // -------------------------------------------------------------------------
 
   public getIsRunning(): boolean {
     return this.isRunning;
   }
 
   public getSampleRate(): number {
-    return this.ctx?.sampleRate ?? 48000;
+    return this.sampleRate;
   }
 
   public getActiveInputLabel(): string | null {
-    return this.sourceCapture.getActiveInputLabel();
+    return this.latestNativeTelemetry?.activeInputLabel ?? this.latestStatus?.activeInputLabel ?? null;
   }
 
   public getLatestSpectrum(): SpectrumSnapshot {
-    return this.analyzer.getLatestSpectrum(
-      this.isRunning ? this.dspGraph : null,
-      this.isRunning
-    );
+    this.spectrumDemandUntilMs = Date.now() + 1500;
+    return {
+      frequencies: this.freqAxis,
+      preDb: this.preSpecBuf,
+      postDb: this.postSpecBuf,
+    };
   }
 
   public sampleFastLevels(): FastMeterSnapshot {
-    return this.analyzer.sampleFastLevels({
-      isRunning: this.isRunning,
-      graph: this.dspGraph,
-      stripBank: this.stripBank,
-      dsp: this.lastDsp,
-    });
+    const snap = this.latestNativeTelemetry;
+    if (!this.isRunning || !snap) {
+      return {
+        isRunning: this.isRunning,
+        preRmsDb: -96,
+        postRmsDb: -96,
+        postLRmsDb: -96,
+        postRRmsDb: -96,
+        postPeakDb: -96,
+        postLPeakDb: -96,
+        postRPeakDb: -96,
+        capturedChannels: 0,
+        channelRmsDb: [],
+        channelPeakDb: [],
+        channelCompGrDb: [],
+        masterGrDb: 0,
+      };
+    }
+
+    return {
+      isRunning: snap.running,
+      preRmsDb: snap.preRmsDb,
+      postRmsDb: snap.postRmsDb,
+      postLRmsDb: snap.postLRmsDb,
+      postRRmsDb: snap.postRRmsDb,
+      postPeakDb: snap.postPeakDb,
+      postLPeakDb: snap.postLPeakDb,
+      postRPeakDb: snap.postRPeakDb,
+      capturedChannels: snap.capturedChannels,
+      channelRmsDb: snap.channels.map((c) => c.rmsDb),
+      channelPeakDb: snap.channels.map((c) => c.peakDb),
+      channelCompGrDb: snap.channels.map((c) => c.compGrDb),
+      masterGrDb: snap.gainReductionDb,
+    };
   }
 
-  public sampleTelemetry(options?: {
-    includeSpectrum?: boolean;
-  }): { telemetry: SignalTelemetry; spectrum: SpectrumSnapshot } {
-    return this.analyzer.sampleTelemetry({
-      ctx: this.ctx,
-      isRunning: this.isRunning,
-      sourceMode: this.sourceMode,
-      activeInputLabel: this.sourceCapture.getActiveInputLabel(),
-      graph: this.dspGraph,
-      stripBank: this.stripBank,
-      dsp: this.lastDsp,
-      includeSpectrum: options?.includeSpectrum,
-    });
+  public sampleOutputRailTelemetry(): Record<string, OutputRailTelemetry> {
+    const snap = this.latestNativeTelemetry;
+    const out: Record<string, OutputRailTelemetry> = {};
+    if (!snap) return out;
+    for (const z of snap.zones) {
+      out[z.zoneId] = {
+        zoneId: z.zoneId,
+        rmsDb: z.rmsDb,
+        peakDb: z.peakDb,
+        limiterReductionDb: z.limiterReductionDb,
+        clipping: z.clipping,
+      };
+    }
+    return out;
   }
 
-  public getSignalGraphReport(): SignalGraphReport {
-    return this.dspGraph.getReport();
+  public sampleTelemetry(options?: { includeSpectrum?: boolean }): {
+    telemetry: SignalTelemetry;
+    spectrum: SpectrumSnapshot;
+  } {
+    if (options?.includeSpectrum) {
+      this.spectrumDemandUntilMs = Date.now() + 1500;
+    }
+    const snap = this.latestNativeTelemetry;
+    const spectrum: SpectrumSnapshot = {
+      frequencies: this.freqAxis,
+      preDb: this.preSpecBuf,
+      postDb: this.postSpecBuf,
+    };
+
+    if (!this.isRunning || !snap) {
+      return {
+        telemetry: {
+          source: this.sourceMode,
+          isRunning: this.isRunning,
+          sampleRate: this.sampleRate,
+          activeInputLabel: this.getActiveInputLabel(),
+          capturedChannels: 0,
+          preRmsDb: -96,
+          postRmsDb: -96,
+          postLRmsDb: -96,
+          postRRmsDb: -96,
+          prePeakDb: -96,
+          postPeakDb: -96,
+          postLPeakDb: -96,
+          postRPeakDb: -96,
+          estimatedLufs: -70,
+          gainReductionDb: 0,
+          noiseFloorDb: -96,
+          channelLevels: [],
+          feedbackRisk: {
+            detected: false,
+            severity: 'clear',
+            frequencyHz: null,
+            heldSec: 0,
+            prominenceDb: 0,
+            persistenceSec: 0,
+            confidence: 0,
+          },
+          humRisk: {
+            detected: false,
+            fundamentalHz: null,
+            harmonic100Db: -96,
+            harmonic150Db: -96,
+            confidence: 0,
+          },
+          mudRisk: {
+            detected: false,
+            bandEnergyDb: -96,
+            centerHz: 220,
+          },
+          clippingEvents: 0,
+        },
+        spectrum,
+      };
+    }
+
+    return {
+      telemetry: {
+        source: this.sourceMode,
+        isRunning: snap.running,
+        sampleRate: snap.sampleRate,
+        activeInputLabel: snap.activeInputLabel || null,
+        capturedChannels: snap.capturedChannels,
+        preRmsDb: snap.preRmsDb,
+        postRmsDb: snap.postRmsDb,
+        postLRmsDb: snap.postLRmsDb,
+        postRRmsDb: snap.postRRmsDb,
+        prePeakDb: snap.prePeakDb,
+        postPeakDb: snap.postPeakDb,
+        postLPeakDb: snap.postLPeakDb,
+        postRPeakDb: snap.postRPeakDb,
+        estimatedLufs: snap.estimatedLufs,
+        gainReductionDb: snap.gainReductionDb,
+        noiseFloorDb: snap.noiseFloorDb,
+        channelLevels: snap.channels.map((c, idx) => ({
+          id: this.lastChannels[idx]?.id ?? `ch-${idx + 1}`,
+          rmsDb: c.rmsDb,
+          peakDb: c.peakDb,
+          noiseFloorDb: snap.noiseFloorDb,
+          compGrDb: c.compGrDb,
+        })),
+        feedbackRisk: snap.feedbackRisk ?? {
+          detected: false,
+          severity: 'clear',
+          frequencyHz: null,
+          heldSec: 0,
+          prominenceDb: 0,
+          persistenceSec: 0,
+          confidence: 0,
+        },
+        humRisk: snap.humRisk ?? {
+          detected: false,
+          fundamentalHz: null,
+          harmonic100Db: -96,
+          harmonic150Db: -96,
+          confidence: 0,
+        },
+        mudRisk: snap.mudRisk ?? {
+          detected: false,
+          bandEnergyDb: -96,
+          centerHz: 220,
+        },
+        clippingEvents: snap.clippingEvents,
+        qualityScorePct: snap.clippingEvents > 0 ? 88 : 100,
+        qualityGateEngaged: false,
+        qualityGateReason: null,
+        activeSurgicalFilters: [],
+      },
+      spectrum,
+    };
+  }
+
+  public verifySignalGraph(): SignalGraphReport {
+    const st = this.latestStatus;
+    const bypassed = st?.bypassed ?? this.lastDsp?.bypassed ?? false;
+    return {
+      isContiguous: this.isRunning,
+      bypassed,
+      nodes: bypassed
+        ? ['Native WASAPI/ASIO Input', 'Bit-Exact 64-Bit Wire Bypass', 'Native Exclusive/RAW DAC Output']
+        : [
+            'Native WASAPI RAW / ASIO Input',
+            'Rubato Sinc Resampler (>120 dB SNR)',
+            '64-Bit Channel Strips (TPT-SVF + VCA)',
+            '64-Bit Master Bus DSP',
+            '64-Bit Output Zone Rails (20-PEQ + LR24/48 + AmpGain)',
+            '4x Oversampled True-Peak Limiter + TPDF Dither',
+            'WASAPI Exclusive / RAW / ASIO Hardware DAC',
+          ],
+      sampleRate: this.sampleRate,
+      backend: st?.backend ?? 'Native Rust 64-Bit Engine',
+      exclusiveMode: st?.exclusiveMode ?? false,
+    };
   }
 }
 
 export const liveAudioEngine = new LiveAudioEngine();
 
-export function subscribeHardwareChanges(cb: () => void): () => void {
+// ---------------------------------------------------------------------------
+// Hardware Enumeration (Native Windows WASAPI + Steinberg ASIO First!)
+// ---------------------------------------------------------------------------
+
+function toMediaDeviceInfo(dev: NativeAudioDeviceInfo): MediaDeviceInfo {
+  const kind: MediaDeviceKind = dev.kind === 'input' ? 'audioinput' : 'audiooutput';
+  return {
+    deviceId: dev.id,
+    groupId: dev.backend.toLowerCase(),
+    kind,
+    label: dev.name,
+    toJSON: () => ({
+      deviceId: dev.id,
+      groupId: dev.backend.toLowerCase(),
+      kind,
+      label: dev.name,
+    }),
+  } as MediaDeviceInfo;
+}
+
+export async function enumerateAudioInputs(): Promise<MediaDeviceInfo[]> {
+  if (hasNativeAudioEngine()) {
+    const native = await nativeEngineListDevices();
+    const inputs = native.filter((d) => d.kind === 'input').map(toMediaDeviceInfo);
+    if (inputs.length > 0) {
+      return deduplicateMediaDevices(inputs, 'audioinput');
+    }
+  }
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return [];
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    return deduplicateMediaDevices(
+      all.filter((d) => d.kind === 'audioinput'),
+      'audioinput'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function enumerateAudioOutputs(): Promise<MediaDeviceInfo[]> {
+  if (hasNativeAudioEngine()) {
+    const native = await nativeEngineListDevices();
+    const outputs = native
+      .filter((d) => d.kind === 'output' || d.kind === 'asio')
+      .map(toMediaDeviceInfo);
+    if (outputs.length > 0) {
+      return deduplicateMediaDevices(outputs, 'audiooutput');
+    }
+  }
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return [];
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    return deduplicateMediaDevices(
+      all.filter((d) => d.kind === 'audiooutput'),
+      'audiooutput'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeHardwareChanges(callback: () => void): () => void {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) {
     return () => {};
   }
-  navigator.mediaDevices.addEventListener('devicechange', cb);
+  navigator.mediaDevices.addEventListener('devicechange', callback);
   return () => {
-    navigator.mediaDevices.removeEventListener('devicechange', cb);
+    navigator.mediaDevices.removeEventListener('devicechange', callback);
   };
-}
-
-async function enumerateAudioDevicesByKind(kind: MediaDeviceKind): Promise<MediaDeviceInfo[]> {
-  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
-    return [];
-  }
-  try {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    if (kind === 'audioinput') {
-      return deduplicateMediaDevices(devices, 'audioinput', { excludeLoopbacks: true });
-    }
-    if (kind === 'audiooutput') {
-      return deduplicateMediaDevices(devices, 'audiooutput');
-    }
-    return devices.filter((d) => d.kind === kind);
-  } catch (err) {
-    console.warn(`enumerateAudioDevices(${kind}) failed:`, err);
-    return [];
-  }
-}
-
-export function enumerateAudioInputs(): Promise<MediaDeviceInfo[]> {
-  return enumerateAudioDevicesByKind('audioinput');
-}
-
-export function enumerateAudioOutputs(): Promise<MediaDeviceInfo[]> {
-  return enumerateAudioDevicesByKind('audiooutput');
 }

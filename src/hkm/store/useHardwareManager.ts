@@ -38,6 +38,7 @@ import {
   getApoStatus,
   getDesktopAudioStatus,
   installSystemApo,
+  nativeEngineListDevices,
   setApoDrySuppression,
   uninstallSystemApo,
   type ApoSystemStatus,
@@ -297,17 +298,20 @@ export function useHardwareManager({
     }
   };
 
-  /** Open a throwaway AudioContext on the device and read its true channel count. */
+  /** Read true hardware channel count directly from Native Rust WASAPI / ASIO (zero WebAudio!). */
   const probeDeviceChannelCount = async (device: MediaDeviceInfo): Promise<number> => {
     try {
-      const Ctor = window.AudioContext;
-      if (!Ctor || !device.deviceId || device.deviceId === 'default' || device.deviceId === 'communications') {
-        return 2;
-      }
-      const probeCtx = new Ctor({ sinkId: device.deviceId } as unknown as AudioContextOptions);
-      const max = probeCtx.destination?.maxChannelCount || 2;
-      void probeCtx.close().catch(() => {});
-      return Math.max(2, Math.min(max, 32));
+      const nativeDevs = await nativeEngineListDevices();
+      const lowerLabel = (device.label || '').toLowerCase();
+      const matched = nativeDevs.find(
+        (d) =>
+          (d.kind === 'output' || d.kind === 'asio') &&
+          (d.id === device.deviceId ||
+            (lowerLabel &&
+              (d.name.toLowerCase().includes(lowerLabel) ||
+                lowerLabel.includes(d.name.toLowerCase()))))
+      );
+      return Math.max(2, Math.min(matched?.channels || 2, 32));
     } catch {
       return 2;
     }
@@ -608,19 +612,7 @@ export function useHardwareManager({
   );
 
   const enumerateCleanPorts = useCallback(
-    async (requestPermission = false, refreshNativeInfo = false) => {
-      if (
-        requestPermission &&
-        typeof navigator !== 'undefined' &&
-        navigator.mediaDevices?.getUserMedia
-      ) {
-        try {
-          const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          tempStream.getTracks().forEach((t) => t.stop());
-        } catch {
-          // Proceed even if permission prompt dismissed or no microphone exists
-        }
-      }
+    async (_requestPermission = false, refreshNativeInfo = false) => {
       const [inputs, outputs, specialized] = await Promise.all([
         enumerateAudioInputs(),
         enumerateAudioOutputs(),
@@ -829,14 +821,6 @@ export function useHardwareManager({
         } = latestRef.current;
 
         const cachedBeforeScan = await loadCachedHardwareEndpoints();
-        if (requestPermission && navigator.mediaDevices?.getUserMedia) {
-          try {
-            const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            tempStream.getTracks().forEach((t) => t.stop());
-          } catch {
-            // Proceed even if permission prompt dismissed
-          }
-        }
 
         const [serverRes, browserEndpoints, specialized] = await Promise.all([
           appFetch('/api/hardware/scan')

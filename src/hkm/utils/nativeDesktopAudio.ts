@@ -1,4 +1,9 @@
 import { isDesktopApp } from './appApi.ts';
+import type {
+  DspConfig,
+  InputChannel,
+  SpeakerZone,
+} from '../types/audio.ts';
 
 export const NATIVE_DESKTOP_AUDIO_ID = 'native-desktop-audio';
 export const NATIVE_APP_AUDIO_PREFIX = 'native-app-audio:';
@@ -19,7 +24,6 @@ export interface DesktopAudioStatus {
   osBuild: number;
   apoActive: boolean;
   activeStreams: string[];
-  /** Live native output stream: null = off, 'shared …' / 'exclusive …' = running, '…-error: …' = last failure. */
   rawOutputMode?: string | null;
   reason: string | null;
 }
@@ -60,39 +64,270 @@ export interface DesktopSourceIsolationStatus {
   message: string | null;
 }
 
-/**
- * One physical jack of a native audio endpoint, as reported by the Windows
- * Device Topology API (IKsJackDescription) via the Rust shell.
- */
 export interface DesktopJackDescription {
   endpointId: string;
   friendlyName: string;
   jackIndex: number;
-  /** 0x00RRGGBB, 0 when unknown. */
   colorRgb: number;
-  /** Channel position this jack feeds, -1 unknown. */
   channel: number;
   isConnected: boolean;
-  /** e.g. 'eJackConnType3Point5mm'. */
   connectorType: string;
-  /** e.g. 'eGeoLocRear'. */
   location: string;
+}
+
+// ---------------------------------------------------------------------------
+// HKM Core Audio Engine v2 — Native Rust 64-Bit Engine Contracts
+// ---------------------------------------------------------------------------
+
+export type NativeDriverPreference = 'auto' | 'wasapi-exclusive' | 'wasapi-raw' | 'asio';
+
+export interface NativeAudioDeviceInfo {
+  id: string;
+  name: string;
+  kind: 'input' | 'output' | 'asio' | string;
+  isDefault: boolean;
+  channels: number;
+  sampleRate: number;
+  backend: string;
+}
+
+export interface NativeMonitorState {
+  monitorAudible: boolean;
+  monitorLevelDb: number;
+  talkbackActive: boolean;
+  emergencyMuted: boolean;
+}
+
+export interface NativeStartRequest {
+  sourceMode: string;
+  outputDeviceId: string | null;
+  outputDeviceLabel: string | null;
+  driverPreference: NativeDriverPreference;
+  sampleRate: number;
+  channels: InputChannel[];
+  dsp: DspConfig;
+  zones: SpeakerZone[];
+  monitor: NativeMonitorState;
+}
+
+export interface NativeEngineStatus {
+  running: boolean;
+  backend: string;
+  exclusiveMode: boolean;
+  rawMode: boolean;
+  bypassed: boolean;
+  sampleRate: number;
+  bufferFrames: number;
+  bitDepth: number;
+  outputChannels: number;
+  roundTripLatencyMs: number;
+  outputDeviceName: string;
+  activeInputLabel: string;
+  activeInputCount: number;
+  xruns: number;
+  cpuLoadPct: number;
+  lastError: string | null;
+}
+
+export interface NativeChannelMeter {
+  rmsDb: number;
+  peakDb: number;
+  compGrDb: number;
+  active: boolean;
+}
+
+export interface NativeZoneMeter {
+  zoneId: string;
+  rmsDb: number;
+  peakDb: number;
+  truePeakDb: number;
+  limiterReductionDb: number;
+  clipping: boolean;
+}
+
+export interface NativeFeedbackRisk {
+  detected: boolean;
+  severity: 'clear' | 'watch' | 'ring';
+  frequencyHz: number | null;
+  heldSec: number;
+  prominenceDb: number;
+  persistenceSec: number;
+  confidence: number;
+}
+
+export interface NativeHumRisk {
+  detected: boolean;
+  fundamentalHz: 50 | 60 | null;
+  harmonic100Db: number;
+  harmonic150Db: number;
+  confidence: number;
+}
+
+export interface NativeMudRisk {
+  detected: boolean;
+  bandEnergyDb: number;
+  centerHz: number;
+}
+
+export interface NativeTelemetrySnapshot {
+  running: boolean;
+  sampleRate: number;
+  backend: string;
+  exclusiveMode: boolean;
+  bypassed: boolean;
+  roundTripLatencyMs: number;
+  xruns: number;
+  activeInputLabel: string;
+  capturedChannels: number;
+  preRmsDb: number;
+  postRmsDb: number;
+  postLRmsDb: number;
+  postRRmsDb: number;
+  prePeakDb: number;
+  postPeakDb: number;
+  postLPeakDb: number;
+  postRPeakDb: number;
+  truePeakDb: number;
+  estimatedLufs: number;
+  gainReductionDb: number;
+  noiseFloorDb: number;
+  clippingEvents: number;
+  feedbackRisk: NativeFeedbackRisk;
+  humRisk: NativeHumRisk;
+  mudRisk: NativeMudRisk;
+  channels: NativeChannelMeter[];
+  zones: NativeZoneMeter[];
+  spectrumPreDb: number[] | null;
+  spectrumPostDb: number[] | null;
 }
 
 interface TauriRuntimeCore {
   invoke<T>(command: string, args?: unknown): Promise<T>;
-  Channel?: new <T = unknown>(onmessage?: (msg: T) => void) => {
-    id: number;
-    onmessage: (msg: T) => void;
-    toJSON?: () => string;
-  };
-  transformCallback?: <T = unknown>(cb?: (response: T) => void, once?: boolean) => number;
 }
 
 function getTauriCore(): TauriRuntimeCore | undefined {
   if (typeof window === 'undefined') return undefined;
   return window.__TAURI__?.core as unknown as TauriRuntimeCore | undefined;
 }
+
+export function hasNativeAudioEngine(): boolean {
+  return Boolean(getTauriCore()?.invoke);
+}
+
+export async function nativeEngineListDevices(): Promise<NativeAudioDeviceInfo[]> {
+  const core = getTauriCore();
+  if (!core?.invoke) return [];
+  try {
+    return await core.invoke<NativeAudioDeviceInfo[]>('native_engine_list_devices');
+  } catch {
+    return [];
+  }
+}
+
+export async function nativeEngineStart(request: NativeStartRequest): Promise<NativeEngineStatus> {
+  const core = getTauriCore();
+  if (!core?.invoke) {
+    throw new Error(
+      'HKM Core Audio Engine v2 (Native 64-Bit Rust) requires the HKM Desktop Application.'
+    );
+  }
+  return core.invoke<NativeEngineStatus>('native_engine_start', { request });
+}
+
+export async function nativeEngineStop(): Promise<void> {
+  const core = getTauriCore();
+  if (!core?.invoke) return;
+  try {
+    await core.invoke('native_engine_stop');
+  } catch {
+    // ignore stop errors during teardown
+  }
+}
+
+export async function nativeEngineUpdateChannels(
+  channels: InputChannel[],
+  sourceMode: string
+): Promise<void> {
+  const core = getTauriCore();
+  if (!core?.invoke) return;
+  try {
+    await core.invoke('native_engine_update_channels', { channels, sourceMode });
+  } catch {
+    // ignore transient IPC error
+  }
+}
+
+export async function nativeEngineUpdateDsp(dsp: DspConfig): Promise<void> {
+  const core = getTauriCore();
+  if (!core?.invoke) return;
+  try {
+    await core.invoke('native_engine_update_dsp', { dsp });
+  } catch {
+    // ignore transient IPC error
+  }
+}
+
+export async function nativeEngineUpdateZones(zones: SpeakerZone[]): Promise<void> {
+  const core = getTauriCore();
+  if (!core?.invoke) return;
+  try {
+    await core.invoke('native_engine_update_zones', { zones });
+  } catch {
+    // ignore transient IPC error
+  }
+}
+
+export async function nativeEngineUpdateMonitor(monitor: NativeMonitorState): Promise<void> {
+  const core = getTauriCore();
+  if (!core?.invoke) return;
+  try {
+    await core.invoke('native_engine_update_monitor', { monitor });
+  } catch {
+    // ignore transient IPC error
+  }
+}
+
+export async function nativeEngineSetOutputDevice(
+  outputDeviceId: string | null,
+  outputDeviceLabel: string | null,
+  driverPreference?: NativeDriverPreference
+): Promise<NativeEngineStatus | null> {
+  const core = getTauriCore();
+  if (!core?.invoke) return null;
+  return core.invoke<NativeEngineStatus>('native_engine_set_output_device', {
+    outputDeviceId: outputDeviceId || null,
+    outputDeviceLabel: outputDeviceLabel || null,
+    driverPreference: driverPreference ?? null,
+  });
+}
+
+export async function nativeEngineStatus(): Promise<NativeEngineStatus | null> {
+  const core = getTauriCore();
+  if (!core?.invoke) return null;
+  try {
+    return await core.invoke<NativeEngineStatus>('native_engine_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeEngineTelemetry(
+  includeSpectrum = false
+): Promise<NativeTelemetrySnapshot | null> {
+  const core = getTauriCore();
+  if (!core?.invoke) return null;
+  try {
+    return await core.invoke<NativeTelemetrySnapshot>('native_engine_telemetry', {
+      includeSpectrum,
+    });
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OS System / APO / Jack Metadata Commands
+// ---------------------------------------------------------------------------
 
 export async function getDesktopAudioStatus(): Promise<DesktopAudioStatus> {
   const core = getTauriCore();
@@ -128,11 +363,6 @@ export async function listDesktopAudioSessions(): Promise<DesktopAudioSession[]>
   }
 }
 
-/**
- * Native IKsJackDescription jack metadata (colour, connector, panel location)
- * for every output endpoint. Desktop shell only — on web or on failure it
- * returns [] and never throws, so callers can treat it as a pure hint.
- */
 export async function listDesktopJackDescriptions(): Promise<DesktopJackDescription[]> {
   if (!isDesktopApp()) return [];
   const core = getTauriCore();
@@ -144,73 +374,14 @@ export async function listDesktopJackDescriptions(): Promise<DesktopJackDescript
   }
 }
 
-export async function startNativeDesktopCapture(
-  streamKey: string,
-  targetPid: number | null,
-  onChunk: (buf: ArrayBuffer) => void
-): Promise<boolean> {
-  const core = getTauriCore();
-  if (!core?.invoke) return false;
-
-  // Prefer global Tauri Channel constructor or @tauri-apps/api fallback
-  let channelObj: unknown = null;
-  if (typeof core.Channel === 'function') {
-    const ch = new core.Channel<ArrayBuffer>();
-    ch.onmessage = (buf) => {
-      if (buf instanceof ArrayBuffer) {
-        onChunk(buf);
-      } else if (ArrayBuffer.isView(buf)) {
-        const view = buf as ArrayBufferView;
-        const copy = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
-        onChunk(copy.buffer);
-      }
-    };
-    channelObj = ch;
-  } else {
-    const { Channel } = await import('@tauri-apps/api/core');
-    const ch = new Channel<ArrayBuffer>();
-    ch.onmessage = (buf) => {
-      if (buf instanceof ArrayBuffer) {
-        onChunk(buf);
-      }
-    };
-    channelObj = ch;
-  }
-
-  await core.invoke('start_desktop_audio_capture', {
-    streamKey,
-    targetPid,
-    audioChannel: channelObj,
-  });
-  return true;
-}
-
-export async function stopNativeDesktopCapture(streamKey: string): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
-  try {
-    await core.invoke('stop_desktop_audio_capture', { streamKey });
-  } catch {
-    // ignore cleanup errors
-  }
-}
-
-export async function stopAllNativeDesktopCaptures(): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
-  try {
-    await core.invoke('stop_all_desktop_audio_captures');
-  } catch {
-    // ignore
-  }
-}
-
 export async function setDesktopAudioSourceIsolation(
   enabled: boolean
 ): Promise<DesktopSourceIsolationStatus | null> {
   const core = getTauriCore();
   if (!core?.invoke) return null;
-  return core.invoke<DesktopSourceIsolationStatus>('set_desktop_audio_source_isolation', { enabled });
+  return core.invoke<DesktopSourceIsolationStatus>('set_desktop_audio_source_isolation', {
+    enabled,
+  });
 }
 
 export async function getApoStatus(): Promise<ApoSystemStatus | null> {
@@ -256,44 +427,6 @@ export async function uninstallSystemApo(endpointId: string): Promise<string> {
   return core.invoke<string>('uninstall_system_apo', { endpointId });
 }
 
-export async function startRawOutput(
-  endpointId?: string,
-  channels?: number,
-  exclusive?: boolean
-): Promise<boolean> {
-  const core = getTauriCore();
-  if (!core?.invoke) return false;
-  // channels: 2 = classic stereo tap; 3..32 arms the discrete multichannel
-  // per-jack stream. exclusive: bit-perfect event-driven WASAPI (v2 native
-  // engine — no shared mixer / APO interference on the jack layout).
-  await core.invoke('start_raw_output', {
-    endpointId: endpointId || null,
-    channels: Number.isFinite(channels) ? channels : null,
-    exclusive: exclusive === true,
-  });
-  return true;
-}
-
-export async function pushRawOutputPcm(buffer: ArrayBuffer): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
-  try {
-    await core.invoke('push_raw_output_pcm', buffer);
-  } catch {
-    // ignore transient drop if render thread stopping
-  }
-}
-
-export async function stopRawOutput(): Promise<void> {
-  const core = getTauriCore();
-  if (!core?.invoke) return;
-  try {
-    await core.invoke('stop_raw_output');
-  } catch {
-    // ignore
-  }
-}
-
 export async function openWindowsSoundSettings(
   page: 'apps-volume' | 'sound' | 'mmsys' | 'speaker-config' = 'apps-volume'
 ): Promise<boolean> {
@@ -313,7 +446,7 @@ export async function prepareDesktopForUpdate(): Promise<void> {
   try {
     await core.invoke('prepare_for_update');
   } catch {
-    // ignore if command unavailable on older build
+    // ignore
   }
 }
 
@@ -323,6 +456,6 @@ export async function finishDesktopUpdateAndExit(): Promise<void> {
   try {
     await core.invoke('finish_update_and_exit');
   } catch {
-    // ignore if command unavailable on older build
+    // ignore
   }
 }

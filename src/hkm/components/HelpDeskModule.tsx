@@ -451,7 +451,7 @@ export const HELP_CATEGORIES: HelpCategory[] = [
           {
             kind: 'steps',
             items: [
-              'METHOD 1 — Web Audio getDisplayMedia (zero driver): pick a browser tab, Spotify, YouTube or OS media audio. The picker enforces selfBrowserSurface: "exclude" so this console can never capture itself, and suppresses local playback so the source is not doubled acoustically.',
+              'METHOD 1 — Native Rust 64-Bit WASAPI Process-Exclusion Loopback (zero virtual driver): captures Spotify, YouTube, ProPresenter, or any Windows audio app directly inside the Rust engine while excluding HKM itself so no feedback loop can occur.',
               'METHOD 2 — Specialized virtual interface: a VB-Audio Cable, BlackHole, Stereo Mix or VoiceMeeter device shows up as a specialized input with zero picker dialogs and no admin rights. Click Refresh Hardware after installing one, or after enabling Stereo Mix in Windows Sound settings.',
             ],
           },

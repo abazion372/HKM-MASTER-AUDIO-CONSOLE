@@ -201,14 +201,30 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   const [editingName, setEditingName] = useState(false);
   const [fastMeters, setFastMeters] = useState<FastMeterSnapshot | null>(null);
 
-  // Smooth ~16Hz live hardware meter polling (reads pre-fader input strips + master bus directly)
+  // Low-power 10Hz live hardware meter polling with 0.25 dB change threshold
+  // (avoids redundant 16Hz SVG/shadow React re-renders so the laptop stays cool).
   useEffect(() => {
     if (!engineRunning) return;
     let active = true;
     const id = window.setInterval(() => {
       if (!active || document.hidden) return;
-      setFastMeters(liveAudioEngine.sampleFastLevels());
-    }, 60);
+      const next = liveAudioEngine.sampleFastLevels();
+      setFastMeters((prev) => {
+        if (
+          prev &&
+          prev.isRunning === next.isRunning &&
+          Math.abs(prev.preRmsDb - next.preRmsDb) < 0.25 &&
+          Math.abs(prev.postRmsDb - next.postRmsDb) < 0.25 &&
+          Math.abs(prev.postPeakDb - next.postPeakDb) < 0.25 &&
+          Math.abs(prev.masterGrDb - next.masterGrDb) < 0.2 &&
+          prev.channelRmsDb.length === next.channelRmsDb.length &&
+          prev.channelRmsDb.every((v, i) => Math.abs(v - (next.channelRmsDb[i] ?? -96)) < 0.25)
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    }, 100);
     return () => {
       active = false;
       window.clearInterval(id);

@@ -74,17 +74,21 @@ export function createDefaultOutputCrossover(
   }
 
   const defaultHpf =
-    role === 'main-lr' ? 90 : role === 'stage-monitor' ? 110 : 100;
+    role === 'main-lr' ? 80 : role === 'stage-monitor' ? 110 : 100;
   const hpf =
     typeof legacyHz === 'number' && legacyHz >= 30 && legacyHz <= 400 ? legacyHz : defaultHpf;
 
+  // Full-range Main PA tops stay flat (crossover off) by default so speakers
+  // are never bass-starved when no separate subwoofer is patched.
+  const enableByDefault = role !== 'main-lr' && legacySlope !== 'None';
+
   return {
-    enabled: legacySlope !== 'None',
-    hpfEnabled: legacySlope !== 'None',
+    enabled: enableByDefault,
+    hpfEnabled: enableByDefault,
     hpfHz: hpf,
     hpfSlope: slope,
     lpfEnabled: false,
-    lpfHz: 18000,
+    lpfHz: 20000,
     lpfSlope: 'LR24',
   };
 }
