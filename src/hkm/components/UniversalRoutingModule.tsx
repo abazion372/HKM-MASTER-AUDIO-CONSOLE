@@ -630,7 +630,7 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
                 </div>
 
                 <div className="lg:col-span-1 hw-lcd rounded px-1.5 py-1 text-center text-[10px] font-bold tabular-nums text-sky-300">
-                  {ch.mute ? 'MUTE' : `${ch.faderDb.toFixed(1)}`}
+                  {ch.mute ? 'MUTE' : `${(typeof ch.faderDb === 'number' && Number.isFinite(ch.faderDb) ? ch.faderDb : 0).toFixed(1)}`}
                 </div>
               </div>
             );

@@ -647,7 +647,9 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
 
                     {/* dB LCD Readout */}
                     <div className="hw-lcd rounded px-1 py-0.5 text-center text-[9.5px] font-bold tabular-nums text-sky-300">
-                      {ch.mute ? 'MUTED' : `${ch.faderDb > 0 ? '+' : ''}${ch.faderDb.toFixed(1)} dB`}
+                      {ch.mute
+                        ? 'MUTED'
+                        : `${(ch.faderDb ?? 0) > 0 ? '+' : ''}${(typeof ch.faderDb === 'number' && Number.isFinite(ch.faderDb) ? ch.faderDb : 0).toFixed(1)} dB`}
                     </div>
                   </div>
                 );
@@ -686,7 +688,9 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
                         <span className="text-slate-200 truncate">{z.name}</span>
                       </span>
                       <span className="text-sky-300 font-bold tabular-nums shrink-0">
-                        {z.mute ? 'OFF' : `${z.levelDb > 0 ? '+' : ''}${z.levelDb.toFixed(1)}dB`}
+                        {z.mute
+                          ? 'OFF'
+                          : `${(z.levelDb ?? 0) > 0 ? '+' : ''}${(typeof z.levelDb === 'number' && Number.isFinite(z.levelDb) ? z.levelDb : 0).toFixed(1)}dB`}
                       </span>
                     </div>
                   ))}

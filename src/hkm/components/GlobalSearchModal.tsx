@@ -65,11 +65,13 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     });
 
     channels.forEach((ch) => {
+      const gainDb = typeof ch.gainDb === 'number' && Number.isFinite(ch.gainDb) ? ch.gainDb : 0;
+      const faderDb = typeof ch.faderDb === 'number' && Number.isFinite(ch.faderDb) ? ch.faderDb : 0;
       items.push({
         id: ch.id,
         kind: 'Channel',
         title: `CH ${String(ch.index).padStart(2, '0')} · ${ch.name}`,
-        subtitle: `${ch.role} · Gain +${ch.gainDb}dB · Fader ${ch.faderDb.toFixed(1)}dB`,
+        subtitle: `${ch.role} · Gain +${gainDb}dB · Fader ${faderDb.toFixed(1)}dB`,
         onOpen: () => {
           onNavigateModule('console');
           onClose();
@@ -82,11 +84,13 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     });
 
     zones.forEach((z) => {
+      const delayMs = typeof z.delayMs === 'number' && Number.isFinite(z.delayMs) ? z.delayMs : 0;
+      const levelDb = typeof z.levelDb === 'number' && Number.isFinite(z.levelDb) ? z.levelDb : 0;
       items.push({
         id: z.id,
         kind: 'Speaker Zone',
         title: z.name,
-        subtitle: `Delay ${z.delayMs.toFixed(1)} ms · Level ${z.levelDb.toFixed(1)} dB`,
+        subtitle: `Delay ${delayMs.toFixed(1)} ms · Level ${levelDb.toFixed(1)} dB`,
         onOpen: () => {
           onNavigateModule('speakers');
           onClose();
