@@ -6,54 +6,38 @@ import type {
   SpeakerZone,
 } from '../types/audio.ts';
 
+/**
+ * 20-Band Precision ISO-Spaced Parametric/Graphic EQ Frequencies (31 Hz – 20 kHz)
+ * Band 1: Low Shelf | Bands 2–19: Parametric Bell | Band 20: High Shelf
+ */
+export const OUTPUT_EQ_20_FREQUENCIES = [
+  31, 50, 80, 125, 180, 250, 350, 500, 700, 1000,
+  1400, 2000, 2800, 4000, 5600, 8000, 10000, 12500, 16000, 20000,
+] as const;
+
+export function formatEqBandLabel(hz: number): string {
+  if (hz >= 1000) {
+    const khz = hz / 1000;
+    return Number.isInteger(khz) ? `${khz}k` : `${khz.toFixed(1)}k`;
+  }
+  return `${hz}`;
+}
+
 export function createDefaultOutputEqBands(zoneIdPrefix = 'out'): EqBand[] {
-  return [
-    {
-      id: `${zoneIdPrefix}-eq-1`,
-      label: 'LOW',
-      enabled: true,
-      type: 'lowshelf',
-      frequency: 80,
-      gainDb: 0,
-      q: 0.71,
-    },
-    {
-      id: `${zoneIdPrefix}-eq-2`,
-      label: 'LO-MID',
-      enabled: true,
-      type: 'peaking',
-      frequency: 250,
-      gainDb: 0,
-      q: 1.2,
-    },
-    {
-      id: `${zoneIdPrefix}-eq-3`,
-      label: 'MID',
-      enabled: true,
-      type: 'peaking',
-      frequency: 1000,
-      gainDb: 0,
-      q: 1.2,
-    },
-    {
-      id: `${zoneIdPrefix}-eq-4`,
-      label: 'HI-MID',
-      enabled: true,
-      type: 'peaking',
-      frequency: 3500,
-      gainDb: 0,
-      q: 1.2,
-    },
-    {
-      id: `${zoneIdPrefix}-eq-5`,
-      label: 'HIGH',
-      enabled: true,
-      type: 'highshelf',
-      frequency: 10000,
-      gainDb: 0,
-      q: 0.71,
-    },
-  ];
+  return OUTPUT_EQ_20_FREQUENCIES.map((freq, idx) => ({
+    id: `${zoneIdPrefix}-eq-${idx + 1}`,
+    label: formatEqBandLabel(freq),
+    enabled: true,
+    type:
+      idx === 0
+        ? 'lowshelf'
+        : idx === OUTPUT_EQ_20_FREQUENCIES.length - 1
+          ? 'highshelf'
+          : 'peaking',
+    frequency: freq,
+    gainDb: 0,
+    q: idx === 0 || idx === OUTPUT_EQ_20_FREQUENCIES.length - 1 ? 0.71 : 2.2,
+  }));
 }
 
 export function createDefaultOutputCrossover(
@@ -115,18 +99,53 @@ export function createDefaultOutputAmp(limiterDb = -1.0): OutputAmpConfig {
 }
 
 export function normalizeSpeakerZone(raw: SpeakerZone): SpeakerZone {
-  const eqBands =
-    Array.isArray(raw.eqBands) && raw.eqBands.length >= 5
-      ? raw.eqBands.map((b, idx) => ({
-          ...b,
-          frequency:
-            typeof b.frequency === 'number' && Number.isFinite(b.frequency)
-              ? b.frequency
-              : [80, 250, 1000, 3500, 10000][idx % 5],
-          gainDb: typeof b.gainDb === 'number' && Number.isFinite(b.gainDb) ? b.gainDb : 0,
-          q: typeof b.q === 'number' && Number.isFinite(b.q) ? b.q : 1.0,
-        }))
-      : createDefaultOutputEqBands(raw.id);
+  const defaults20 = createDefaultOutputEqBands(raw.id);
+  let eqBands: EqBand[];
+
+  if (Array.isArray(raw.eqBands) && raw.eqBands.length >= 20) {
+    eqBands = raw.eqBands.slice(0, 20).map((b, idx) => ({
+      ...defaults20[idx],
+      ...b,
+      frequency:
+        typeof b.frequency === 'number' && Number.isFinite(b.frequency)
+          ? b.frequency
+          : defaults20[idx].frequency,
+      gainDb: typeof b.gainDb === 'number' && Number.isFinite(b.gainDb) ? b.gainDb : 0,
+      q: typeof b.q === 'number' && Number.isFinite(b.q) ? b.q : defaults20[idx].q,
+    }));
+  } else if (Array.isArray(raw.eqBands) && raw.eqBands.length > 0) {
+    // Seamlessly upgrade legacy 5-band sessions to 20 precision bands while preserving
+    // any non-zero user cuts/boosts onto the nearest ISO band center.
+    eqBands = defaults20.map((d) => ({ ...d }));
+    for (const oldBand of raw.eqBands) {
+      if (!oldBand || typeof oldBand.gainDb !== 'number' || Math.abs(oldBand.gainDb) < 0.05) {
+        continue;
+      }
+      const targetFreq =
+        typeof oldBand.frequency === 'number' && Number.isFinite(oldBand.frequency)
+          ? oldBand.frequency
+          : 1000;
+      let nearestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < eqBands.length; i++) {
+        const dist = Math.abs(Math.log2(eqBands[i].frequency / Math.max(20, targetFreq)));
+        if (dist < bestDist) {
+          bestDist = dist;
+          nearestIdx = i;
+        }
+      }
+      eqBands[nearestIdx] = {
+        ...eqBands[nearestIdx],
+        enabled: oldBand.enabled !== false,
+        type: oldBand.type || eqBands[nearestIdx].type,
+        frequency: targetFreq,
+        gainDb: oldBand.gainDb,
+        q: typeof oldBand.q === 'number' && Number.isFinite(oldBand.q) ? oldBand.q : eqBands[nearestIdx].q,
+      };
+    }
+  } else {
+    eqBands = defaults20;
+  }
 
   const crossover: OutputCrossoverConfig = raw.crossover
     ? {

@@ -46,7 +46,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
           <Cpu className="w-5 h-5 text-indigo-400" />
           <div>
             <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-indigo-300">
-              STAGE 3 OF 7 · MAIN DSP PROCESSOR (SIGNAL MANAGEMENT)
+              STAGE 2 OF 6 · MAIN DSP PROCESSOR (SIGNAL MANAGEMENT)
             </div>
             <h2 className="font-mono text-base font-black text-white">
               Master Bus Dynamics, Clean Standby, Feedback Guard & Distribution
@@ -86,7 +86,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
             onClick={onNextStage}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
           >
-            Stage 4: Output EQ ({zones.length})
+            Stage 3: 20-Band EQ ({zones.length})
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -490,7 +490,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
             />
           </div>
           <div className="px-2.5 py-1.5 rounded bg-indigo-950/40 border border-indigo-500/30 font-mono text-[9.5px] text-indigo-200 text-center">
-            Clean Master Bus splits identically to <strong>{zones.length} Independent Outputs</strong> ➔ Stage 4 EQ
+            Clean Master Bus splits identically to <strong>{zones.length} Independent Outputs</strong> ➔ Stage 3 (20-Band EQ)
           </div>
         </div>
       </div>

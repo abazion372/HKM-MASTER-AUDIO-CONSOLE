@@ -3,7 +3,6 @@
 import React from 'react';
 import {
   Activity,
-  AudioWaveform,
   Cpu,
   GitBranch,
   LayoutGrid,
@@ -33,20 +32,10 @@ interface StageItem {
 
 const PIPELINE_STAGES: StageItem[] = [
   {
-    id: 'input',
-    step: 1,
-    label: 'Input',
-    sub: 'Sources',
-    icon: AudioWaveform,
-    accentClass: 'text-sky-300',
-    activeBorder: 'border-sky-400',
-    activeBg: 'bg-gradient-to-r from-sky-600/35 to-blue-700/45 shadow-[0_0_16px_rgba(56,189,248,0.35)]',
-  },
-  {
     id: 'mixing',
-    step: 2,
-    label: 'Mixing',
-    sub: 'Console',
+    step: 1,
+    label: 'Mixing & Inputs',
+    sub: 'Console + FX',
     icon: Sliders,
     accentClass: 'text-cyan-300',
     activeBorder: 'border-cyan-400',
@@ -54,7 +43,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'dsp',
-    step: 3,
+    step: 2,
     label: 'DSP Processing',
     sub: 'Main Bus',
     icon: Cpu,
@@ -64,9 +53,9 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'eq',
-    step: 4,
+    step: 3,
     label: 'Equalization',
-    sub: 'Per-Out EQ',
+    sub: '20-Band PEQ',
     icon: Activity,
     accentClass: 'text-emerald-300',
     activeBorder: 'border-emerald-400',
@@ -74,7 +63,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'crossover',
-    step: 5,
+    step: 4,
     label: 'Crossover',
     sub: 'HPF / LPF',
     icon: GitBranch,
@@ -84,7 +73,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'amplifier',
-    step: 6,
+    step: 5,
     label: 'Amplification',
     sub: 'Power Amp',
     icon: Zap,
@@ -94,7 +83,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'speakers',
-    step: 7,
+    step: 6,
     label: 'Speakers',
     sub: 'Patch Wiring',
     icon: Speaker,
@@ -112,7 +101,7 @@ export const SignalFlowPipelineBar: React.FC<SignalFlowPipelineBarProps> = ({
 }) => {
   return (
     <nav
-      aria-label="7-Stage Real-World Audio Signal Flow Navigation"
+      aria-label="6-Stage Real-World Audio Signal Flow Navigation"
       className="shrink-0 px-2.5 py-1.5 bg-[#060A12] border-t border-[#1D2B40] flex items-center gap-1.5 overflow-x-auto"
     >
       {/* Master Signal Flow Home Blueprint */}
@@ -129,8 +118,8 @@ export const SignalFlowPipelineBar: React.FC<SignalFlowPipelineBarProps> = ({
         <span>Signal Flow</span>
       </button>
 
-      {/* 7-Stage Interlocking Chevron Rail */}
-      <div className="flex-1 min-w-0 grid grid-cols-7 gap-1">
+      {/* 6-Stage Interlocking Chevron Rail */}
+      <div className="flex-1 min-w-0 grid grid-cols-6 gap-1">
         {PIPELINE_STAGES.map((stage, idx) => {
           const Icon = stage.icon;
           const isActive = activeModule === stage.id;
@@ -147,7 +136,7 @@ export const SignalFlowPipelineBar: React.FC<SignalFlowPipelineBarProps> = ({
                       ? 'polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%, 10px 50%)'
                       : 'polygon(0% 0%, calc(100% - 10px) 0%, 100% 50%, calc(100% - 10px) 100%, 0% 100%, 10px 50%)',
               }}
-              className={`group relative flex items-center justify-center gap-1.5 px-3 py-1.5 border font-mono transition-all cursor-pointer min-w-[115px] ${
+              className={`group relative flex items-center justify-center gap-1.5 px-3 py-1.5 border font-mono transition-all cursor-pointer min-w-[125px] ${
                 isActive
                   ? `${stage.activeBg} ${stage.activeBorder} text-white`
                   : 'border-[#1B2B42] bg-[#0B1424] text-slate-300 hover:bg-[#11203A] hover:text-white hover:border-sky-500/40'
@@ -165,7 +154,7 @@ export const SignalFlowPipelineBar: React.FC<SignalFlowPipelineBarProps> = ({
               <div className="flex flex-col items-start leading-tight min-w-0">
                 <span className="text-[10px] font-bold tracking-wide truncate">{stage.label}</span>
                 <span className="text-[8.5px] text-slate-400 group-hover:text-slate-200 truncate">
-                  {stage.step >= 4 ? `${outputCount}× ${stage.sub}` : stage.sub}
+                  {stage.step >= 3 ? `${outputCount}× ${stage.sub}` : stage.sub}
                 </span>
               </div>
               {engineRunning && isActive && (

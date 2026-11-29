@@ -31,13 +31,13 @@ export class OutputRailChain {
     this.input.gain.value = 1;
     this.enforceStereo(this.input);
 
-    // Stage 4: 5-Band Parametric EQ
-    this.eqNodes = Array.from({ length: 5 }, () => {
+    // Stage 4: 20-Band Precision Parametric EQ
+    this.eqNodes = Array.from({ length: 20 }, () => {
       const f = ctx.createBiquadFilter();
       f.type = 'peaking';
       f.gain.value = 0;
       f.frequency.value = 1000;
-      f.Q.value = 1.0;
+      f.Q.value = 2.2;
       return f;
     });
 

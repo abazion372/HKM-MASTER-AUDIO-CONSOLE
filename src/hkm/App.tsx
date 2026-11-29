@@ -19,7 +19,6 @@ import { TopBar } from './components/TopBar.tsx';
 import { ConsoleBottomBar } from './components/ConsoleBottomBar.tsx';
 import { SignalFlowPipelineBar } from './components/SignalFlowPipelineBar.tsx';
 import { SignalFlowCanvas } from './components/SignalFlowCanvas.tsx';
-import { StageInputRack } from './components/StageInputRack.tsx';
 import { StageMixingConsole } from './components/StageMixingConsole.tsx';
 import { StageMainDspRack } from './components/StageMainDspRack.tsx';
 import { StageOutputEqRack } from './components/StageOutputEqRack.tsx';
@@ -1050,30 +1049,21 @@ export default function App() {
                 if (!consoleLocked) session.handleAddZone(name, role);
               }}
             />
-          ) : activeModule === 'input' ? (
-            <StageInputRack
+          ) : activeModule === 'mixing' ? (
+            <StageMixingConsole
               channels={session.channels}
               inputDevices={hardware.inputDevices}
               audioSource={audio.audioSource}
-              telemetry={audio.telemetry}
-              engineRunning={audio.engineRunning}
-              locked={consoleLocked}
+              selectedChannelId={selectedChannel?.id ?? 'ch-1'}
+              onSelectChannel={setSelectedChannelId}
               onChangeAudioSource={audio.handleSourceChange}
               onUpdateChannel={guardedUpdateChannel}
+              onUpdateChannelFx={guardedUpdateChannelFx}
               onAddChannel={guardedAddChannel}
               onRemoveChannel={(id) => {
                 if (!consoleLocked) session.handleRemoveChannel(id);
               }}
               onScanAudioDevices={() => void hardware.refreshAudioDevices(true, 'slot-new')}
-              onNextStage={() => setActiveModule('mixing')}
-            />
-          ) : activeModule === 'mixing' ? (
-            <StageMixingConsole
-              channels={session.channels}
-              selectedChannelId={selectedChannel?.id ?? 'ch-1'}
-              onSelectChannel={setSelectedChannelId}
-              onUpdateChannel={guardedUpdateChannel}
-              onUpdateChannelFx={guardedUpdateChannelFx}
               onClearSolos={session.handleClearAllSolos}
               telemetry={audio.telemetry}
               engineRunning={audio.engineRunning}
@@ -1133,7 +1123,7 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl border border-sky-500/40 bg-[#081524]">
                 <div>
                   <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-sky-300">
-                    STAGE 7 OF 7 · PHYSICAL SPEAKERS & TRACEABLE HARDWARE PATCHBAY
+                    STAGE 6 OF 6 · PHYSICAL SPEAKERS &amp; TRACEABLE HARDWARE PATCHBAY
                   </div>
                   <h2 className="font-mono text-base font-black text-white">
                     Wire Each Independent Output Rail Directly to Physical Speakers & PCIe Jacks

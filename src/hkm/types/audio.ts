@@ -12,7 +12,6 @@ export type OperatingMode = 'simple' | 'professional';
 
 export type ModuleId =
   | 'flow'
-  | 'input'
   | 'mixing'
   | 'dsp'
   | 'eq'

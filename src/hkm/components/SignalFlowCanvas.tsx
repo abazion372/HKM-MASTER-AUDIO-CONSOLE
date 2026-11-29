@@ -168,14 +168,14 @@ export const SignalFlowCanvas: React.FC<SignalFlowCanvasProps> = ({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
         {/* LEFT BLOCK (Cols 1-5): Stage 1 Input -> Stage 2 Mixing Console -> Stage 3 Main DSP */}
         <div className="xl:col-span-5 grid grid-cols-1 md:grid-cols-3 gap-2.5 items-stretch">
-          {/* STAGE 1: AUDIO INPUTS */}
+          {/* AUDIO INPUTS (opens unified Stage 1 Mixing & Inputs) */}
           <div className="rounded-xl border border-sky-500/35 bg-[#091120] p-2.5 flex flex-col justify-between gap-2">
             <button
               type="button"
-              onClick={() => onJumpToStage('input')}
+              onClick={() => onJumpToStage('mixing')}
               className="w-full py-1.5 px-2 rounded-lg bg-gradient-to-r from-blue-600 to-sky-600 hover:from-blue-500 hover:to-sky-500 text-white font-mono text-[10.5px] font-black uppercase tracking-wider cursor-pointer text-center"
             >
-              1 · Audio Inputs
+              Audio Inputs
             </button>
             <div className="space-y-1.5 flex-1 flex flex-col justify-center">
               {inputGroups.map((grp) => {
@@ -188,7 +188,7 @@ export const SignalFlowCanvas: React.FC<SignalFlowCanvasProps> = ({
                   <button
                     key={grp.key}
                     type="button"
-                    onClick={() => onJumpToStage('input')}
+                    onClick={() => onJumpToStage('mixing')}
                     className="w-full flex items-center justify-between gap-1.5 p-2 rounded-lg border border-slate-800 bg-[#0D182C] hover:border-sky-400/60 hover:bg-[#11223E] transition-colors cursor-pointer text-left"
                   >
                     <div className="flex items-center gap-2 min-w-0">
@@ -227,7 +227,7 @@ export const SignalFlowCanvas: React.FC<SignalFlowCanvasProps> = ({
             className="rounded-xl border border-cyan-500/35 bg-[#091120] hover:border-cyan-400 hover:bg-[#0D192E] p-2.5 flex flex-col justify-between gap-2 transition-all cursor-pointer text-left group"
           >
             <div className="w-full py-1.5 px-2 rounded-lg bg-gradient-to-r from-cyan-600 to-blue-600 text-white font-mono text-[10.5px] font-black uppercase tracking-wider text-center">
-              2 · Mixing Console
+              1 · Mixing Console
             </div>
 
             {/* Hardware Mixer Faceplate Mini-Graphic */}
@@ -290,7 +290,7 @@ export const SignalFlowCanvas: React.FC<SignalFlowCanvasProps> = ({
             className="rounded-xl border border-indigo-500/35 bg-[#091120] hover:border-indigo-400 hover:bg-[#0F1730] p-2.5 flex flex-col justify-between gap-2 transition-all cursor-pointer text-left group"
           >
             <div className="w-full py-1.5 px-2 rounded-lg bg-gradient-to-r from-indigo-600 to-blue-600 text-white font-mono text-[10.5px] font-black uppercase tracking-wider text-center">
-              3 · Main DSP
+              2 · Main DSP
             </div>
 
             {/* 2U Hardware DSP Rack Unit */}
@@ -361,16 +361,16 @@ export const SignalFlowCanvas: React.FC<SignalFlowCanvasProps> = ({
               Output Bus
             </div>
             <div className="col-span-3 py-1 rounded bg-emerald-950/60 border border-emerald-500/50 text-emerald-200">
-              4 · EQ (Parametric)
+              3 · 20-Band EQ
             </div>
             <div className="col-span-2 py-1 rounded bg-amber-950/60 border border-amber-500/50 text-amber-200">
-              5 · Crossover
+              4 · Crossover
             </div>
             <div className="col-span-3 py-1 rounded bg-violet-950/60 border border-violet-500/50 text-violet-200">
-              6 · Amplifier
+              5 · Amplifier
             </div>
             <div className="col-span-2 py-1 rounded bg-sky-950/60 border border-sky-500/50 text-sky-200">
-              7 · Speaker
+              6 · Speaker
             </div>
           </div>
 
@@ -438,7 +438,7 @@ export const SignalFlowCanvas: React.FC<SignalFlowCanvasProps> = ({
                     <div className="min-w-0 flex-1 font-mono">
                       <div className="flex items-center gap-1 text-[9.5px] font-bold text-emerald-300">
                         <Activity className="w-3 h-3 shrink-0" />
-                        <span>{z.eqEnabled ? '5-BAND PEQ' : 'EQ BYPASS'}</span>
+                        <span>{z.eqEnabled ? '20-BAND PEQ' : 'EQ BYPASS'}</span>
                       </div>
                       <div className="text-[8.5px] text-slate-400 truncate">
                         {eqActiveCount > 0 ? `${eqActiveCount} active cuts/boosts` : 'Flat response'}

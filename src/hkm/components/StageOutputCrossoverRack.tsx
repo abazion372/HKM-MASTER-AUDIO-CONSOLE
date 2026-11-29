@@ -115,7 +115,7 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
           <GitBranch className="w-5 h-5 text-amber-400" />
           <div>
             <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-amber-300">
-              STAGE 5 OF 7 · INDEPENDENT CROSSOVER (HPF / LPF) PER OUTPUT
+              STAGE 4 OF 6 · INDEPENDENT CROSSOVER (HPF / LPF) PER OUTPUT
             </div>
             <h2 className="font-mono text-base font-black text-white">
               {activeZone.name} — High-Pass & Low-Pass Acoustic Band Splitting
@@ -136,7 +136,7 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
             onClick={onNextStage}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-bold cursor-pointer"
           >
-            Stage 6: Power Amplifiers
+            Stage 5: Power Amplifiers
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
