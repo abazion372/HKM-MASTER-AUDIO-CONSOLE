@@ -79,32 +79,45 @@ export class SourceCaptureManager {
   }
 
   private async openHardwareMicStream(targetDevId: string): Promise<MediaStream> {
-    const baseConstraints: MediaTrackConstraints = {
+    const rawConstraints: MediaTrackConstraints = {
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
+    };
+    const proConstraints: MediaTrackConstraints = {
+      ...rawConstraints,
       channelCount: { ideal: 2 },
       sampleRate: { ideal: 48000 },
     };
 
     if (!targetDevId || targetDevId === 'default') {
-      return navigator.mediaDevices.getUserMedia({ audio: baseConstraints });
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: proConstraints });
+      } catch {
+        return navigator.mediaDevices.getUserMedia({ audio: true });
+      }
     }
 
     try {
       return await navigator.mediaDevices.getUserMedia({
         audio: {
-          ...baseConstraints,
+          ...proConstraints,
           deviceId: { exact: targetDevId },
         },
       });
-    } catch (err) {
-      const errName = err instanceof Error ? err.name : '';
-      if (errName === 'OverconstrainedError' || errName === 'NotFoundError') {
-        // Retry clean OS default microphone when a persisted deviceId rotated across sessions
-        return navigator.mediaDevices.getUserMedia({ audio: baseConstraints });
+    } catch {
+      // Retry with relaxed constraints (mono mics / virtual cables / rotated Windows WASAPI rates)
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: {
+            ...rawConstraints,
+            deviceId: { ideal: targetDevId },
+          },
+        });
+      } catch {
+        // Final clean fallback to OS default capture device so the console is never stuck silent
+        return navigator.mediaDevices.getUserMedia({ audio: true });
       }
-      throw err;
     }
   }
 
@@ -188,6 +201,10 @@ export class SourceCaptureManager {
     stripBank: ChannelStripBank
   ): Promise<void> {
     if (!ctx || !isRunning || sourceMode !== 'live-mic' || epoch !== this.captureEpoch) return;
+
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
 
     stripBank.ensureStrips(Math.max(8, channels.length));
     stripBank.applyChannels(channels, sourceMode);

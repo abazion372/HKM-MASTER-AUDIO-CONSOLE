@@ -9,6 +9,7 @@ import {
   Mic,
   MoreHorizontal,
   Plus,
+  Power,
   RefreshCw,
   Sliders,
   Trash2,
@@ -24,6 +25,7 @@ import type {
   SignalTelemetry,
 } from '../types/audio.ts';
 import { countEngagedFx } from '../audio/fx/fxDefinition.ts';
+import { liveAudioEngine, type FastMeterSnapshot } from '../audio/liveAudioEngine.ts';
 import { ChannelFxRackPanel } from './ChannelFxRack.tsx';
 import { RotaryKnob, SegmentedLedMeter } from './StudioControls.tsx';
 
@@ -34,6 +36,8 @@ export interface StageMixingConsoleProps {
   selectedChannelId: string;
   onSelectChannel: (id: string) => void;
   onChangeAudioSource: (source: AudioSourceSimulation) => void;
+  onToggleEngine?: () => void;
+  onEnsureEngineStarted?: (overrideChannels?: InputChannel[]) => void;
   onUpdateChannel: (id: string, patch: Partial<InputChannel>) => void;
   onUpdateChannelFx: (
     channelId: string,
@@ -176,6 +180,8 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   selectedChannelId,
   onSelectChannel,
   onChangeAudioSource,
+  onToggleEngine,
+  onEnsureEngineStarted,
   onUpdateChannel,
   onUpdateChannelFx,
   onAddChannel,
@@ -189,6 +195,21 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
 }) => {
   const [showBindInactivePopover, setShowBindInactivePopover] = useState(false);
   const [editingName, setEditingName] = useState(false);
+  const [fastMeters, setFastMeters] = useState<FastMeterSnapshot | null>(null);
+
+  // Smooth ~16Hz live hardware meter polling (reads pre-fader input strips + master bus directly)
+  useEffect(() => {
+    if (!engineRunning) return;
+    let active = true;
+    const id = window.setInterval(() => {
+      if (!active || document.hidden) return;
+      setFastMeters(liveAudioEngine.sampleFastLevels());
+    }, 60);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [engineRunning]);
 
   const availableDeviceIds = useMemo(
     () => new Set(inputDevices.map((d) => d.deviceId).filter(Boolean)),
@@ -255,13 +276,32 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
 
   if (!activeChannel) return null;
 
-  const chLvl = channelLevels[activeChannel.index - 1];
-  const chRms = engineRunning && chLvl && Number.isFinite(chLvl.rmsDb) ? chLvl.rmsDb : -96;
-  const chPeak = engineRunning && chLvl && Number.isFinite(chLvl.peakDb) ? chLvl.peakDb : -96;
-  const chMeterPct =
-    engineRunning && !activeChannel.mute
-      ? Math.max(0, Math.min(100, ((chRms + 60) / 60) * 100))
-      : 0;
+  const activeChannelArrayIndex = channels.findIndex((c) => c.id === activeChannel.id);
+  const fastRms =
+    engineRunning && fastMeters && activeChannelArrayIndex >= 0
+      ? fastMeters.channelRmsDb[activeChannelArrayIndex]
+      : undefined;
+  const fastPeak =
+    engineRunning && fastMeters && activeChannelArrayIndex >= 0
+      ? fastMeters.channelPeakDb[activeChannelArrayIndex]
+      : undefined;
+  const chLvl = activeChannelArrayIndex >= 0 ? channelLevels[activeChannelArrayIndex] : undefined;
+  const chRms =
+    engineRunning && typeof fastRms === 'number' && Number.isFinite(fastRms)
+      ? fastRms
+      : engineRunning && chLvl && Number.isFinite(chLvl.rmsDb)
+        ? chLvl.rmsDb
+        : -96;
+  const chPeak =
+    engineRunning && typeof fastPeak === 'number' && Number.isFinite(fastPeak)
+      ? fastPeak
+      : engineRunning && chLvl && Number.isFinite(chLvl.peakDb)
+        ? chLvl.peakDb
+        : -96;
+  // Pre-fader / pre-mute live input meter — ALWAYS shows incoming audio even while channel is muted!
+  const chMeterPct = engineRunning
+    ? Math.max(0, Math.min(100, ((chRms + 60) / 60) * 100))
+    : 0;
 
   const faderDb =
     typeof activeChannel.faderDb === 'number' && Number.isFinite(activeChannel.faderDb)
@@ -280,10 +320,30 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   const cat = inferCategory(activeChannel);
   const CatIcon = CATEGORY_META[cat].icon;
 
-  const postL = Number.isFinite(telemetry.postLRmsDb) ? telemetry.postLRmsDb : -96;
-  const postR = Number.isFinite(telemetry.postRRmsDb) ? telemetry.postRRmsDb : -96;
-  const postPeakL = Number.isFinite(telemetry.postLPeakDb) ? telemetry.postLPeakDb : -96;
-  const postPeakR = Number.isFinite(telemetry.postRPeakDb) ? telemetry.postRPeakDb : -96;
+  const postL =
+    engineRunning && fastMeters && Number.isFinite(fastMeters.postLRmsDb)
+      ? fastMeters.postLRmsDb
+      : Number.isFinite(telemetry.postLRmsDb)
+        ? telemetry.postLRmsDb
+        : -96;
+  const postR =
+    engineRunning && fastMeters && Number.isFinite(fastMeters.postRRmsDb)
+      ? fastMeters.postRRmsDb
+      : Number.isFinite(telemetry.postRRmsDb)
+        ? telemetry.postRRmsDb
+        : -96;
+  const postPeakL =
+    engineRunning && fastMeters && Number.isFinite(fastMeters.postLPeakDb)
+      ? fastMeters.postLPeakDb
+      : Number.isFinite(telemetry.postLPeakDb)
+        ? telemetry.postLPeakDb
+        : -96;
+  const postPeakR =
+    engineRunning && fastMeters && Number.isFinite(fastMeters.postRPeakDb)
+      ? fastMeters.postRPeakDb
+      : Number.isFinite(telemetry.postRPeakDb)
+        ? telemetry.postRPeakDb
+        : -96;
   const masterMeterPct = engineRunning
     ? Math.max(0, Math.min(100, ((Math.max(postL, postR) + 60) / 60) * 100))
     : 0;
@@ -325,8 +385,17 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
 
           {activeChannels.map((ch) => {
             const isSelected = ch.id === activeChannel.id;
-            const lvl = channelLevels[ch.index - 1];
-            const hasSignal = engineRunning && lvl && Number.isFinite(lvl.rmsDb) && lvl.rmsDb > -55;
+            const arrIdx = channels.findIndex((c) => c.id === ch.id);
+            const fRms =
+              engineRunning && fastMeters && arrIdx >= 0 ? fastMeters.channelRmsDb[arrIdx] : undefined;
+            const lvl = arrIdx >= 0 ? channelLevels[arrIdx] : undefined;
+            const liveDb =
+              typeof fRms === 'number' && Number.isFinite(fRms)
+                ? fRms
+                : lvl && Number.isFinite(lvl.rmsDb)
+                  ? lvl.rmsDb
+                  : -96;
+            const hasSignal = engineRunning && liveDb > -55;
             const fxCount = ch.fxRack ? countEngagedFx(ch.fxRack) : 0;
             const tabCat = CATEGORY_META[inferCategory(ch)].short;
 
@@ -394,8 +463,23 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
           )}
         </div>
 
-        {/* Right Controls: Capture Mode, Scan, Clear Solos, Stage 2 Next */}
+        {/* Right Controls: Engine Start/Live, Capture Mode, Scan, Clear Solos, Stage 2 Next */}
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] shrink-0">
+          {onToggleEngine && (
+            <button
+              type="button"
+              onClick={onToggleEngine}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg border font-black cursor-pointer transition-all ${
+                engineRunning
+                  ? 'bg-emerald-600/25 border-emerald-400 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.35)]'
+                  : 'bg-amber-500 border-amber-300 text-slate-950 animate-pulse'
+              }`}
+              title={engineRunning ? 'Audio Engine Live — click to stop' : 'Click to start audio capture on all active inputs'}
+            >
+              <Power className="w-3 h-3" />
+              {engineRunning ? 'LIVE' : 'START AUDIO'}
+            </button>
+          )}
           <div className="flex items-center rounded-lg border border-slate-700 bg-[#050910] p-0.5">
             {(
               [
@@ -408,7 +492,9 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                 key={src.id}
                 type="button"
                 disabled={locked}
-                onClick={() => onChangeAudioSource(src.id)}
+                onClick={() => {
+                  onChangeAudioSource(src.id);
+                }}
                 className={`px-2 py-0.5 rounded font-bold cursor-pointer disabled:opacity-40 ${
                   audioSource === src.id
                     ? 'bg-sky-600 text-white'
@@ -624,21 +710,21 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
           <div className="shrink-0 rounded-lg border border-[#1A437A]/80 bg-[#040E1D] px-2 py-1 flex items-center justify-between font-mono text-[8.5px]">
             <span className="text-sky-300/80 font-bold">
               PAN{' '}
-              {Math.abs(pan) < 0.05
+              {Math.abs(pan) < 3
                 ? 'C'
                 : pan < 0
-                  ? `L${Math.round(-pan * 100)}`
-                  : `R${Math.round(pan * 100)}`}
+                  ? `L${Math.round(-pan)}`
+                  : `R${Math.round(pan)}`}
             </span>
             <div className="flex items-center gap-1">
               <span
                 className={`w-4 h-1.5 rounded-full ${
-                  pan <= 0.15 ? 'bg-[#22c55e] shadow-[0_0_6px_#22c55e]' : 'bg-emerald-950'
+                  pan <= 15 ? 'bg-[#22c55e] shadow-[0_0_6px_#22c55e]' : 'bg-emerald-950'
                 }`}
               />
               <span
                 className={`w-4 h-1.5 rounded-full ${
-                  pan >= -0.15 ? 'bg-[#22c55e] shadow-[0_0_6px_#22c55e]' : 'bg-emerald-950'
+                  pan >= -15 ? 'bg-[#22c55e] shadow-[0_0_6px_#22c55e]' : 'bg-emerald-950'
                 }`}
               />
             </div>
@@ -646,25 +732,40 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
 
           {/* HERO FULL-HEIGHT PRECISION LONG-THROW FADER + PARALLEL NEON-GREEN METER WELL */}
           <div className="flex-1 min-h-0 rounded-xl border border-[#1A437A] bg-[#030C18] shadow-[inset_0_3px_10px_rgba(0,0,0,0.85)] px-2 py-2 flex gap-2 overflow-hidden">
-            {/* Left Half: Recessed Neon-Green Tube Meter + Segmented LED Ladder */}
+            {/* Left Half: Recessed Neon-Green Tube Meter + Segmented LED Ladder (Pre-Fader Live Input!) */}
             <div className="w-[62px] shrink-0 h-full flex flex-col items-center justify-between gap-1 border-r border-[#122C50] pr-1.5">
-              <div className="font-mono text-xs font-black tabular-nums leading-none text-white">
-                {engineRunning && !activeChannel.mute ? Math.round(chRms) : '—'}
-                <span className="text-[7.5px] text-slate-400">dB</span>
+              <div
+                className={`font-mono text-xs font-black tabular-nums leading-none ${
+                  activeChannel.mute ? 'text-amber-300' : 'text-white'
+                }`}
+                title={
+                  activeChannel.mute
+                    ? 'Live pre-fader input level (channel is currently MUTED to Master Bus)'
+                    : 'Live pre-fader input level'
+                }
+              >
+                {engineRunning ? (chRms <= -95 ? '-∞' : Math.round(chRms)) : 'OFF'}
+                {engineRunning && chRms > -95 && <span className="text-[7.5px] text-slate-400">dB</span>}
               </div>
 
               <div className="flex-1 min-h-0 w-full flex items-stretch justify-center gap-2 py-1">
-                {/* Glowing Solid Neon-Green Tube Bar */}
+                {/* Glowing Solid Neon-Green Tube Bar (amber-tinted when muted so pre-fader input stays visible) */}
                 <div className="relative h-full w-3.5 rounded-full bg-[#061C12] border border-emerald-900/80 overflow-hidden shadow-[inset_0_2px_6px_rgba(0,0,0,0.9)]">
                   <div
                     className="absolute bottom-0 left-0 right-0 rounded-full transition-all duration-75"
                     style={{
                       height: `${chMeterPct}%`,
-                      background:
-                        chMeterPct > 88
+                      background: activeChannel.mute
+                        ? 'linear-gradient(to top, #b45309, #f59e0b)'
+                        : chMeterPct > 88
                           ? 'linear-gradient(to top, #22c55e, #4ade80 65%, #facc15 85%, #ef4444)'
                           : 'linear-gradient(to top, #16a34a, #39ff14)',
-                      boxShadow: chMeterPct > 2 ? '0 0 12px rgba(57, 255, 20, 0.75)' : 'none',
+                      boxShadow:
+                        chMeterPct > 2
+                          ? activeChannel.mute
+                            ? '0 0 8px rgba(245, 158, 11, 0.55)'
+                            : '0 0 12px rgba(57, 255, 20, 0.75)'
+                          : 'none',
                     }}
                   />
                 </div>
@@ -673,7 +774,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                   <SegmentedLedMeter
                     levelDb={chRms}
                     peakDb={chPeak}
-                    muted={activeChannel.mute || !engineRunning}
+                    muted={!engineRunning}
                     height={210}
                     segments={22}
                   />
@@ -832,10 +933,17 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
               onChange={(e) => {
                 const devId = e.target.value;
                 const dev = inputDevices.find((d) => d.deviceId === devId);
-                onUpdateChannel(activeChannel.id, {
+                const patch: Partial<InputChannel> = {
                   hardwareInputId: devId || undefined,
                   hardwareInputLabel: dev?.label || (devId ? devId : undefined),
-                });
+                };
+                onUpdateChannel(activeChannel.id, patch);
+                if (devId && !engineRunning && onEnsureEngineStarted) {
+                  const nextChannels = channels.map((c) =>
+                    c.id === activeChannel.id ? { ...c, ...patch } : c
+                  );
+                  onEnsureEngineStarted(nextChannels);
+                }
               }}
               className="w-full bg-[#040D1C] border border-sky-500/35 rounded-md px-2 py-1 font-mono text-[9.5px] font-bold text-sky-200 focus:outline-none focus:border-sky-300 cursor-pointer"
             >
@@ -885,19 +993,19 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
               <RotaryKnob
                 label="PAN"
                 value={pan}
-                min={-1}
-                max={1}
-                step={0.05}
+                min={-100}
+                max={100}
+                step={5}
                 defaultValue={0}
                 size={42}
                 accent="emerald"
                 disabled={locked}
                 formatValue={(v) =>
-                  Math.abs(v) < 0.05
+                  Math.abs(v) < 3
                     ? 'C'
                     : v < 0
-                      ? `L${Math.round(-v * 100)}`
-                      : `R${Math.round(v * 100)}`
+                      ? `L${Math.round(-v)}`
+                      : `R${Math.round(v)}`
                 }
                 onChange={(next) => onUpdateChannel(activeChannel.id, { pan: next })}
               />

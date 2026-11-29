@@ -1056,7 +1056,11 @@ export default function App() {
               audioSource={audio.audioSource}
               selectedChannelId={selectedChannel?.id ?? 'ch-1'}
               onSelectChannel={setSelectedChannelId}
-              onChangeAudioSource={audio.handleSourceChange}
+              onChangeAudioSource={(src) => void audio.handleSourceChange(src, true)}
+              onToggleEngine={() => void audio.handleToggleEngine()}
+              onEnsureEngineStarted={(overrideChannels) =>
+                void audio.ensureEngineStarted(overrideChannels)
+              }
               onUpdateChannel={guardedUpdateChannel}
               onUpdateChannelFx={guardedUpdateChannelFx}
               onAddChannel={guardedAddChannel}

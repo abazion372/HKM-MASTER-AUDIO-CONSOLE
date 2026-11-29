@@ -292,9 +292,13 @@ export function useAudioEngine({
       const snap = liveAudioEngine.sampleTelemetry({ includeSpectrum: needsSpectrumState });
       const execMs = performance.now() - tStart;
 
+      const anyChannelActive = snap.telemetry.channelLevels.some(
+        (c) => Number.isFinite(c.rmsDb) && c.rmsDb > -95
+      );
       const isSilentNow =
         snap.telemetry.preRmsDb <= -95 &&
         snap.telemetry.postRmsDb <= -95 &&
+        !anyChannelActive &&
         !snap.telemetry.feedbackRisk.detected &&
         !snap.telemetry.humRisk.detected &&
         !snap.telemetry.qualityGateEngaged;
@@ -480,36 +484,41 @@ export function useAudioEngine({
     }
   }, []);
 
-  const handleSourceChange = useCallback(async (nextSrc: AudioSourceSimulation) => {
-    setAudioSource(nextSrc);
-    seenAutoIssuesRef.current.clear();
-    setAudioError(null);
-    if (engineRunningRef.current) {
-      onPrepareBridgeStripRef.current?.(nextSrc);
-      const currentChannels = prepareChannelsForSource(channelsRef.current, nextSrc);
-      const currentDsp = dspRef.current;
-      try {
-        await liveAudioEngine.start(nextSrc, currentDsp, currentChannels);
-        liveAudioEngine.applyChannels(currentChannels);
-        lastSyncedBindingsRef.current =
-          nextSrc === 'live-mic'
-            ? currentChannels.map((c) => `${c.id}:${c.hardwareInputId ?? ''}`).join('|')
-            : null;
-        logAuditRef.current('Switched Audio Source', `Input switched to ${nextSrc}`, 'operator');
-      } catch (err) {
-        liveAudioEngine.stop();
-        lastSyncedBindingsRef.current = null;
-        setEngineRunning(false);
-        setTelemetry({
-          ...INITIAL_TELEMETRY,
-          source: nextSrc,
-          sampleRate: liveAudioEngine.getSampleRate(),
-        });
-        setSpectrum(INITIAL_SPECTRUM);
-        setAudioError(err instanceof Error ? err.message : 'Failed to switch audio source.');
+  const handleSourceChange = useCallback(
+    async (nextSrc: AudioSourceSimulation, autoStart = false) => {
+      audioSourceRef.current = nextSrc;
+      setAudioSource(nextSrc);
+      seenAutoIssuesRef.current.clear();
+      setAudioError(null);
+      if (engineRunningRef.current || autoStart) {
+        onPrepareBridgeStripRef.current?.(nextSrc);
+        const currentChannels = prepareChannelsForSource(channelsRef.current, nextSrc);
+        const currentDsp = dspRef.current;
+        try {
+          await liveAudioEngine.start(nextSrc, currentDsp, currentChannels);
+          liveAudioEngine.applyChannels(currentChannels);
+          lastSyncedBindingsRef.current =
+            nextSrc === 'live-mic'
+              ? currentChannels.map((c) => `${c.id}:${c.hardwareInputId ?? ''}`).join('|')
+              : null;
+          setEngineRunning(true);
+          logAuditRef.current('Switched Audio Source', `Input switched to ${nextSrc}`, 'operator');
+        } catch (err) {
+          liveAudioEngine.stop();
+          lastSyncedBindingsRef.current = null;
+          setEngineRunning(false);
+          setTelemetry({
+            ...INITIAL_TELEMETRY,
+            source: nextSrc,
+            sampleRate: liveAudioEngine.getSampleRate(),
+          });
+          setSpectrum(INITIAL_SPECTRUM);
+          setAudioError(err instanceof Error ? err.message : 'Failed to switch audio source.');
+        }
       }
-    }
-  }, []);
+    },
+    []
+  );
 
   const setDesktopCaptureMethod = useCallback(
     async (method: SystemAudioCaptureMethod, autoStartOrRestart = false) => {
