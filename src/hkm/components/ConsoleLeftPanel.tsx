@@ -82,7 +82,8 @@ interface ConsoleLeftPanelProps {
   onToggleSimulatedSurroundCard?: () => void;
 }
 
-const fmtDb = (v: number) => (v <= -60 ? '−∞' : v.toFixed(1));
+const fmtDb = (v: number | null | undefined) =>
+  typeof v !== 'number' || !Number.isFinite(v) || v <= -60 ? '−∞' : v.toFixed(1);
 
 export const ConsoleLeftPanel: React.FC<ConsoleLeftPanelProps> = ({
   inputDevices = [],
@@ -755,7 +756,7 @@ export const ConsoleLeftPanel: React.FC<ConsoleLeftPanelProps> = ({
                         {/* preamp gain position knob (machined display) + mix-bus LED column */}
                         <div
                           className="flex flex-col items-center justify-center gap-1.5 shrink-0"
-                          title={`CH${ch.index} ${mSpec.shortLabel} preamp ${mSpec.formatGain(ch.gainDb)} dB · fader ${ch.faderDb > 0 ? '+' : ''}${ch.faderDb.toFixed(1)} dB · mix bus: PA ${paOn ? 'ON' : 'off'} · STREAM ${stOn ? 'ON' : 'off'} · SUB ${sbOn ? 'ON' : 'off'} — adjust in the central INPUT CONDITIONING card`}
+                          title={`CH${ch.index} ${mSpec.shortLabel} preamp ${mSpec.formatGain(ch.gainDb ?? 0)} dB · fader ${(ch.faderDb ?? 0) > 0 ? '+' : ''}${(typeof ch.faderDb === 'number' && Number.isFinite(ch.faderDb) ? ch.faderDb : 0).toFixed(1)} dB · mix bus: PA ${paOn ? 'ON' : 'off'} · STREAM ${stOn ? 'ON' : 'off'} · SUB ${sbOn ? 'ON' : 'off'} — adjust in the central INPUT CONDITIONING card`}
                         >
                           <div
                             aria-hidden="true"
@@ -1586,7 +1587,7 @@ export const ConsoleLeftPanel: React.FC<ConsoleLeftPanelProps> = ({
                         <div className="flex justify-between text-[8px] font-mono text-slate-400">
                           <span>BUS LEVEL</span>
                           <span className="text-emerald-400 font-bold tabular-nums">
-                            {engineRunning ? `${fastPostDb.toFixed(1)} dBFS` : 'IDLE'}
+                            {engineRunning ? `${(typeof fastPostDb === 'number' && Number.isFinite(fastPostDb) ? fastPostDb : -96).toFixed(1)} dBFS` : 'IDLE'}
                           </span>
                         </div>
                         <div className="h-1.5 w-full rounded-full bg-[#090D12] border border-[#2C394A] overflow-hidden">
