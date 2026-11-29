@@ -10,10 +10,9 @@ import type {
   SpeakerZone,
   HardwareDevice,
 } from '../types/audio.ts';
-import { ConsolePushButton, RotaryKnob } from './StudioControls.tsx';
+import { ConsolePushButton, RotaryKnob, SegmentedLedMeter } from './StudioControls.tsx';
 import { StereoGraphicEqModule } from './StereoGraphicEqModule.tsx';
 import { ActiveCrossoverModule } from './ActiveCrossoverModule.tsx';
-import { LiveMixConsoleSurface } from './LiveMixConsoleSurface.tsx';
 import {
   INSTRUMENT_RIG_CHECKLIST,
   INPUT_MODES,
@@ -23,7 +22,7 @@ import {
 } from '../utils/inputMode.ts';
 
 export type ConsoleProcessingPhase =
-  | 'live-mix'
+  | 'phase-0-live-mix'
   | 'phase-1-stage'
   | 'phase-2-filters'
   | 'phase-3-peq'
@@ -59,12 +58,6 @@ interface ConsoleInstrumentDeckProps {
   onSelectStreamOutputDevice?: (deviceId: string) => void;
   onUpdateZone?: (id: string, patch: Partial<SpeakerZone>) => void;
   onScanAudioDevices?: (requestPermission?: boolean) => Promise<{ inputs: MediaDeviceInfo[]; outputs: MediaDeviceInfo[] }>;
-  onSelectChannel?: (id: string) => void;
-  onAddChannel?: (name?: string, role?: string) => void;
-  onClearAllSolos?: () => void;
-  onClearAllMutes?: () => void;
-  onSaveScene?: () => void;
-  onToggleLock?: () => void;
 }
 
 const PEQ_BAND_STYLES = [
@@ -126,15 +119,8 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
   locked = false,
   audioSource,
   onAddEqBand,
-  onUpdateZone,
-  onSelectChannel,
-  onAddChannel,
-  onClearAllSolos,
-  onClearAllMutes,
-  onSaveScene,
-  onToggleLock,
 }) => {
-  const [selectedPhase, setSelectedPhase] = useState<ConsoleProcessingPhase>(initialPhase ?? 'live-mix');
+  const [selectedPhase, setSelectedPhase] = useState<ConsoleProcessingPhase>(initialPhase ?? 'phase-3-peq');
 
   useEffect(() => {
     if (initialPhase) {
@@ -262,14 +248,14 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
     enabled: boolean;
   }[] = [
     {
-      id: 'live-mix',
-      step: 'MIX',
+      id: 'phase-0-live-mix',
+      step: '0',
       label: 'LIVE MIX',
-      fullTitle: '8/16-Channel Pure Hardware Live Console Surface',
-      readout: `${channels.length} CH`,
-      activeClass: 'bg-sky-500/25 border-2 border-sky-400 text-sky-200 shadow-[0_0_12px_rgba(56,189,248,0.5)] font-extrabold',
-      ledClass: 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]',
-      topBarClass: 'bg-sky-400',
+      fullTitle: 'Phase 0 · 8-Channel Live Console Surface, Routing & Processing Matrix',
+      readout: `${channels.filter((c) => !c.mute).length}/${channels.length} CH`,
+      activeClass: 'bg-teal-500/25 border-2 border-teal-400 text-teal-200 shadow-[0_0_12px_rgba(45,212,191,0.5)] font-extrabold',
+      ledClass: telemetry.isRunning ? 'bg-teal-400 shadow-[0_0_6px_rgba(45,212,191,0.8)]' : 'bg-slate-600',
+      topBarClass: 'bg-teal-400',
       enabled: true,
     },
     {
@@ -549,29 +535,202 @@ export const ConsoleInstrumentDeck: React.FC<ConsoleInstrumentDeckProps> = ({
       <div className={`flex-1 min-h-0 overflow-hidden flex flex-row ${locked ? 'opacity-90' : ''}`}>
         {/* Focused Hardware Processing Deck */}
         <div className="flex-1 min-w-0 min-h-0 overflow-hidden p-1.5 bg-[#0A0E13] flex flex-col">
-        {/* LIVE MIX: 8/16-CHANNEL PURE HARDWARE CONSOLE SURFACE */}
-        {selectedPhase === 'live-mix' && (
-          <LiveMixConsoleSurface
-            channels={channels}
-            selectedChannelId={selectedChannel.id}
-            onSelectChannel={onSelectChannel}
-            onUpdateChannel={onUpdateChannel}
-            onAddChannel={onAddChannel}
-            dsp={dsp}
-            telemetry={telemetry}
-            zones={zones}
-            onUpdateZone={onUpdateZone}
-            emergencyMuted={emergencyMuted}
-            locked={locked}
-            onClearAllSolos={onClearAllSolos}
-            onClearAllMutes={onClearAllMutes}
-            onSaveScene={onSaveScene}
-            onToggleLock={onToggleLock}
-            onOpenProcessorPhase={(chId, phase) => {
-              onSelectChannel?.(chId);
-              setSelectedPhase(phase);
-            }}
-          />
+        {/* PHASE 0: PURE 8-CHANNEL LIVE MIXER SURFACE + 3-BAY CONSOLE MATRIX */}
+        {selectedPhase === 'phase-0-live-mix' && (
+          <div className="h-full min-h-0 flex flex-col justify-between gap-2">
+            {/* 8-Channel Vertical Console Strip Bank */}
+            <div className="flex-1 min-h-0 grid grid-cols-4 xl:grid-cols-8 gap-1.5 overflow-x-auto">
+              {channels.slice(0, 8).map((ch, idx) => {
+                const liveCh = telemetry.isRunning ? telemetry.channelLevels?.[idx] : undefined;
+                const liveRms = liveCh && !ch.mute ? liveCh.rmsDb : -96;
+                const livePeak = liveCh && !ch.mute ? liveCh.peakDb : -96;
+                const isSel = ch.id === selectedChannel.id;
+                const faderPct = Math.max(0, Math.min(100, ((ch.faderDb + 48) / 58) * 100));
+                return (
+                  <div
+                    key={ch.id}
+                    className={`rounded-md border p-1.5 flex flex-col justify-between gap-1.5 font-mono transition ${
+                      isSel
+                        ? 'border-teal-400/80 bg-gradient-to-b from-[#132229] to-[#0A1016] shadow-[0_0_12px_rgba(45,212,191,0.2)]'
+                        : 'border-slate-800 bg-gradient-to-b from-[#131924] to-[#090C12]'
+                    }`}
+                  >
+                    {/* Scribble Strip */}
+                    <div className="hw-lcd rounded px-1.5 py-1 border border-slate-800/90 text-center">
+                      <div className="flex items-center justify-between text-[8.5px]">
+                        <span className="font-bold text-teal-400">CH{ch.index}</span>
+                        <span
+                          className="hw-lamp"
+                          data-on={ch.mute ? 'red' : liveCh ? 'green' : undefined}
+                          style={{ width: 5, height: 5 }}
+                          aria-hidden="true"
+                        />
+                      </div>
+                      <div className="text-[10px] font-bold text-white truncate">{ch.name}</div>
+                    </div>
+
+                    {/* Dual Rotary Knobs: GAIN + PAN */}
+                    <div className="grid grid-cols-2 gap-1 place-items-center">
+                      <RotaryKnob
+                        label="GAIN"
+                        value={ch.gainDb}
+                        min={-12}
+                        max={54}
+                        step={1}
+                        unit="dB"
+                        size={32}
+                        accent="sky"
+                        disabled={locked}
+                        onChange={(v) => onUpdateChannel(ch.id, { gainDb: v })}
+                      />
+                      <RotaryKnob
+                        label="PAN"
+                        value={ch.pan}
+                        min={-100}
+                        max={100}
+                        step={5}
+                        size={32}
+                        accent="amber"
+                        disabled={locked}
+                        formatValue={(v) => (v === 0 ? 'C' : v < 0 ? `L${Math.abs(v)}` : `R${v}`)}
+                        onChange={(v) => onUpdateChannel(ch.id, { pan: v })}
+                      />
+                    </div>
+
+                    {/* Tactile MUTE / SOLO Keys */}
+                    <div className="grid grid-cols-2 gap-1">
+                      <ConsolePushButton
+                        label="MUTE"
+                        active={ch.mute}
+                        tone="red"
+                        disabled={locked}
+                        onClick={() => onUpdateChannel(ch.id, { mute: !ch.mute })}
+                      />
+                      <ConsolePushButton
+                        label="SOLO"
+                        active={ch.solo}
+                        tone="emerald"
+                        disabled={locked}
+                        onClick={() => onUpdateChannel(ch.id, { solo: !ch.solo })}
+                      />
+                    </div>
+
+                    {/* Twin Meter + Milled Vertical Fader */}
+                    <div className="flex-1 min-h-0 flex items-center justify-around gap-1 py-1 px-1 rounded bg-[#05080D] border border-slate-800/80">
+                      <SegmentedLedMeter
+                        levelDb={liveRms}
+                        peakDb={livePeak}
+                        muted={ch.mute || !telemetry.isRunning}
+                        height={88}
+                        segments={12}
+                      />
+                      <div className="relative h-[88px] w-7 flex items-center justify-center">
+                        <div className="hw-fader-slot h-full w-1.5 rounded-full" />
+                        <div
+                          className="hw-fader-cap w-5 h-3.5 rounded-xs pointer-events-none"
+                          style={{ position: 'absolute', bottom: `calc(${faderPct}% - 7px)` }}
+                        />
+                        <input
+                          type="range"
+                          aria-label={`CH ${ch.index} fader`}
+                          min={-48}
+                          max={10}
+                          step={0.5}
+                          disabled={locked}
+                          value={ch.faderDb}
+                          onChange={(e) => onUpdateChannel(ch.id, { faderDb: Number(e.target.value) })}
+                          className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize"
+                          style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* dB LCD Readout */}
+                    <div className="hw-lcd rounded px-1 py-0.5 text-center text-[9.5px] font-bold tabular-nums text-sky-300">
+                      {ch.mute ? 'MUTED' : `${ch.faderDb > 0 ? '+' : ''}${ch.faderDb.toFixed(1)} dB`}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Lower 3-Bay Console Overview: INPUT ROUTING | LIVE OUTPUTS | PROCESSING MATRIX */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 shrink-0 font-mono">
+              {/* Bay 1: Input Routing */}
+              <div className="lg:col-span-4 rounded-md border border-slate-800 bg-[#0A0F18] p-2 space-y-1">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                  <span className="text-[9.5px] font-bold uppercase hw-engraved">INPUT ROUTING</span>
+                  <span className="text-[9px] text-sky-400">{channels.filter((c) => Boolean(c.hardwareInputId)).length} PATCHED</span>
+                </div>
+                <div className="space-y-1 max-h-24 overflow-y-auto pr-0.5">
+                  {channels.slice(0, 4).map((ch) => (
+                    <div key={ch.id} className="flex items-center justify-between gap-1.5 text-[9.5px] bg-[#060910] px-2 py-0.5 rounded border border-slate-800/80">
+                      <span className="text-slate-200 truncate">{ch.name}</span>
+                      <span className="px-1.5 py-0.2 rounded hw-lcd text-teal-300 font-bold shrink-0">CH {ch.index}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Bay 2: Live Outputs */}
+              <div className="lg:col-span-4 rounded-md border border-slate-800 bg-[#0A0F18] p-2 space-y-1">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                  <span className="text-[9.5px] font-bold uppercase hw-engraved">LIVE OUTPUTS</span>
+                  <span className="text-[9px] text-emerald-400">{zones.filter((z) => !z.mute).length}/{zones.length} ACTIVE</span>
+                </div>
+                <div className="space-y-1 max-h-24 overflow-y-auto pr-0.5">
+                  {zones.slice(0, 4).map((z) => (
+                    <div key={z.id} className="flex items-center justify-between gap-1.5 text-[9.5px] bg-[#060910] px-2 py-0.5 rounded border border-slate-800/80">
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span className="hw-lamp" data-on={z.mute ? 'red' : 'green'} style={{ width: 5, height: 5 }} aria-hidden="true" />
+                        <span className="text-slate-200 truncate">{z.name}</span>
+                      </span>
+                      <span className="text-sky-300 font-bold tabular-nums shrink-0">
+                        {z.mute ? 'OFF' : `${z.levelDb > 0 ? '+' : ''}${z.levelDb.toFixed(1)}dB`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Bay 3: Processing Overview Matrix */}
+              <div className="lg:col-span-4 rounded-md border border-slate-800 bg-[#0A0F18] p-2 space-y-1">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-1">
+                  <span className="text-[9.5px] font-bold uppercase hw-engraved">PROCESSING MATRIX</span>
+                  <span className="text-[9px] text-amber-400">HPF · EQ · CMP · GAT</span>
+                </div>
+                <div className="space-y-1 max-h-24 overflow-y-auto pr-0.5">
+                  {channels.slice(0, 4).map((ch) => (
+                    <div key={ch.id} className="grid grid-cols-6 items-center gap-1 text-[9px] bg-[#060910] px-2 py-0.5 rounded border border-slate-800/80">
+                      <span className="col-span-2 text-slate-200 truncate">CH{ch.index} {ch.name}</span>
+                      <span className="flex justify-center" title="HPF"><span className="hw-lamp" data-on={ch.hpfHz > 20 ? 'cyan' : undefined} style={{ width: 5, height: 5 }} /></span>
+                      <span className="flex justify-center" title="EQ"><span className="hw-lamp" data-on={dsp.eqBands.some((b) => b.enabled) ? 'green' : undefined} style={{ width: 5, height: 5 }} /></span>
+                      <span className="flex justify-center" title="COMP"><span className="hw-lamp" data-on={dsp.compressor.enabled ? 'amber' : undefined} style={{ width: 5, height: 5 }} /></span>
+                      <span className="flex justify-center" title="GATE"><span className="hw-lamp" data-on={dsp.gate.enabled ? 'green' : undefined} style={{ width: 5, height: 5 }} /></span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom Live Mix Summary Rail */}
+            <div className="px-3 py-1.5 rounded border border-slate-800 bg-[#060910] flex items-center justify-between gap-3 font-mono text-[10px] shrink-0">
+              <div className="flex items-center gap-3">
+                <span className="flex items-center gap-1 text-emerald-400"><span className="hw-lamp" data-on="green" style={{ width: 5, height: 5 }} />DSP</span>
+                <span className="flex items-center gap-1 text-sky-400"><span className="hw-lamp" data-on={telemetry.isRunning ? 'cyan' : undefined} style={{ width: 5, height: 5 }} />48KHZ</span>
+              </div>
+              <div className="flex items-center gap-3 hw-lcd px-2.5 py-0.5 rounded">
+                <span className="text-slate-400">MAIN L</span>
+                <span className="text-sky-300 font-bold tabular-nums">{telemetry.isRunning ? `${telemetry.postLRmsDb.toFixed(1)} dB` : '--'}</span>
+                <span className="text-slate-600">|</span>
+                <span className="text-slate-400">MAIN R</span>
+                <span className="text-sky-300 font-bold tabular-nums">{telemetry.isRunning ? `${telemetry.postRRmsDb.toFixed(1)} dB` : '--'}</span>
+              </div>
+              <span className={`px-2 py-0.5 rounded border font-bold ${telemetry.clippingEvents > 0 ? 'border-red-500/50 bg-red-500/20 text-red-300' : 'border-emerald-500/50 bg-emerald-500/20 text-emerald-300'}`}>
+                {telemetry.clippingEvents > 0 ? `${telemetry.clippingEvents} CLIPS` : 'CLIP FREE'}
+              </span>
+            </div>
+          </div>
         )}
 
         {/* PHASE 1: STAGE PREAMP & GROUND HUM TRAPS */}

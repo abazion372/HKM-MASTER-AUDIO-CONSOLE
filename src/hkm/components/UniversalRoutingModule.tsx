@@ -1,9 +1,8 @@
 import React, { useState } from 'react';
 import { Cable, GitBranch, Mic, Plus, RefreshCw, ShieldCheck, Sliders, Speaker, Trash2 } from 'lucide-react';
 import type { DspConfig, InputChannel, SpeakerZone } from '../types/audio.ts';
-import type { OutputJackEndpoint } from '../utils/jackTopology.ts';
+import { RotaryKnob } from './StudioControls.tsx';
 import { openHelpTopic } from './HelpDeskModule.tsx';
-import { RealWireAmpPatchbay } from './RealWireAmpPatchbay.tsx';
 
 interface UniversalRoutingModuleProps {
   channels: InputChannel[];
@@ -15,7 +14,6 @@ interface UniversalRoutingModuleProps {
   onRemoveZone?: (id: string) => void;
   inputDevices?: MediaDeviceInfo[];
   outputDevices?: MediaDeviceInfo[];
-  outputJackEndpoints?: OutputJackEndpoint[];
   preferredOutputDeviceId?: string;
   preferredStreamOutputDeviceId?: string;
   onSelectOutputDevice?: (deviceId: string) => void;
@@ -55,7 +53,6 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
   onRemoveZone,
   inputDevices = [],
   outputDevices = [],
-  outputJackEndpoints = [],
   preferredOutputDeviceId = '',
   preferredStreamOutputDeviceId = '',
   onSelectOutputDevice,
@@ -257,21 +254,10 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
         </div>
       )}
 
-      {/* Beginner-Friendly Real-Wire Amp Patchbay (3-Step Visual Wiring + 1-Click Rig Presets) */}
-      {onUpdateZone && (
-        <RealWireAmpPatchbay
-          zones={zones}
-          onUpdateZone={onUpdateZone}
-          onAddZone={onAddZone}
-          outputDevices={outputDevices}
-          outputJackEndpoints={outputJackEndpoints}
-          preferredOutputDeviceId={preferredOutputDeviceId}
-          onSelectOutputDevice={onSelectOutputDevice}
-        />
-      )}
-
-      {/* Input Port Scanner / Assignment (Single Source for Inputs; Output Wiring is in RealWireAmpPatchbay above) */}
-      <div className="p-4 rounded-xl border border-sky-500/30 bg-[#080C14] space-y-3">
+      {/* Clear 2-Column Input & Output Port Scanner / Assignment */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        {/* INPUT CHANNELS: Scan & Assign (Unlimited) */}
+        <div className="p-4 rounded-xl border border-sky-500/30 bg-[#080C14] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Mic className="w-4 h-4 text-sky-400" />
@@ -376,97 +362,283 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
               </div>
             ))}
           </div>
-      </div>
+        </div>
 
-      {/* Input x Bus Matrix Table */}
-      <div className="rounded-xl border border-slate-800 bg-[#080B13] overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse font-mono text-xs">
-            <thead>
-              <tr className="bg-[#0D121F] border-b border-slate-800 text-[10px] text-slate-400 uppercase">
-                <th className="py-2.5 px-3">Input Channel</th>
-                <th className="py-2.5 px-3">Patchbay Input</th>
-                {BUS_COLUMNS.map((b) => (
-                  <th key={b.key} className="py-2.5 px-3 text-center">
-                    {b.label}
-                  </th>
-                ))}
-                <th className="py-2.5 px-3 text-right">Fader</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70">
-              {channels.map((ch) => {
-                const isSel = ch.id === selectedCh?.id;
-                const patchVal = virtualPatch[ch.id] ?? 'hw-direct';
-                return (
-                  <tr
-                    key={ch.id}
-                    onClick={() => setSelectedChannelId(ch.id)}
-                    className={`transition cursor-pointer ${
-                      isSel ? 'bg-sky-950/30' : 'hover:bg-slate-900/50'
-                    }`}
+        {/* OUTPUT SPEAKERS / PORTS: Auto-Scanned at Startup + Manual Assignment (Unlimited) */}
+        <div className="p-4 rounded-xl border border-violet-500/30 bg-[#080C14] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Speaker className="w-4 h-4 text-violet-400" />
+              <div>
+                <h3
+                  className="font-display text-sm font-bold text-white"
+                  title="Output Speaker & Port Assignment"
+                >
+                  OUTPUT ZONES · PORTS ({zones.length})
+                </h3>
+                <p className="font-mono text-[10px] text-slate-400 hw-engraved">
+                  {outputDevices.length} PORTS · FRONT / REAR / SUBS / FREE
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+              <button
+                type="button"
+                disabled={scanningPorts}
+                onClick={() => void handleScanAndAutoAssignOutputs(false)}
+                title="Scan output devices"
+                className="px-2 py-1 rounded font-bold cursor-pointer disabled:opacity-50 hw-key"
+              >
+                SCAN
+              </button>
+              <button
+                type="button"
+                disabled={scanningPorts}
+                onClick={() => void handleScanAndAutoAssignOutputs(true)}
+                title="Scan and auto-assign zones to output ports"
+                className="px-2 py-1 rounded font-bold cursor-pointer disabled:opacity-50 hw-key !bg-none !border-emerald-400/50 !bg-emerald-500/20 !text-emerald-200"
+              >
+                AUTO-ASSIGN
+              </button>
+              {onAddZone && (
+                <div className="flex items-center gap-1">
+                  <select
+                    aria-label="New Speaker Role"
+                    value={newZoneRole}
+                    onChange={(e) => setNewZoneRole(e.target.value as SpeakerZone['role'])}
+                    className="bg-[#0D121F] border border-violet-500/40 rounded px-1.5 py-1 text-violet-200 text-[10px]"
                   >
-                    <td className="py-2 px-3">
-                      <div className="flex items-center gap-2">
-                        <span className="text-slate-500 font-bold">
-                          CH{String(ch.index).padStart(2, '0')}
-                        </span>
-                        <span className="text-white font-semibold">{ch.name}</span>
-                      </div>
-                    </td>
-                    <td className="py-2 px-3" onClick={(e) => e.stopPropagation()}>
-                      <select
-                        aria-label={`Channel ${ch.index} patchbay input`}
-                        title="Patchbay input source for this channel"
-                        value={patchVal}
-                        onChange={(e) => handleAssignVirtualCable(ch.id, e.target.value)}
-                        className="bg-[#05080F] border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
-                      >
-                        <option value="hw-direct">HW ADC DIRECT</option>
-                        <option value="internal-vc-browser">PATCH A · TAB</option>
-                        <option value="internal-vc-media">PATCH B · MEDIA</option>
-                        <option value="obs-return">PATCH C · OBS RET</option>
-                        <option value="loopback-pa">PA LOOPBACK · GUARDED</option>
-                      </select>
-                    </td>
-                    {BUS_COLUMNS.map((b) => {
-                      const valDb = ch.auxSends[b.key];
-                      const active = valDb > -40;
-                      return (
-                        <td
-                          key={b.key}
-                          className="py-2 px-3 text-center"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleToggleBusSend(ch, b.key);
-                          }}
-                        >
-                          <button
-                            type="button"
-                            className={`px-2.5 py-1 rounded text-[10px] font-bold border cursor-pointer transition hw-key ${
-                              active
-                                ? '!bg-none !border-emerald-400/60 !bg-emerald-500/20 !text-emerald-300'
-                                : ''
-                            }`}
-                            title={`${b.label} send — click to toggle (currently ${active ? `${valDb.toFixed(0)} dB` : 'OFF'})`}
-                          >
-                            {active ? `${valDb.toFixed(0)} dB` : 'OFF'}
-                          </button>
-                        </td>
-                      );
-                    })}
-                    <td className="py-2 px-3 text-right text-sky-300 font-bold">
-                      {ch.mute ? 'MUTED' : `${ch.faderDb.toFixed(1)} dB`}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                    {SPEAKER_ROLE_OPTIONS.map((r) => (
+                      <option key={r.value} value={r.value}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const roleLabel =
+                        SPEAKER_ROLE_OPTIONS.find((r) => r.value === newZoneRole)?.label ?? 'Speaker';
+                      onAddZone(`${roleLabel} ${zones.length + 1}`, newZoneRole);
+                    }}
+                    title="Add speaker zone"
+                    className="px-2 py-1 rounded font-bold flex items-center gap-1 cursor-pointer hw-key !bg-none !border-violet-400/60 !bg-violet-500/25 !text-violet-100"
+                  >
+                    <Plus className="w-3 h-3" />
+                    ADD
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="p-2.5 rounded-lg border border-emerald-500/30 bg-emerald-950/20 grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[10px]">
+            <label className="space-y-1 block">
+              <span
+                className="text-slate-300 font-bold uppercase block hw-engraved"
+                title="1. Physical speaker / PA output (built-in / DAC)"
+              >
+                1 · MAIN PA OUT
+              </span>
+              <select
+                aria-label="Physical Speaker Output"
+                title="Physical speaker / PA output (built-in / DAC)"
+                value={preferredOutputDeviceId}
+                onChange={(e) => onSelectOutputDevice?.(e.target.value)}
+                className="w-full bg-[#070A10] border border-slate-700 rounded px-2 py-1 text-slate-200"
+              >
+                <option value="">System Default</option>
+                {outputDevices.map((d, idx) => (
+                  <option key={`phys-${d.deviceId}-${idx}`} value={d.deviceId}>
+                    {d.label || `Speaker Output ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 block">
+              <span
+                className="text-emerald-300 font-bold uppercase block hw-engraved !text-emerald-300"
+                title="2. Optional secondary playback device"
+              >
+                2 · SECONDARY OUT
+              </span>
+              <select
+                aria-label="Optional Secondary Stream Output Device"
+                title="Optional secondary playback device — not needed for OBS app capture"
+                value={preferredStreamOutputDeviceId}
+                onChange={(e) => onSelectStreamOutputDevice?.(e.target.value)}
+                className="w-full bg-[#070A10] border border-emerald-500/40 rounded px-2 py-1 text-emerald-200"
+              >
+                <option value="">Disabled</option>
+                {outputDevices.map((d, idx) => (
+                  <option key={`vb-${d.deviceId}-${idx}`} value={d.deviceId}>
+                    {d.label || `Virtual / Stream Output ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {/* OBS capture note — engraved chip; full OBS route explained in
+              Help Desk → Livestream */}
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span
+              className="flex items-center gap-1.5 font-mono text-[9px] font-bold tracking-wider text-slate-400"
+              title="OBS can capture HKM's processed application audio with its built-in Application Audio Capture source. This optional second playback route is not an OBS input and does not require a virtual cable."
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              OBS APP CAPTURE · ROUTE 2 OPTIONAL · NO CABLE
+            </span>
+            <button
+              type="button"
+              onClick={() => openHelpTopic('routing')}
+              title="Routing & OBS second-route guide — Help Desk"
+              className="px-2 py-0.5 rounded border border-[#2A3646] bg-[#0A0F16] text-slate-300 hover:text-white hover:border-teal-400/50 font-mono text-[9px] font-bold tracking-wider cursor-pointer shrink-0"
+            >
+              ROUTE GUIDE
+            </button>
+          </div>
+
+          <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+            {zones.map((z) => (
+              <div
+                key={z.id}
+                className="grid grid-cols-12 items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-800 bg-[#0D121F] font-mono text-[11px]"
+              >
+                <input
+                  type="text"
+                  value={z.name}
+                  onChange={(e) => onUpdateZone?.(z.id, { name: e.target.value })}
+                  aria-label={`Speaker Zone ${z.name} Name`}
+                  className="col-span-3 bg-[#070A10] border border-slate-700 rounded px-2 py-1 text-white text-[11px] focus:outline-none focus:border-violet-400"
+                />
+                <select
+                  aria-label={`Speaker Zone ${z.name} Role`}
+                  value={z.role}
+                  onChange={(e) =>
+                    onUpdateZone?.(z.id, { role: e.target.value as SpeakerZone['role'] })
+                  }
+                  className="col-span-3 bg-[#070A10] border border-slate-700 rounded px-1.5 py-1 text-violet-200 text-[10px] focus:outline-none focus:border-violet-400"
+                >
+                  {SPEAKER_ROLE_OPTIONS.map((r) => (
+                    <option key={r.value} value={r.value}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label={`Speaker Zone ${z.name} System Output Port`}
+                  value={z.hardwareOutputId ?? ''}
+                  onChange={(e) => {
+                    const devId = e.target.value;
+                    const dev = outputDevices.find((d) => d.deviceId === devId);
+                    onUpdateZone?.(z.id, {
+                      hardwareOutputId: devId || undefined,
+                      hardwareOutput: dev?.label || (devId ? devId : 'System Default'),
+                    });
+                  }}
+                  className="col-span-5 bg-[#070A10] border border-slate-700 rounded px-1.5 py-1 text-slate-200 text-[11px] focus:outline-none focus:border-violet-400"
+                >
+                  <option value="">System Default Output</option>
+                  {outputDevices.map((d, idx) => (
+                    <option key={`${d.deviceId}-${idx}`} value={d.deviceId}>
+                      {d.label || `System Output ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+                <div className="col-span-1 flex justify-end">
+                  {onRemoveZone && zones.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveZone(z.id)}
+                      title="Remove Speaker Output"
+                      className="p-1 rounded text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* Selected Channel Aux Send Trim */}
+      {/* Hardware Crosspoint Matrix Rack */}
+      <div className="relative rounded-xl hw-deck p-3.5 overflow-hidden">
+        <span className="hw-screw top-2 left-2" aria-hidden="true" />
+        <span className="hw-screw top-2 right-2" aria-hidden="true" />
+        <div className="flex items-center justify-between border-b border-slate-800 pb-2 mb-2.5 px-4 font-mono text-[10px]">
+          <span className="font-bold uppercase hw-engraved">HARDWARE CROSSPOINT BUS MATRIX</span>
+          <span className="text-sky-400">CH × AUX / SUB / OBS ROUTING</span>
+        </div>
+        <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-1">
+          {channels.map((ch) => {
+            const isSel = ch.id === selectedCh?.id;
+            const patchVal = virtualPatch[ch.id] ?? 'hw-direct';
+            return (
+              <div
+                key={ch.id}
+                onClick={() => setSelectedChannelId(ch.id)}
+                className={`p-2 rounded-md border grid grid-cols-1 lg:grid-cols-12 items-center gap-2 font-mono text-xs cursor-pointer transition ${
+                  isSel
+                    ? 'border-sky-400/75 bg-[#0E1B2A]'
+                    : 'border-slate-800 bg-[#070A10] hover:border-slate-700'
+                }`}
+              >
+                <div className="lg:col-span-3 flex items-center gap-2 min-w-0">
+                  <span className="hw-lamp" data-on={ch.mute ? 'red' : 'green'} style={{ width: 6, height: 6 }} aria-hidden="true" />
+                  <span className="text-sky-400 font-bold shrink-0">CH{String(ch.index).padStart(2, '0')}</span>
+                  <span className="text-white font-semibold truncate">{ch.name}</span>
+                </div>
+
+                <div className="lg:col-span-3" onClick={(e) => e.stopPropagation()}>
+                  <select
+                    aria-label={`Channel ${ch.index} patchbay input`}
+                    title="Patchbay input source for this channel"
+                    value={patchVal}
+                    onChange={(e) => handleAssignVirtualCable(ch.id, e.target.value)}
+                    className="w-full hw-lcd rounded px-2 py-1 text-[10.5px] text-slate-200 cursor-pointer"
+                  >
+                    <option value="hw-direct">HW ADC DIRECT</option>
+                    <option value="internal-vc-browser">PATCH A · TAB</option>
+                    <option value="internal-vc-media">PATCH B · MEDIA</option>
+                    <option value="obs-return">PATCH C · OBS RET</option>
+                    <option value="loopback-pa">PA LOOPBACK · GUARDED</option>
+                  </select>
+                </div>
+
+                <div className="lg:col-span-5 grid grid-cols-4 gap-1.5" onClick={(e) => e.stopPropagation()}>
+                  {BUS_COLUMNS.map((b) => {
+                    const valDb = ch.auxSends[b.key];
+                    const active = valDb > -40;
+                    return (
+                      <button
+                        key={b.key}
+                        type="button"
+                        onClick={() => handleToggleBusSend(ch, b.key)}
+                        className={`px-1.5 py-1 rounded text-[9.5px] font-bold border cursor-pointer transition hw-key ${
+                          active
+                            ? '!bg-none !border-emerald-400/60 !bg-emerald-500/20 !text-emerald-300'
+                            : ''
+                        }`}
+                        title={`${b.label} send — click to toggle (currently ${active ? `${valDb.toFixed(0)} dB` : 'OFF'})`}
+                      >
+                        {b.label.split(' ')[0]} {active ? `${valDb.toFixed(0)}` : 'OFF'}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="lg:col-span-1 hw-lcd rounded px-1.5 py-1 text-center text-[10px] font-bold tabular-nums text-sky-300">
+                  {ch.mute ? 'MUTE' : `${ch.faderDb.toFixed(1)}`}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Selected Channel Aux Send Rotary Encoders */}
       {selectedCh && (
         <div className="p-3.5 rounded-xl border border-slate-800 bg-[#0A0F18] flex flex-wrap items-center justify-between gap-4 font-mono text-xs">
           <div className="flex items-center gap-2">
@@ -475,33 +647,30 @@ export const UniversalRoutingModule: React.FC<UniversalRoutingModuleProps> = ({
               className="font-bold text-white hw-engraved"
               title={`Aux send trims — CH ${selectedCh.index} (${selectedCh.name})`}
             >
-              AUX SEND TRIM · CH {selectedCh.index} · {selectedCh.name}
+              AUX SEND ENCODERS · CH {selectedCh.index} · {selectedCh.name}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-4">
             {BUS_COLUMNS.map((b) => (
-              <label key={b.key} className="flex items-center gap-2 text-[11px]">
-                <span className="text-slate-400">{b.label}:</span>
-                <input
-                  type="range"
-                  min={-60}
-                  max={6}
-                  step={1}
-                  value={selectedCh.auxSends[b.key]}
-                  onChange={(e) =>
-                    onUpdateChannel(selectedCh.id, {
-                      auxSends: {
-                        ...selectedCh.auxSends,
-                        [b.key]: parseFloat(e.target.value),
-                      },
-                    })
-                  }
-                  className="w-24 accent-sky-400 cursor-pointer"
-                />
-                <span className="w-12 text-right text-sky-300 font-bold">
-                  {selectedCh.auxSends[b.key]} dB
-                </span>
-              </label>
+              <RotaryKnob
+                key={b.key}
+                label={b.label}
+                value={selectedCh.auxSends[b.key]}
+                min={-60}
+                max={6}
+                step={1}
+                unit="dB"
+                size={44}
+                accent="sky"
+                onChange={(v) =>
+                  onUpdateChannel(selectedCh.id, {
+                    auxSends: {
+                      ...selectedCh.auxSends,
+                      [b.key]: v,
+                    },
+                  })
+                }
+              />
             ))}
           </div>
         </div>

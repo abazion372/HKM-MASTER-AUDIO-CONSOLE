@@ -79,7 +79,7 @@ export default function App() {
   // (invalid/rotated token, revoked session) — swaps in the pairing gate.
   const [companionFatalError, setCompanionFatalError] = useState<string | null>(null);
 
-  const [activeModule, setActiveModule] = useState<ModuleId>('console');
+  const [activeModule, setActiveModule] = useState<ModuleId>('dsp');
   const [selectedChannelId, setSelectedChannelId] = useState<string>('ch-1');
   const [consoleLocked, setConsoleLocked] = useState<boolean>(false);
   const [appVersion, setAppVersion] = useState<string>(APP_VERSION);
@@ -1135,23 +1135,12 @@ export default function App() {
                 emergencyMuted={session.emergencyMuted}
                 onToggleEmergencyMute={session.handleToggleEmergencyMute}
                 zones={session.zones}
-                initialPhase="live-mix"
+                initialPhase="phase-0-live-mix"
                 selectedChannelId={selectedChannel?.id ?? 'ch-1'}
                 locked={consoleLocked}
                 audioSource={audio.audioSource}
                 onAddEqBand={guardedAddEqBand}
                 onRemoveEqBand={session.handleRemoveEqBand}
-                onSelectChannel={setSelectedChannelId}
-                onAddChannel={guardedAddChannel}
-                onUpdateZone={(id, patch) => {
-                  if (!consoleLocked) session.handleUpdateZone(id, patch);
-                }}
-                onClearAllSolos={session.handleClearAllSolos}
-                onClearAllMutes={() => {
-                  if (!consoleLocked) session.handleBatchMute('all', false);
-                }}
-                onSaveScene={() => session.handleSaveVersion('Live Mix Scene Snapshot')}
-                onToggleLock={handleToggleConsoleLock}
               />
             ) : (
               <div className="flex-1 min-h-0 overflow-y-auto p-3.5">
@@ -1325,7 +1314,6 @@ export default function App() {
                     onRemoveZone={session.handleRemoveZone}
                     inputDevices={hardware.inputDevices}
                     outputDevices={hardware.outputDevices}
-                    outputJackEndpoints={hardware.outputJackEndpoints}
                     preferredOutputDeviceId={hardware.preferredOutputDeviceId}
                     preferredStreamOutputDeviceId={hardware.preferredStreamOutputDeviceId}
                     onSelectOutputDevice={hardware.handleSelectOutputDevice}

@@ -1553,6 +1553,34 @@ export const ConsoleLeftPanel: React.FC<ConsoleLeftPanelProps> = ({
                       )}
                     </div>
 
+                    {onUpdateZone && zones.length > 0 && (
+                      <div className="pt-0.5">
+                        <select
+                          aria-label={`Route speaker zone simultaneously to ${devLabel}`}
+                          value=""
+                          disabled={locked}
+                          onChange={(e) => {
+                            const zoneId = e.target.value;
+                            if (!zoneId) return;
+                            onUpdateZone(zoneId, {
+                              hardwareOutputId: dev.deviceId,
+                              hardwareOutput: devLabel,
+                              outputJackId: undefined,
+                              mute: false,
+                            });
+                          }}
+                          className="w-full h-6 px-1.5 rounded border border-[#2C394A] bg-[#0B1017] text-teal-200 font-mono text-[8.5px] cursor-pointer disabled:opacity-45"
+                        >
+                          <option value="">+ ROUTE ZONE…</option>
+                          {zones.map((z) => (
+                            <option key={z.id} value={z.id}>
+                              {z.hardwareOutputId === dev.deviceId ? `✓ ${z.name} (${z.role})` : `→ ${z.name} (${z.role})`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
                     {(isMasterOut || isStreamOut) && (
                       <div className="space-y-0.5 pt-0.5">
                         <div className="flex justify-between text-[8px] font-mono text-slate-400">

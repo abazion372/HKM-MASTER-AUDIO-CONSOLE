@@ -404,29 +404,38 @@ export const MicrophoneIntelligenceModule: React.FC<MicrophoneIntelligenceModule
             </span>
           </div>
 
-          <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-2">
             {channels.slice(0, 4).map((ch, idx) => {
               const chLive = telemetry.isRunning ? telemetry.channelLevels?.[idx] : undefined;
               const liveRms = chLive && !ch.mute ? chLive.rmsDb : null;
               return (
                 <div
                   key={ch.id}
-                  className="p-2.5 rounded border border-slate-800 bg-[#070A10] flex items-center justify-between gap-2 text-xs font-mono"
+                  className="p-2 rounded border border-slate-800 bg-[#070A10] flex items-center gap-2 text-xs font-mono"
                 >
-                  <div className="min-w-0">
-                    <div className="text-slate-100 font-semibold truncate">
-                      CH {String(ch.index).padStart(2, '0')} · {ch.name}
+                  <SegmentedLedMeter
+                    levelDb={liveRms ?? -96}
+                    peakDb={chLive && !ch.mute ? chLive.peakDb : -96}
+                    muted={ch.mute || !telemetry.isRunning}
+                    height={46}
+                    segments={8}
+                  />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[10px] font-bold text-slate-100 truncate">
+                        CH{ch.index} · {ch.name}
+                      </span>
+                      <span
+                        className="hw-lamp shrink-0"
+                        data-on={ch.mute ? 'red' : chLive ? 'green' : undefined}
+                        style={{ width: 5, height: 5 }}
+                        aria-hidden="true"
+                      />
                     </div>
-                    <div className="text-[10px] text-slate-500">
-                      HPF {ch.hpfHz} Hz · {ch.phantom48v ? '+48V' : 'Dynamic'} ·{' '}
-                      {ch.mute ? 'MUTED' : chLive ? 'STREAMING' : telemetry.isRunning ? 'NO STREAM' : 'STANDBY'}
+                    <div className="hw-lcd px-1.5 py-0.5 rounded text-[9px] text-sky-300 flex justify-between tabular-nums">
+                      <span>{liveRms !== null ? `${liveRms.toFixed(1)}dB` : '--'}</span>
+                      <span>+{ch.gainDb}dB</span>
                     </div>
-                  </div>
-                  <div className="text-right shrink-0 tabular-nums">
-                    <div className="text-[10px] text-sky-400">
-                      {liveRms !== null ? `${liveRms.toFixed(1)} dBFS` : '--'}
-                    </div>
-                    <div className="text-[10px] text-slate-400">GAIN +{ch.gainDb} dB</div>
                   </div>
                 </div>
               );

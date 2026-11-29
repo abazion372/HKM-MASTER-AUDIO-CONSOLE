@@ -273,11 +273,18 @@ export const InstrumentIntelligenceModule: React.FC<InstrumentIntelligenceModule
                   ◈ RIG NOTES ({selectedInst.diagnosticNotes.length})
                 </button>
                 {rigNotesOpen && (
-                  <ul className="mt-1.5 space-y-1 text-[10px] font-mono text-slate-400 list-disc pl-4 border-l-2 border-amber-500/30 py-0.5">
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {selectedInst.diagnosticNotes.map((note, idx) => (
-                      <li key={idx}>{note}</li>
+                      <span
+                        key={idx}
+                        title={note}
+                        className="px-2 py-0.5 rounded hw-lcd border border-amber-500/35 text-[9.5px] font-mono text-amber-200 flex items-center gap-1.5"
+                      >
+                        <span className="hw-lamp" data-on="amber" style={{ width: 5, height: 5 }} aria-hidden="true" />
+                        <span className="truncate max-w-[240px]">{note}</span>
+                      </span>
                     ))}
-                  </ul>
+                  </div>
                 )}
               </div>
             </div>
