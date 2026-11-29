@@ -62,22 +62,19 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: 'HKM Audio System ${{ github.ref_name }}'
           releaseBody: |
-            ## HKM Audio System — v1.1.4 · Unmistakable Mute States & the 5 ms Exclusive Floor
+            ## HKM Audio System — v1.4.0 · Real-World 6-Stage Signal Flow, 20-Band Per-Output EQ & Slim Hardware Strip
 
-            ### Fixed in v1.1.4
-            - **A muted input no longer looks "engaged"** — the channel MUTE pill used to glow cyan (the console's "active" colour) when muted. Muted is now unmissable: solid red pill with speaker-X icon, diagonal red-tape stripes, steady breathing glow, a red MUTED badge in the column header, an INPUT MUTED readout, a red routing seam, and a dimmed preamp/fader so the whole channel reads as dead. ACTIVE stays green, OPEN SLOT stays gray.
-            - **The channel strip and tab rail tell the same story** — latching red MUTE key with stripes, red-tinted channel header with pulsing speaker-X, dead-dark super fader, and a red strike-through across the muted channel's tab.
-            - **MUTE ALL and BYPASS DSP are now persistent latching switches** — constant labels (no more text swaps), hardware state LEDs, zero layout shift, calm breathing glow when engaged. Every master-mute control in the app (top bar, preview dock, right panel, DSP module) behaves identically, and every state toggle is a proper switch for screen readers (aria-pressed).
+            ### New in v1.4.0
+            - **6-Stage Real-World Signal Flow Architecture:** Interactive Signal Flow home blueprint paired with a persistent 6-stage bottom chevron spine (`Signal Flow` | `1 Mixing & Inputs` ➔ `2 DSP Processing` ➔ `3 Equalization` ➔ `4 Crossover` ➔ `5 Amplification` ➔ `6 Speakers`). Click any hardware block in the blueprint to jump straight into that stage & output.
+            - **Independent Per-Output WebAudio DSP (`OutputRailChain`):** All 5 canonical outputs (`Output 1 Main`, `Output 2 Subwoofer`, `Output 3 Midrange`, `Output 4 Fill`, `Output 5 Delay`, plus `+ Add Output`) run their own real-time **20-Band Parametric EQ** (`31 Hz–20 kHz`), **Independent HPF + LPF Crossover** (`LR24` / `BW18` / `LR12` with true bandpass & subsonic protection), **Power Amplifier** (delay, peak limiter, gain, polarity, standby/mute), and live per-output VU/GR telemetry.
+            - **20-Band Precision Per-Output EQ:** Interactive SVG curve (`31 Hz–20 kHz · ±18 dB`), 20 single-row vertical faders, selected-band parametric fine-tune (`FREQ`, `GAIN`, `Q`, filter shape), and `Copy EQ to…` across outputs.
+            - **Traceable Bezier Output Wiring Patchbay:** Single source of truth for output routing — click-to-wire buses & zones directly to physical audio interfaces or discrete 5.1/7.1 sound card jacks with hover-to-trace isolation, live animated signal-flow dashes, and `AUTO-PATCH`.
+            - **Slim Fixed Real-Console Channel Strip & Dedicated FX Inserts Bay:** Active-only top input tabs (inactive slots neatly collapsed), slim `216px` unscrollable cobalt-blue channel strip with extra-long `0.25 dB` precision fader (`+10` to `-∞` scale ticks) and neon-green meter, matching `MAIN SUM` strip, fixed `KNOBS & PORT` rack, and permanently docked right-hand 12-pedal `FX INSERTS BAY`.
 
-            ### Changed in v1.1.4
-            - **Exclusive-mode latency floor 10 ms → 5 ms** — the WASAPI period ladder now tries a 5 ms period first on pro DACs (halving exclusive latency where supported), falling back automatically to 10/20 ms.
-            - **Final zero-latency audit** — every remaining millisecond is now documented and verified at its floor; the full stage-by-stage ledger lives in the engine docs.
-
-            ### Added in v1.1.4
-            - **docs/AUDIO-LATENCY.md** — a user guide to the latency table, the floor for every path, how to reach it (exclusive mode, zero alignment delays), and how to judge sync correctly (clap-and-listen, not video lips).
-
-            ### Also in this release (v1.1.0–v1.1.3)
-            - Deep latency pass (adaptive ≈5 ms shared target, 10 ms exclusive period, 2.7 ms raw tap), true one-button whole-DSP bypass, >8-channel discrete jack routing, exclusive WASAPI per-jack output, phone companion live-sync, Android companion APK, update dialog with live speed/ETA + Download-in-Browser fast path, persistent latched feedback-ring indicator, zero-default alignment delays, adaptive loopback cushion, crash containment — every v1.0.1–v1.1.3 fix included; installed apps auto-update to this release.
+            ### Streamlined & Fixed
+            - Removed 17 duplicate/conflicting workflow panels, drawers, and sidebars so every setting has strictly one source of truth (secondary utilities live cleanly under **Signal Flow & Tools**).
+            - Guarded non-finite / `null` telemetry and fader values to eliminate `toFixed` crashes and React controlled-input warnings.
+            - Includes all v1.1.x–v1.3.1 low-latency WASAPI, discrete multi-jack, and companion sync upgrades; installed apps auto-update cleanly to v1.4.0.
           releaseDraft: false
           prerelease: false
 

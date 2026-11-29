@@ -5,6 +5,29 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-11-29 — Real-World 6-Stage Signal Flow, 20-Band Per-Output EQ & Slim Hardware Console Strip
+
+### Added
+
+- **Interactive Master Signal Flow Blueprint (`SignalFlowCanvas`) & Persistent 6-Stage Chevron Spine (`SignalFlowPipelineBar`):** Replaced the 16-tab sidebar with one canonical real-world sound system pipeline (`Signal Flow` | `1 Mixing & Inputs` ➔ `2 DSP Processing` ➔ `3 Equalization` ➔ `4 Crossover` ➔ `5 Amplification` ➔ `6 Speakers`). Clicking any hardware rack unit in the blueprint jumps directly to that stage and output rail.
+- **Per-Output Real-Time WebAudio DSP Engine (`OutputRailChain`):** Every independent output rail (`Output 1 Main`, `Output 2 Subwoofer`, `Output 3 Midrange`, `Output 4 Fill`, `Output 5 Delay`, plus unlimited user-added outputs) now runs its own real-time WebAudio chain: **20-Band Parametric EQ** (`20x BiquadFilterNode`, `31 Hz–20 kHz`) ➔ **Independent HPF + LPF Crossover** (`LR24` / `BW18` / `LR12`, enabling true bandpass on Midrange and subsonic+LPF on Subwoofers) ➔ **Power Amplifier** (`DelayNode`, peak `DynamicsCompressorNode` limiter, gain/polarity/standby/mute) ➔ **Per-Output Live Analyser** (RMS, Peak, Clip LED, Limiter GR).
+- **20-Band Precision Per-Output EQ Rack (`StageOutputEqRack`):** Full-width interactive SVG frequency response curve (`31 Hz–20 kHz · ±18 dB`), 20 single-row vertical EQ faders (double-click to zero), selected-band surgical parametric inspector (`FREQ`, `GAIN`, `Q WIDTH`, filter shape, `BAND ON/OFF`), and `Copy EQ to…` across outputs.
+- **Per-Output Crossover & Power Amplifier Racks (`StageOutputCrossoverRack`, `StageOutputAmpRack`):** System-wide multi-output crossover band overlay with 1-click role templates, plus dedicated per-output rack Power Amp units with live VU meters, limiter GR indicators, delay in `ms` & meters, polarity invert, standby, and mute.
+- **Traceable Output Wiring Patchbay (`TraceableOutputPatchbay`):** Single source of truth for output routing with color-coded Bezier patch cords, hover-to-trace isolation, live animated signal-flow dashes, 2-step click-to-wire, 1-click unplug, and `AUTO-PATCH` across physical devices and discrete 5.1/7.1 PCIe sound card jacks.
+- **Slim Fixed Real-Console Channel Strip + Active-Only Input Tabs + Dedicated FX Inserts Bay (`StageMixingConsole`):**
+  - Top tab bar illuminates only currently available/connected inputs (empty slots stay collapsed inside the `N Inactive` bind popover).
+  - Slim (`216px`), fixed, unscrollable cobalt-blue beveled hardware channel strip with an extra-long `0.25 dB` precision fader (`+10` to `-∞` calibrated scale ticks), parallel neon-green tube meter + segmented LED ladder, backlit silicone switch bank (`MIC/LINE/INST`, `+48V`, `PAD`, `Ø`, `SOLO`, `MUTE`), dual-LED pan indicator, and bottom recessed sage LCD readout.
+  - Matching slim `MAIN SUM` strip, fixed `KNOBS & PORT` rack (`PREAMP`, `HPF`, `PAN`, 3-band tone EQ, `MID HZ`, `GATE`, `COMP`, `DCA`), and a permanently docked right-hand `FX INSERTS BAY` with zero overlap.
+
+### Removed
+
+- **17 Duplicate / Conflicting Workflow Files Removed (Single Source of Truth):** Deleted `ConsoleLeftPanel`, `ConsoleRightPanel`, `CentralDspChainView`, `ConsoleInstrumentDeck`, `DspEngineModule`, `StereoGraphicEqModule`, `ActiveCrossoverModule`, `InputSourcesDrawer`, `LivePatchbayDrawer`, `OutputDestinationsDrawer`, `UniversalRoutingModule`, `SpeakerZonesModule`, `Sidebar`, `MasterPreviewDock`, `MicrophoneIntelligenceModule`, `InstrumentIntelligenceModule`, `VirtualDiBassModule`, and `StageInputRack` (-10,700+ net lines removed). Secondary utilities (`Presets`, `Livestream / OBS`, `Recorder`, `Feedback RTA`, `Acoustics`, `Soundcheck`, `AI`, `MIDI`, `Hardware`, `Help`) remain cleanly accessible from **Signal Flow & Tools**.
+
+### Fixed
+
+- Guarded non-finite / `null` numeric telemetry and fader values (`toFixed` crash containment and React controlled `<input>` null-value warnings).
+- Fixed per-channel telemetry index lookup (`telemetry.channelLevels[ch.index - 1]`) and optional `fxRack` guards.
+
 ## [1.3.0] - 2026-11-27 — The Bolted Deck & the Reference Bay: a physical console
 
 ### Changed
