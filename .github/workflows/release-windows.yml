@@ -62,19 +62,18 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: 'HKM Audio System ${{ github.ref_name }}'
           releaseBody: |
-            ## HKM Audio System — v1.4.0 · Real-World 6-Stage Signal Flow, 20-Band Per-Output EQ & Slim Hardware Strip
+            ## HKM Audio System — v1.4.1 · Live Input & Speaker Output Path Fixes
 
-            ### New in v1.4.0
-            - **6-Stage Real-World Signal Flow Architecture:** Interactive Signal Flow home blueprint paired with a persistent 6-stage bottom chevron spine (`Signal Flow` | `1 Mixing & Inputs` ➔ `2 DSP Processing` ➔ `3 Equalization` ➔ `4 Crossover` ➔ `5 Amplification` ➔ `6 Speakers`). Click any hardware block in the blueprint to jump straight into that stage & output.
-            - **Independent Per-Output WebAudio DSP (`OutputRailChain`):** All 5 canonical outputs (`Output 1 Main`, `Output 2 Subwoofer`, `Output 3 Midrange`, `Output 4 Fill`, `Output 5 Delay`, plus `+ Add Output`) run their own real-time **20-Band Parametric EQ** (`31 Hz–20 kHz`), **Independent HPF + LPF Crossover** (`LR24` / `BW18` / `LR12` with true bandpass & subsonic protection), **Power Amplifier** (delay, peak limiter, gain, polarity, standby/mute), and live per-output VU/GR telemetry.
-            - **20-Band Precision Per-Output EQ:** Interactive SVG curve (`31 Hz–20 kHz · ±18 dB`), 20 single-row vertical faders, selected-band parametric fine-tune (`FREQ`, `GAIN`, `Q`, filter shape), and `Copy EQ to…` across outputs.
-            - **Traceable Bezier Output Wiring Patchbay:** Single source of truth for output routing — click-to-wire buses & zones directly to physical audio interfaces or discrete 5.1/7.1 sound card jacks with hover-to-trace isolation, live animated signal-flow dashes, and `AUTO-PATCH`.
-            - **Slim Fixed Real-Console Channel Strip & Dedicated FX Inserts Bay:** Active-only top input tabs (inactive slots neatly collapsed), slim `216px` unscrollable cobalt-blue channel strip with extra-long `0.25 dB` precision fader (`+10` to `-∞` scale ticks) and neon-green meter, matching `MAIN SUM` strip, fixed `KNOBS & PORT` rack, and permanently docked right-hand 12-pedal `FX INSERTS BAY`.
+            ### Fixed in v1.4.1
+            - **FX Inserts Rack Air-Gap Silence (`ChannelFxRack`):** Fixed an open-circuit WebAudio break where enabling the FX Rack on a channel with 0/12 pedals engaged muted `dryGain` while `wetGain` had no upstream wire (causing channels like `VB-Audio Cable` to show live input metering with zero bus output). `dryGain` now stays at unity until a pedal is actively engaged, with a continuous unity wire across the wet rail.
+            - **Automatic `PA ON` & Unity Output Level:** Starting the audio engine from any transport control or input selector now automatically enables speaker output (`PA ON` / `MON ON`) at `0 dB` unity instead of remaining silently muted behind `MON OFF`.
+            - **Virtual Cable Output Hijack Prevention:** Excluded virtual cables (`VB-Audio CABLE Input` / `CABLE In 16ch` / `VoiceMeeter`) from discrete 5.1/7.1 PCIe jack probing and aux zone sinks, added startup auto-healing to route Master PA to real physical speakers, and updated `AUTO-PATCH` to prioritize physical outputs.
+            - **Live Input Capture, Pre-Fader Metering & Console Controls:** Added resilient `getUserMedia` constraint fallbacks for virtual cables and mono mics, fixed pre-fader live metering while channels are muted, added 1-click `START AUDIO / LIVE` and latching `PA ON / PA OFF` controls with live speaker readout directly on Stage 1 (`StageMixingConsole`), and stopped virtual cable line inputs from triggering false physical-mic loopback warnings.
 
-            ### Streamlined & Fixed
-            - Removed 17 duplicate/conflicting workflow panels, drawers, and sidebars so every setting has strictly one source of truth (secondary utilities live cleanly under **Signal Flow & Tools**).
-            - Guarded non-finite / `null` telemetry and fader values to eliminate `toFixed` crashes and React controlled-input warnings.
-            - Includes all v1.1.x–v1.3.1 low-latency WASAPI, discrete multi-jack, and companion sync upgrades; installed apps auto-update cleanly to v1.4.0.
+            ### Included from v1.4.0
+            - **6-Stage Real-World Signal Flow Architecture:** Interactive Signal Flow blueprint + persistent 6-stage bottom chevron spine (`Signal Flow` | `1 Mixing & Inputs` ➔ `2 DSP Processing` ➔ `3 Equalization` ➔ `4 Crossover` ➔ `5 Amplification` ➔ `6 Speakers`).
+            - **Per-Output Real-Time WebAudio DSP (`OutputRailChain`):** Independent **20-Band Parametric EQ** (`31 Hz–20 kHz`), **Independent HPF + LPF Crossover** (`LR24`/`BW18`/`LR12`), and **Power Amplifier** per output rail with traceable Bezier patchbay wiring and slim unscrollable hardware channel strip.
+            - Installed v1.4.0 desktop apps auto-update cleanly to v1.4.1.
           releaseDraft: false
           prerelease: false
 

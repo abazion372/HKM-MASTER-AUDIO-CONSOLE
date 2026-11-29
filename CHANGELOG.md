@@ -5,6 +5,15 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-11-29 — Live Input & Output Audio Path Reliability Fix
+
+### Fixed
+
+- **FX Inserts Rack Air-Gap Silence (`ChannelFxRack`):** Fixed a critical WebAudio routing break where enabling a channel's FX Rack with `0/12` pedals engaged (or after pedal teardown) crossfaded `dryGain` to `0` while `wetGain` had no upstream wire — muting channel output to the Master Bus while the pre-FX input meter still showed live signal. Added a unity passthrough wire (`input -> wetGain`) on attach/teardown and kept `dryGain` at unity until at least one pedal engine is actively engaged.
+- **Master PA Speaker Output Auto-Engagement & Unity Level (`OutputRouter`, `useAudioEngine`):** Starting the audio engine via any path (`START AUDIO`, source switch, hardware port bind, or desktop bridge) now automatically enables live speaker monitoring (`PA ON` / `MON ON`) at `0 dB` unity instead of leaving `monitorGain` silently muted at `-9 dB`.
+- **Virtual Cable Output Hijack & Loopback Protection (`useHardwareManager`, `OutputRouter`, `TraceableOutputPatchbay`):** Excluded virtual cables (`VB-Audio CABLE Input`, `CABLE In 16ch`, `VoiceMeeter`) from physical 5.1/7.1 multi-jack probing, aux zone sinks, and discrete jack routing. Added startup auto-heal to route Master PA directly to real physical speakers and clear loopback stream sinks when virtual cables are present, and prioritized physical speakers in `AUTO-PATCH`.
+- **Live Input Audio Capture & Pre-Fader Metering (`SourceCaptureManager`, `StageMixingConsole`, `useAudioEngine`):** Fixed telemetry freeze when switching/unmuting channels, added resilient `getUserMedia` fallback constraints for mono mics and virtual cables, added direct `START AUDIO / LIVE` + latching `PA ON / PA OFF` hardware controls with active speaker readout on `StageMixingConsole`, and excluded virtual cable inputs from false physical-mic acoustic loopback warnings.
+
 ## [1.4.0] - 2026-11-29 — Real-World 6-Stage Signal Flow, 20-Band Per-Output EQ & Slim Hardware Console Strip
 
 ### Added
