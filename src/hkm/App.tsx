@@ -1325,6 +1325,7 @@ export default function App() {
                     onRemoveZone={session.handleRemoveZone}
                     inputDevices={hardware.inputDevices}
                     outputDevices={hardware.outputDevices}
+                    outputJackEndpoints={hardware.outputJackEndpoints}
                     preferredOutputDeviceId={hardware.preferredOutputDeviceId}
                     preferredStreamOutputDeviceId={hardware.preferredStreamOutputDeviceId}
                     onSelectOutputDevice={hardware.handleSelectOutputDevice}
