@@ -5,6 +5,35 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — Native Routing, DSP, and Console Audit
+
+### Changed
+
+- Replaced name/order-based playback selection and simulated or inferred
+  connectors with current OS-enumerated endpoints and exact Windows jack
+  metadata. Stale jack assignments are metering-only in the native engine;
+  the default Main PA follows the selected endpoint or OS default.
+- Reworked the persistent signal-flow dock and console menus from numbered
+  stages into Mixer, DSP, EQ, Crossover, Amplifiers, and Patchbay modules.
+- Aligned Tauri's development-server probe and local-server capability with the
+  configured port 3900; the embedded production server remains on its
+  allowlisted loopback port range.
+- Matched output EQ plots to the native TPT-SVF filter model and sample rate.
+  Output crossovers now expose LR12/LR24; legacy BW18 values migrate to LR24,
+  and an invalid collapsed passband mutes its rail.
+- Added bounded +1 dB sub-zone bass voicing controls that require an enabled
+  crossover passband and rail limiter. They do not model cabinet excursion or
+  speaker thermal limits.
+
+### Documentation
+
+- Reconciled the routing, latency, FX, and README descriptions with the current
+  Rust/WASAPI engine. Older version entries below remain release-history
+  snapshots and do not describe the current implementation contract.
+- See [Dashboard Audio Routing Audit](docs/DASHBOARD-AUDIO-ROUTING-AUDIT.md),
+  [Physical Output Routing](docs/DISCRETE-JACK-ROUTING.md), and
+  [Audio Latency](docs/AUDIO-LATENCY.md).
+
 ## [1.4.2] - 2026-11-29 — Live-Service Audio Stability & Zero-Restart Self-Healing Engine
 
 ### Added

@@ -149,6 +149,8 @@ export interface InputChannel {
   pan: number;
   noiseFloorDb: number;
   gateThresholdDb: number;
+  /** Explicit per-channel compressor engage switch (OFF by default so clean inputs are never squashed). */
+  compEnabled?: boolean;
   compThresholdDb: number;
   compRatio: number;
   eqLowDb: number;
@@ -179,7 +181,23 @@ export interface InputChannel {
   fxRack?: ChannelFxRackState;
 }
 
-export type EqFilterType = 'peaking' | 'lowshelf' | 'highshelf' | 'highpass' | 'lowpass';
+export type EqFilterType =
+  | 'peaking'
+  | 'lowshelf'
+  | 'highshelf'
+  | 'highpass'
+  | 'lowpass'
+  | 'notch'
+  | 'allpass';
+
+/** OS-enumerated playback endpoint with native WASAPI metadata when available. */
+export interface AudioOutputDevice extends MediaDeviceInfo {
+  /** Set only from the operating system's default-endpoint query. */
+  isDefault?: boolean;
+  /** Native mix-format channel count; never inferred from a friendly name. */
+  channelCount?: number;
+  nativeEndpoint?: boolean;
+}
 
 export interface EqBand {
   id: string;
@@ -275,6 +293,35 @@ export interface OutputQualityGateConfig {
   autoProtectOnClip: boolean;
 }
 
+export type ClarityProfileId =
+  | 'reference-pure'
+  | 'studio-clarity'
+  | 'pc-speaker-pro'
+  | 'broadcast-voice'
+  | 'live-worship'
+  | 'custom';
+
+export interface ClarityConfig {
+  enabled: boolean;
+  profile: ClarityProfileId;
+  /** 0..100 — 4-Band Adaptive Dynamic EQ (De-Mud, De-Box, De-Harsh, Ratio De-Esser) */
+  deMudPct: number;
+  /** 0..100 — Band-limited (>240 Hz) micro-transient attack focus & room tightener */
+  focusPct: number;
+  /** 0..100 — 2× oversampled even-harmonic Air & Silk exciter (>4.2 kHz) */
+  airSilkPct: number;
+  /** 0..100 — 2× oversampled psychoacoustic upper-bass enricher (35–92 Hz -> 85–210 Hz) */
+  deepBassPct: number;
+  /** 0..100 — Phase-coherent 3-band LR24 parallel mastering glue with auto-makeup */
+  gluePct: number;
+  /** 0..100 — Elliptical mono-bass (<115 Hz) + correlation-guarded M/S stereo space (>650 Hz) */
+  spacePct: number;
+  /** Gentle 48 Hz excursion guard preventing PC/laptop speaker cone breakup */
+  smallSpeakerGuard: boolean;
+  /** Window-gated K-weighted loudness match so Active DSP A/Bs cleanly against Bypass */
+  autoLoudnessMatch: boolean;
+}
+
 export interface DspConfig {
   bypassed: boolean;
   inputTrimDb: number;
@@ -315,6 +362,7 @@ export interface DspConfig {
   graphicEq31?: GraphicEq31Config;
   crossover?: ActiveCrossoverConfig;
   cleanStandby?: CleanStandbyConfig;
+  clarity?: ClarityConfig;
 }
 
 export interface BroadcastDspConfig {
@@ -329,7 +377,7 @@ export interface BroadcastDspConfig {
   avSyncOffsetMs: number;
 }
 
-export type CrossoverSlopeType = 'LR24' | 'BW18' | 'LR12';
+export type CrossoverSlopeType = 'LR24' | 'LR12';
 
 export interface OutputCrossoverConfig {
   enabled: boolean;
@@ -377,7 +425,7 @@ export interface SpeakerZone {
   mute: boolean;
   polarityInverted: boolean;
   crossoverHz: number;
-  crossoverSlope: 'LR24' | 'BW18' | 'None';
+  crossoverSlope: CrossoverSlopeType | 'BW18' | 'None';
   limiterDb: number;
   /** Stage 4: Per-output independent Parametric EQ */
   eqEnabled?: boolean;
@@ -388,12 +436,7 @@ export interface SpeakerZone {
   amp?: OutputAmpConfig;
   hardwareOutput: string;
   hardwareOutputId?: string;
-  /**
-   * Discrete jack-port routing on a 5.1/7.1 sound card: `${deviceId}::jack::${slot}`
-   * (see utils/jackTopology.ts). When set and the parent endpoint is the active
-   * engine sink, this zone is rendered exclusively onto that physical jack's
-   * channel pair — one zone per jack, enforced by the router interlock.
-   */
+  /** Verified Windows connector route: `${deviceId}::jack::${slot}`. */
   outputJackId?: string;
 }
 

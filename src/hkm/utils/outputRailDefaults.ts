@@ -45,8 +45,7 @@ export function createDefaultOutputCrossover(
   legacyHz?: number,
   legacySlope?: SpeakerZone['crossoverSlope']
 ): OutputCrossoverConfig {
-  const slope: CrossoverSlopeType =
-    legacySlope === 'BW18' ? 'BW18' : 'LR24';
+  const slope: CrossoverSlopeType = 'LR24';
 
   if (role === 'sub') {
     const lpf = typeof legacyHz === 'number' && legacyHz >= 45 && legacyHz <= 250 ? legacyHz : 90;
@@ -74,21 +73,20 @@ export function createDefaultOutputCrossover(
   }
 
   const defaultHpf =
-    role === 'main-lr' ? 80 : role === 'stage-monitor' ? 110 : 100;
+    role === 'main-lr' ? 90 : role === 'stage-monitor' ? 110 : 100;
   const hpf =
     typeof legacyHz === 'number' && legacyHz >= 30 && legacyHz <= 400 ? legacyHz : defaultHpf;
 
-  // Full-range Main PA tops stay flat (crossover off) by default so speakers
-  // are never bass-starved when no separate subwoofer is patched.
-  const enableByDefault = role !== 'main-lr' && legacySlope !== 'None';
+  const enableDefaultHpf =
+    legacySlope !== 'None' && role !== 'main-lr';
 
   return {
-    enabled: enableByDefault,
-    hpfEnabled: enableByDefault,
+    enabled: enableDefaultHpf,
+    hpfEnabled: enableDefaultHpf,
     hpfHz: hpf,
     hpfSlope: slope,
     lpfEnabled: false,
-    lpfHz: 20000,
+    lpfHz: 18000,
     lpfSlope: 'LR24',
   };
 }
@@ -159,13 +157,13 @@ export function normalizeSpeakerZone(raw: SpeakerZone): SpeakerZone {
           typeof raw.crossover.hpfHz === 'number' && Number.isFinite(raw.crossover.hpfHz)
             ? raw.crossover.hpfHz
             : 90,
-        hpfSlope: raw.crossover.hpfSlope || 'LR24',
+        hpfSlope: raw.crossover.hpfSlope === 'LR12' ? 'LR12' : 'LR24',
         lpfEnabled: Boolean(raw.crossover.lpfEnabled),
         lpfHz:
           typeof raw.crossover.lpfHz === 'number' && Number.isFinite(raw.crossover.lpfHz)
             ? raw.crossover.lpfHz
             : 18000,
-        lpfSlope: raw.crossover.lpfSlope || 'LR24',
+        lpfSlope: raw.crossover.lpfSlope === 'LR12' ? 'LR12' : 'LR24',
       }
     : createDefaultOutputCrossover(raw.role, raw.crossoverHz, raw.crossoverSlope);
 
@@ -189,11 +187,7 @@ export function normalizeSpeakerZone(raw: SpeakerZone): SpeakerZone {
     delayMs: typeof raw.delayMs === 'number' && Number.isFinite(raw.delayMs) ? raw.delayMs : 0,
     limiterDb: amp.limiterCeilingDb,
     crossoverHz: raw.role === 'sub' ? crossover.lpfHz : crossover.hpfHz,
-    crossoverSlope: !crossover.enabled
-      ? 'None'
-      : crossover.hpfSlope === 'BW18'
-        ? 'BW18'
-        : 'LR24',
+    crossoverSlope: !crossover.enabled ? 'None' : crossover.hpfSlope,
     eqEnabled: raw.eqEnabled !== false,
     eqBands,
     crossover,

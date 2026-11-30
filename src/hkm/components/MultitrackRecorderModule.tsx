@@ -110,9 +110,23 @@ export const MultitrackRecorderModule: React.FC<MultitrackRecorderModuleProps> =
     setElapsedSec(0);
     setLiveSlices({});
     setPlaying(false);
-    // Capture multi-channel level stems directly from the Native 64-Bit Rust Engine
-    // without opening browser WebRTC getUserMedia (which would activate Windows Voice APOs).
-    mediaRecorderRef.current = null;
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream);
+      rec.ondataavailable = (e) => {
+        if (e.data.size > 0) recordedChunksRef.current.push(e.data);
+      };
+      rec.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+      };
+      rec.start(250);
+      mediaRecorderRef.current = rec;
+    } catch {
+      // Fall back to telemetry stem capture if mic capture is locked by another device
+      mediaRecorderRef.current = null;
+    }
+
     setRecording(true);
   };
 

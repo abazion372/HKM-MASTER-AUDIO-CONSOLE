@@ -1,0 +1,321 @@
+//! Channel strip — one console input processing path.
+//!
+//! Signal order (DSP active):
+//!   preamp (per-sample smoothed) → [pre-fader meter] → HPF (bypassed <=21 Hz)
+//!   → 3-band 64-bit SVF EQ (0 dB bands skipped) → FX rack → 64-bit VCA Comp
+//!   → per-sample stereo pan → per-sample fader → bus sum.
+//!
+//! True Wire Bypass (`dsp_bypassed == true`):
+//!   Smooth 10 ms crossfade to pure unity wire (zero preamp boost clipping,
+//!   zero EQ/HPF/comp coloration, still honoring mute/solo/fader attenuation <= 0 dB).
+
+use super::dsp::*;
+use super::fx::FxRack;
+use super::params::InputChannel;
+
+const GAIN_TAU: f32 = 0.015;
+const BYPASS_TAU: f32 = 0.010;
+const COMP_TAU: f32 = 0.020;
+
+pub struct ChannelStrip {
+    pub id: String,
+    preamp: Smoother,      // linear gain incl. polarity sign
+    chain_gate: Smoother,  // 1 = DSP path
+    bypass_wire: Smoother, // 1 = dry wire path
+    hpf: SmoothBiquad,
+    eq_low: SmoothBiquad,
+    eq_mid: SmoothBiquad,
+    eq_high: SmoothBiquad,
+    pub fx: FxRack,
+    comp: Compressor,
+    panner: StereoPanner,
+    fader: Smoother,
+    bypass_fader: Smoother,
+    pub meter: Meter,
+    comp_gr: f32,
+    dsp_bypassed: bool,
+    was_in_fast_bypass: bool,
+    active: bool,
+    silent_samples: usize,
+    sleeping: bool,
+    scratch: Vec<(f32, f32)>,
+    dry: Vec<(f32, f32)>,
+}
+
+impl ChannelStrip {
+    pub fn new(id: String) -> Self {
+        let fs = nominal_fs();
+        let mut hpf = SmoothBiquad::new(BiquadKind::Highpass, fs, 20.0, BUTTERWORTH_Q_DB, 0.0, true);
+        hpf.snap_bypassed(true);
+        let mut comp = Compressor::new(fs);
+        comp.set_auto_makeup(true);
+        ChannelStrip {
+            id,
+            preamp: Smoother::new(1.0, GAIN_TAU),
+            chain_gate: Smoother::new(1.0, BYPASS_TAU),
+            bypass_wire: Smoother::new(0.0, BYPASS_TAU),
+            hpf,
+            eq_low: SmoothBiquad::new(BiquadKind::Lowshelf, fs, 110.0, 0.71, 0.0, false),
+            eq_mid: SmoothBiquad::new(BiquadKind::Peaking, fs, 400.0, 1.4, 0.0, false),
+            eq_high: SmoothBiquad::new(BiquadKind::Highshelf, fs, 8000.0, 0.71, 0.0, false),
+            fx: FxRack::new(),
+            comp,
+            panner: StereoPanner::new(),
+            fader: Smoother::new(0.0, GAIN_TAU),
+            bypass_fader: Smoother::new(0.0, GAIN_TAU),
+            meter: Meter::with_window(1024),
+            comp_gr: 0.0,
+            dsp_bypassed: false,
+            was_in_fast_bypass: false,
+            active: false,
+            silent_samples: 0,
+            sleeping: false,
+            scratch: Vec::with_capacity(256),
+            dry: Vec::with_capacity(256),
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if !active && self.active {
+            self.meter.reset();
+        }
+        self.active = active;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn set_dsp_bypass(&mut self, bypassed: bool) {
+        self.dsp_bypassed = bypassed;
+    }
+
+    /// Apply a channel's parameters (control-plane values).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply(
+        &mut self,
+        ch: &InputChannel,
+        any_solo: bool,
+        bridge_strip: bool,
+        dsp_bypassed: bool,
+    ) {
+        let fs = nominal_fs();
+        let nyq = fs * 0.48;
+        let gain_db = if ch.gain_db.is_finite() { ch.gain_db } else { 24.0 };
+        // preamp: (gainDb - 24) + pad(-20) — bridge strips (desktop/pink into ch0) stay at unity
+        let preamp_db = if bridge_strip {
+            if ch.pad_db { -20.0 } else { 0.0 }
+        } else {
+            (gain_db - 24.0).clamp(-36.0, 36.0) + if ch.pad_db { -20.0 } else { 0.0 }
+        };
+        let sign = if ch.polarity_inverted { -1.0 } else { 1.0 };
+        self.preamp
+            .set_target(db_to_gain_f32(preamp_db as f32) * sign);
+
+        self.dsp_bypassed = dsp_bypassed;
+        let hpf_hz = if ch.hpf_hz.is_finite() && ch.hpf_hz > 21.0 {
+            ch.hpf_hz.clamp(21.0, nyq as f64)
+        } else {
+            20.0
+        };
+        self.hpf.set_bypassed(hpf_hz <= 21.0);
+        self.hpf.set(hpf_hz as f32, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+
+        let eq_low_db = if ch.eq_low_db.is_finite() { ch.eq_low_db.clamp(-18.0, 18.0) } else { 0.0 };
+        let eq_mid_db = if ch.eq_mid_db.is_finite() { ch.eq_mid_db.clamp(-18.0, 18.0) } else { 0.0 };
+        let eq_high_db = if ch.eq_high_db.is_finite() { ch.eq_high_db.clamp(-18.0, 18.0) } else { 0.0 };
+
+        self.eq_low.set(110.0, 0.71, eq_low_db as f32, GAIN_TAU);
+        let mid_f = if ch.eq_mid_freq_hz.is_finite() && ch.eq_mid_freq_hz > 0.0 {
+            ch.eq_mid_freq_hz.clamp(80.0, nyq as f64)
+        } else {
+            400.0
+        };
+        self.eq_mid.set(mid_f as f32, 1.4, eq_mid_db as f32, GAIN_TAU);
+        self.eq_high.set(8000.0, 0.71, eq_high_db as f32, GAIN_TAU);
+
+        let thr = ch.comp_threshold_db.unwrap_or(-18.0).clamp(-60.0, 0.0);
+        let ratio = ch.comp_ratio.unwrap_or(3.0).clamp(1.0, 20.0);
+        // Strip compressor ONLY runs when explicitly enabled so full-range music,
+        // desktop audio, and virtual-cable feeds are NEVER silently squashed!
+        let comp_needed =
+            !dsp_bypassed && ch.comp_enabled.unwrap_or(false) && thr < -0.5 && ratio > 1.05;
+        self.comp.set_auto_makeup(true);
+        self.comp
+            .set_params(thr as f32, 8.0, ratio as f32, 0.012, 0.14, COMP_TAU);
+        self.comp.set_enabled(comp_needed);
+
+        let pan = if ch.pan.is_finite() { ch.pan / 100.0 } else { 0.0 };
+        self.panner.set_pan(pan as f32);
+
+        // fader with mute/solo suppression (-47.5 dB kill floor)
+        let fader_db = if ch.fader_db.is_finite() { ch.fader_db } else { -48.0 };
+        let suppressed = ch.mute || (any_solo && !ch.solo) || fader_db <= -47.5;
+        let fader_lin = if suppressed {
+            0.0
+        } else {
+            db_to_gain_f32(fader_db.clamp(-48.0, 10.0) as f32)
+        };
+        self.fader.set_target(fader_lin);
+        // In Wire Bypass mode, cap at exact 1.0 unity so positive fader trim cannot clip the DAC.
+        self.bypass_fader
+            .set_target(if suppressed { 0.0 } else { fader_lin.min(1.0) });
+
+        if let Some(rack) = ch.fx_rack.as_ref() {
+            self.fx.apply_state(rack);
+        } else {
+            let empty = super::params::FxRackState::default();
+            self.fx.apply_state(&empty);
+        }
+    }
+
+    /// Process one <=128-frame chunk with per-sample smoothing (zero zipper noise!);
+    /// adds directly into the stereo bus accumulator.
+    pub fn process_into_bus(&mut self, input: &[(f32, f32)], bus: &mut [(f32, f32)], dt: f32) {
+        if input.is_empty() {
+            return;
+        }
+        let fs = nominal_fs() as f64;
+        self.chain_gate
+            .set_target(if self.dsp_bypassed { 0.0 } else { 1.0 });
+        self.bypass_wire
+            .set_target(if self.dsp_bypassed { 1.0 } else { 0.0 });
+
+        let a_pre = self.preamp.sample_alpha(fs);
+        let a_chain = self.chain_gate.sample_alpha(fs);
+        let a_wire = self.bypass_wire.sample_alpha(fs);
+        let a_fad = self.fader.sample_alpha(fs);
+        let a_bfad = self.bypass_fader.sample_alpha(fs);
+
+        // Zero-CPU digital-silence fast path (never truncates FX/reverb/filter tails!)
+        if block_peak_abs(input) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(input.len());
+            let tail_sec = if self.fx.has_active_tail() { 2.2 } else { 0.25 };
+            let tail_samples = (tail_sec * fs) as usize;
+            if self.silent_samples > tail_samples
+                && self.preamp.is_settled()
+                && self.chain_gate.is_settled()
+                && self.bypass_wire.is_settled()
+                && self.fader.is_settled()
+                && self.bypass_fader.is_settled()
+            {
+                if !self.sleeping {
+                    self.hpf.reset_and_snap();
+                    self.eq_low.reset_and_snap();
+                    self.eq_mid.reset_and_snap();
+                    self.eq_high.reset_and_snap();
+                    self.comp.reset_state();
+                    self.sleeping = true;
+                }
+                if self.active {
+                    self.meter.feed_silence(input.len());
+                }
+                self.comp_gr = 0.0;
+                return;
+            }
+        } else {
+            self.silent_samples = 0;
+            self.sleeping = false;
+        }
+
+        // Fast pure-wire bypass path once settled (zero EQ/comp/preamp boost CPU!)
+        if self.dsp_bypassed
+            && self.chain_gate.is_settled()
+            && self.chain_gate.value_f64() < 1e-6
+            && self.bypass_wire.is_settled()
+        {
+            self.was_in_fast_bypass = true;
+            self.dry.clear();
+            for (i, &(in_l, in_r)) in input.iter().enumerate() {
+                let rl = sanitize_f32(in_l);
+                let rr = sanitize_f32(in_r);
+                // Keep smoothers warm so leaving bypass never jumps
+                let _ = self.preamp.next_sample(a_pre);
+                let _ = self.fader.next_sample(a_fad);
+                let bf = self.bypass_fader.next_sample(a_bfad) as f32;
+                self.dry.push((rl, rr));
+                if let Some(dst) = bus.get_mut(i) {
+                    dst.0 += rl * bf;
+                    dst.1 += rr * bf;
+                }
+            }
+            if self.active {
+                self.meter.feed(&self.dry);
+            }
+            self.comp_gr = 0.0;
+            return;
+        }
+
+        // Leaving fast bypass: flush frozen filter/compressor states cleanly BEFORE
+        // crossfading wet in from 0.000 (eliminates 100% of un-bypass pops/scratches!)
+        if self.was_in_fast_bypass {
+            self.was_in_fast_bypass = false;
+            self.hpf.reset_and_snap();
+            self.eq_low.reset_and_snap();
+            self.eq_mid.reset_and_snap();
+            self.eq_high.reset_and_snap();
+            self.comp.reset_state();
+        }
+
+        self.hpf.tick(dt);
+        self.eq_low.tick(dt);
+        self.eq_mid.tick(dt);
+        self.eq_high.tick(dt);
+        self.comp.tick(dt);
+
+        // Stage 1: per-sample smoothed preamp into `scratch` (wet) and raw into `dry` (wire)
+        self.dry.clear();
+        self.scratch.clear();
+        for &(in_l, in_r) in input.iter() {
+            let rl = sanitize_f32(in_l);
+            let rr = sanitize_f32(in_r);
+            let pre = self.preamp.next_sample(a_pre) as f32;
+            self.dry.push((rl, rr));
+            self.scratch.push((rl * pre, rr * pre));
+        }
+        if self.active {
+            // Pre-fader meter tap (post-preamp, matching hardware consoles)
+            self.meter.feed(&self.scratch);
+        }
+
+        // Skip wet DSP + pan completely if fader is fully muted & settled
+        if self.fader.is_settled()
+            && self.fader.value_f64() <= 1e-7
+            && self.bypass_fader.is_settled()
+            && self.bypass_fader.value_f64() <= 1e-7
+        {
+            self.comp_gr = 0.0;
+            return;
+        }
+
+        // Stage 2: Wet 64-bit SVF HPF -> 3-Band EQ -> FX Rack -> VCA Comp -> Per-sample Pan
+        self.hpf.process_block(&mut self.scratch);
+        self.eq_low.process_block(&mut self.scratch);
+        self.eq_mid.process_block(&mut self.scratch);
+        self.eq_high.process_block(&mut self.scratch);
+        self.fx.process(&mut self.scratch, dt);
+        self.comp.process_block(&mut self.scratch);
+        self.comp_gr = -self.comp.reduction_db();
+        self.panner.process_block(&mut self.scratch);
+
+        // Stage 3: Per-sample smoothed bypass crossfade + fader into bus sum (ZERO zipper!)
+        for i in 0..self.dry.len() {
+            let ch_g = self.chain_gate.next_sample(a_chain);
+            let wr_g = self.bypass_wire.next_sample(a_wire);
+            let fad = self.fader.next_sample(a_fad);
+            let bfad = self.bypass_fader.next_sample(a_bfad);
+            let (dl, dr) = self.dry[i];
+            let (wl, wr) = self.scratch[i];
+            let out_l = (wl as f64) * ch_g * fad + (dl as f64) * wr_g * bfad;
+            let out_r = (wr as f64) * ch_g * fad + (dr as f64) * wr_g * bfad;
+            if let Some(dst) = bus.get_mut(i) {
+                dst.0 += out_l as f32;
+                dst.1 += out_r as f32;
+            }
+        }
+    }
+
+    pub fn comp_gr_db(&self) -> f32 {
+        self.comp_gr
+    }
+}

@@ -228,7 +228,7 @@ export const HELP_CATEGORIES: HelpCategory[] = [
             kind: 'list',
             items: [
               'Alignment math: delay a rear or balcony zone by its distance offset ÷ 343 m/s so wavefronts arrive together with the mains.',
-              'LR24 / BW18 matrix — the crossover slopes used by default (Linkwitz-Riley 24 dB/oct for crossovers, Butterworth 18 dB/oct for the sub low-pass).',
+              'Output rails provide LR12 and LR24 filters. Legacy BW18 settings migrate to LR24 because the previous 18 dB/octave filter was not a valid third-order Butterworth implementation.',
               'EMERGENCY MUTE stops all zones at once; the per-zone enable keys remain independent during a service.',
             ],
           },
@@ -451,7 +451,7 @@ export const HELP_CATEGORIES: HelpCategory[] = [
           {
             kind: 'steps',
             items: [
-              'METHOD 1 — Native Rust 64-Bit WASAPI Process-Exclusion Loopback (zero virtual driver): captures Spotify, YouTube, ProPresenter, or any Windows audio app directly inside the Rust engine while excluding HKM itself so no feedback loop can occur.',
+              'METHOD 1 — Web Audio getDisplayMedia (zero driver): pick a browser tab, Spotify, YouTube or OS media audio. The picker enforces selfBrowserSurface: "exclude" so this console can never capture itself, and suppresses local playback so the source is not doubled acoustically.',
               'METHOD 2 — Specialized virtual interface: a VB-Audio Cable, BlackHole, Stereo Mix or VoiceMeeter device shows up as a specialized input with zero picker dialogs and no admin rights. Click Refresh Hardware after installing one, or after enabling Stereo Mix in Windows Sound settings.',
             ],
           },

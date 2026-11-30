@@ -32,6 +32,7 @@ import {
 } from '../utils/outputRailDefaults.ts';
 import {
   DEFAULT_BASS_DI_CONFIG,
+  DEFAULT_CLARITY_CONFIG,
   DEFAULT_DSP_CONFIG,
   DEFAULT_SPEAKER_ZONES,
   HARDWARE_CATALOG,
@@ -315,7 +316,16 @@ export function useConsoleSession({
             const cleaned = sanitizeAndAutoNameChannels(data.channels);
             setChannels(cleaned);
           }
-          if (data.dsp && typeof data.dsp === 'object') setDsp(data.dsp);
+          if (data.dsp && typeof data.dsp === 'object') {
+            setDsp({
+              ...DEFAULT_DSP_CONFIG,
+              ...data.dsp,
+              clarity: {
+                ...DEFAULT_CLARITY_CONFIG,
+                ...(data.dsp.clarity ?? {}),
+              },
+            });
+          }
           if (typeof data.activePresetId === 'string') {
             const matchedPreset = SERVICE_PRESETS.find((p) => p.id === data.activePresetId);
             if (matchedPreset) setActivePreset(matchedPreset);
@@ -332,7 +342,7 @@ export function useConsoleSession({
                 : undefined;
               const cleanOutLabel =
                 !rawZone.hardwareOutput || /^(Out \d|Aux \d)/i.test(rawZone.hardwareOutput)
-                  ? 'System Default Output'
+                  ? 'Follows Main PA'
                   : rawZone.hardwareOutput;
 
               if (rawZone.id === 'zone-main-l' || rawZone.id === 'zone-main-r') {
@@ -933,9 +943,68 @@ export function useConsoleSession({
   const handleResetDsp = useCallback(() => {
     setDsp((prev) => {
       setUndoStack((u) => [prev, ...u].slice(0, 15));
-      return DEFAULT_DSP_CONFIG;
+      return { ...DEFAULT_DSP_CONFIG, bypassed: false };
     });
-    logAudit('Reset DSP Configuration', 'Restored master DSP parameters to default factory baseline.', 'operator');
+    logAudit('Reset DSP Configuration', 'Restored master DSP parameters to clean Studio Clarity unity baseline.', 'operator');
+  }, [logAudit]);
+
+  const handleResetConsoleClean = useCallback(() => {
+    setDsp((prev) => {
+      setUndoStack((u) => [prev, ...u].slice(0, 15));
+      return { ...DEFAULT_DSP_CONFIG, bypassed: false };
+    });
+    setChannels((prev) =>
+      prev.map((ch) => {
+        const assigned = Boolean(ch.hardwareInputId);
+        const isMic = (ch.role || '').toLowerCase().includes('mic');
+        return {
+          ...ch,
+          gainDb: assigned ? 24 : 0,
+          faderDb: assigned ? 0 : -48,
+          padDb: false,
+          polarityInverted: false,
+          solo: false,
+          pan: 0,
+          hpfHz: assigned && isMic ? 80 : 20,
+          eqLowDb: 0,
+          eqMidDb: 0,
+          eqMidFreqHz: 1200,
+          eqHighDb: 0,
+          compEnabled: false,
+          compThresholdDb: -18,
+          compRatio: 3.0,
+          fxRack: defaultFxRackState(),
+        };
+      })
+    );
+    setZones((prev) =>
+      prev.map((z) => {
+        const isMain = z.role === 'main-lr';
+        const isSub = z.role === 'sub';
+        return {
+          ...z,
+          levelDb: 0,
+          delayMs: 0,
+          distanceMeters: 0,
+          polarityInverted: false,
+          limiterDb: -1.0,
+          eqEnabled: true,
+          eqBands: createDefaultOutputEqBands(z.id),
+          amp: createDefaultOutputAmp(-1.0),
+          crossover: createDefaultOutputCrossover(
+            z.role,
+            isSub ? 90 : isMain ? 20 : 100,
+            isMain ? 'None' : 'LR24'
+          ),
+        };
+      })
+    );
+    logAudit(
+      'Clean Console Unity Reset',
+      'Reset Master DSP (Studio Clarity), input strip DSP knobs, and output rails to distortion-free unity gain staging.',
+      'operator'
+    );
+    toastSuccess('Console reset to clean Studio Clarity unity staging (zero clip, full stereo).');
   }, [logAudit]);
 
   const handleUndoLastDsp = useCallback(() => {
@@ -999,6 +1068,13 @@ export function useConsoleSession({
         }
         if (patch.mute === undefined) {
           resolvedPatch.mute = false;
+        }
+        if (patch.hpfHz === undefined) {
+          const nextRole = (resolvedPatch.role ?? target.role ?? '').toLowerCase();
+          resolvedPatch.hpfHz = nextRole.includes('mic') ? 80 : 20;
+        }
+        if (patch.compEnabled === undefined) {
+          resolvedPatch.compEnabled = false;
         }
       }
 
@@ -1250,7 +1326,7 @@ export function useConsoleSession({
           eqBands: createDefaultOutputEqBands(newId),
           crossover: createDefaultOutputCrossover(role, 90, 'LR24'),
           amp: createDefaultOutputAmp(-1.0),
-          hardwareOutput: 'System Default Output',
+          hardwareOutput: 'Follows Main PA',
         });
         logAudit('Added Output Bus/Zone', created.name, 'operator');
         return [...prev, created];
@@ -1471,6 +1547,7 @@ export function useConsoleSession({
     handleToggleTotalBypass,
     handleUpdateDsp,
     handleResetDsp,
+    handleResetConsoleClean,
     handleUndoLastDsp,
     handleUpdateChannel,
     handleUpdateChannelFx,

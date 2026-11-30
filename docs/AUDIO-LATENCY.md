@@ -1,78 +1,65 @@
-# Audio Latency in HKM Audio System — What to Expect and How to Reach the Floor
+# Audio Latency in HKM
 
-This guide explains every millisecond between "sound exists digitally" and
-"sound leaves your speakers", what HKM has already squeezed out, and what only
-kernel-mode audio (ASIO-class drivers) could remove. It exists so you can
-verify you are on the floor — and know when a delay you hear is intentional
-(zone alignment) rather than a bug.
+## Current audio path
 
-## The short version
+The Windows desktop application runs capture, DSP, and output in the Rust
+engine under `src-tauri/src/engine/`. Windows endpoint I/O is WASAPI. The
+WebView sends control parameters and receives meters; audio samples do not
+travel through a Web Audio worklet or a JavaScript output graph. The browser
+build is a control-surface preview and does not run the native real-time
+engine.
 
-| Path | Typical total | Floor |
-|---|---|---|
-| Desktop audio → speakers (shared mode) | ≈ 18 ms | Windows engine + 5 ms adaptive cushion |
-| Desktop audio → speakers (exclusive mode, 5 ms-capable DAC) | ≈ 8–13 ms | One exclusive period + worklet cadence |
-| Mic/line → speakers | ≈ 8 ms shared / 1–6 ms exclusive | **plus** the browser's own input buffer (~10–20 ms, Chrome-governed) |
-| Video lips on the same screen | will always look ~20–50 ms early | physics: the video decoder adds its own delay — do **not** judge sync by lip movement |
+Latency depends on the selected endpoint, its driver, the WASAPI mode and
+period, source type, and any configured zone delay. There is no fixed “HKM
+latency” figure that applies to every computer or installation.
 
-For live-sound sync judgement: clap in front of the live microphone and listen
-to the PA, or compare against an acoustic source. That is the loop your
-congregation hears.
+## Read the live engine status
 
-## Where the milliseconds went (full ledger)
+When the engine is running, the native status reports:
 
-1. **The source application's own output buffer** — 0–30 ms+. A browser
-   playing YouTube, a video player, a DAW: all buffer audio before it ever
-   reaches Windows. No downstream app can remove this.
-2. **Loopback capture cushion — 4–10 ms, adaptive.** Windows delivers
-   loopback packets on its ~10 ms render cadence, so capture starts with a
-   cadence-matched 10 ms cushion; after the feed proves healthy it decays
-   frame-by-frame toward a 4 ms floor, and if the machine ever starves the
-   buffer it regrows (15 ms ceiling) so a weak machine self-heals instead of
-   stuttering.
-3. **Web Audio worklet quantum — 2.7 ms.** The AudioWorklet specification
-   fixes the render quantum at 128 frames at 48 kHz. This is the grain size
-   of all JS-side processing; it cannot be smaller.
-4. **IPC handoff — ~0.1–0.5 ms.** Raw bytes over a Tauri channel. Negligible.
-5. **Console DSP — one quantum.** EQ/comp/limiting runs in-place inside the
-   same 128-frame callback; it adds zero additional buffering.
-6. **Shared-mode writer cushion — 5 ms, adaptive.** The WASAPI writer holds a
-   small padding target (240 frames) so a ~5 ms browser/IPC hiccup cannot
-   cause an underrun. If your machine proves jittery, it grows in 5 ms steps
-   and stays grown — that is a deliberate trade of a few ms for zero glitches.
-7. **The Windows shared audio engine — ~10 ms.** The shared-mode mixer's own
-   scheduling quantum. This is why exclusive mode exists.
-8. **Exclusive-mode period — 5 ms on pro DACs, 10 ms default.** One period is
-   always queued in the endpoint. HKM tries 5 ms first and falls back
-   automatically (10 → 20 ms, then PCM16 variants) per device capability.
-9. **DAC/analogue group delay — ~1 ms.** Hardware.
+- `sampleRate` — the active render rate.
+- `periodFrames` — frames in the active render period.
+- `renderMode` — shared or exclusive mode for the active stream.
+- `renderChannels` and `renderEndpoint` — current output layout and endpoint.
+- `underruns`, `overruns`, and callback timing statistics — indicators of
+  whether the selected period is stable on this machine.
+- `reportedLatencyMs` — HKM's engine estimate, calculated as the render period
+  duration plus 5 ms when the main DSP chain is active. The estimate omits
+  capture buffering, Windows/device-internal buffering, DAC group delay, and
+  acoustic propagation, so it is not an end-to-end measurement.
 
-## How to reach the floor
+For the reported period duration, use:
 
-1. **Arm exclusive mode** on your output device (per-jack routing view).
-   On a DAC that accepts a 5 ms period this removes the shared engine and
-   roughly halves total latency. If the device rejects 5 ms, HKM silently
-   falls back to 10 ms — the status line shows which period was armed
-   (e.g. `exclusive 2ch/32bit · 5ms f32 (240 frames/period)`).
-2. **Close other audio apps** while arming exclusive — only one app can hold
-   an endpoint in exclusive mode.
-3. **Check zone alignment delays are 0** unless you placed speakers far apart
-   on purpose (Speaker Zones module). Since v1.1.3 every alignment delay
-   ships at 0 — any delay you hear there is one you configured.
-4. **Wired headphones directly on the interface** remove room/speaker path
-   delay when testing.
+```text
+period duration (ms) = periodFrames / sampleRate × 1000
+```
 
-## What "zero latency" means here
+## Shared and exclusive mode
 
-True zero does not exist in digital audio — even one 128-frame worklet
-quantum is 2.7 ms, and Windows itself adds at least its engine quantum in
-shared mode. HKM's controllable chain is now at its floor: every remaining
-millisecond is either (a) a structural Windows/WebKit constant, (b) an
-adaptive cushion that exists to prevent audible glitches, or (c) a delay you
-configured deliberately. If you measure more than the table above, run
-Hardware Diagnostics → it logs underrun/starvation events and the cushion
-levels the environment settled at, which pinpoints which cushion your machine
-needed to grow.
+WASAPI shared mode allows other applications to use the endpoint and lets the
+Windows audio engine mix streams. Exclusive mode requests endpoint ownership
+and a format/period accepted by the driver; it may prevent other applications
+from playing to that endpoint. If an exclusive request cannot be opened, HKM's
+engine can recover using shared mode. Check the live `renderMode` instead of
+assuming a requested mode became active.
 
-The full stage-by-stage engineering ledger lives in
-`src-tauri/src/win_audio.rs` (module documentation).
+The current console's normal output route uses the engine's configured mode.
+The single-speaker/APO suppression control selects a native output path but
+does not expose an exclusive-mode selector. Do not describe that control as
+exclusive output.
+
+## Find the cause of audible delay
+
+1. Check the active endpoint, render mode, sample rate, period, and underrun
+   count in Hardware Diagnostics.
+2. Confirm input capture is coming from the intended device or Windows process
+   loopback source. Resampling and capture buffering are outside the
+   `reportedLatencyMs` estimate.
+3. Check each output zone's configured alignment delay. Zone delay is
+   intentional DSP and is independent of the WASAPI period.
+4. Measure the path with a loopback or acoustic measurement setup if you need
+   end-to-end timing. The live engine estimate is not a substitute for that
+   measurement.
+
+Use conservative monitor levels during tests. For a distributed PA, verify
+delay, polarity, crossover summation, and coverage at the listening positions.

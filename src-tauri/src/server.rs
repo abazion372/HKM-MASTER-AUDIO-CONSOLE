@@ -1,7 +1,7 @@
 //! Embedded Next.js standalone server lifecycle.
 //!
 //! In development (`cargo tauri dev`), `beforeDevCommand` runs `npm run dev` on
-//! `http://localhost:3000` and Tauri points the webview at `devUrl` directly —
+//! `http://localhost:3900` and Tauri points the webview at `devUrl` directly —
 //! nothing here spawns.
 //!
 //! In production, the NSIS installer lays down:
@@ -26,7 +26,7 @@ use crate::chrono_local_timestamp;
 use tauri::{AppHandle, Manager};
 
 const DEFAULT_PORT: u16 = 37741;
-const DEV_URL: &str = "http://localhost:3000";
+const DEV_URL: &str = "http://localhost:3900";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_POLL: Duration = Duration::from_millis(200);
 
@@ -85,7 +85,7 @@ pub async fn ensure_server(app: &AppHandle) -> Result<String, String> {
             state.set_base_url(url.clone());
             return Ok(url);
         }
-        // If Next.js dev server is listening on port 3000, wait up to 12 seconds for
+        // If Next.js dev server is listening on port 3900, wait up to 12 seconds for
         // its cold Turbopack compile instead of timing out at 800 ms and falling back
         // to an older standalone bundle!
         if is_dev_server_ready(DEV_URL) {

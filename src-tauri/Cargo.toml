@@ -14,23 +14,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tauri = { version = "2", features = [] }
-# MUST be registered as the FIRST plugin in lib.rs (see single-instance docs).
-tauri-plugin-single-instance = "2"
-tauri-plugin-updater = "2"
-tauri-plugin-opener = "2"
-# Localhost-only HTTP bridge for desktop_api_request — no TLS features needed.
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
-# Native 64-bit real-time audio engine (100% pure Rust — zero C++/clang/SDK deps)
-rtrb = "0.3"
-rubato = "0.16"
-realfft = "3.4"
-
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+# Native audio engine I/O — WASAPI capture (mic/loopback) and render
+# (shared/exclusive). Same crate family CamillaDSP builds on.
+wasapi = "0.28"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Media_Audio",
@@ -46,9 +34,29 @@ windows = { version = "0.58", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Optimize real-time 64-bit audio DSP even in dev builds so local testing runs
-# ice-cold (<1% CPU) instead of 20x slower unoptimized debug loops.
+[dependencies]
+# --- HKM native audio engine (platform-independent DSP core) ---
+# Lock-free hot-path config snapshots (read once per audio block).
+arc-swap = "1"
+# Realtime-safe SPSC ring buffers between WASAPI I/O threads and the graph.
+rtrb = "0.4"
+# High-quality synchronous (sinc) resampling for device-rate != engine-rate.
+rubato = "0.16"
+# FFT for the native telemetry analyzer (spectra, feedback/hum detection).
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+# MUST be registered as the FIRST plugin in lib.rs (see single-instance docs).
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-opener = "2"
+# Localhost-only HTTP bridge for desktop_api_request — no TLS features needed.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
 [profile.dev]
+# Real-time audio DSP & WASAPI event loops MUST stay below the 5-10 ms hardware
+# deadline even when testing debug builds locally.
 opt-level = 2
 
 [profile.dev.package."*"]
@@ -57,6 +65,8 @@ opt-level = 3
 [profile.release]
 codegen-units = 1
 lto = true
+# Real-time DSP (sinc resampling, FFT convolution, biquad banks) needs
+# throughput, not small binaries.
 opt-level = 3
 panic = "abort"
 strip = true

@@ -12,12 +12,12 @@ interface GlobalSearchModalProps {
 }
 
 const WORKSPACE_LIST: { id: ModuleId; label: string; group: string }[] = [
-  { id: 'mixing', label: 'Stage 1 · Mixing Console, Inputs & FX Bay', group: 'Signal Flow' },
-  { id: 'dsp', label: 'Stage 2 · Main DSP Processor', group: 'Signal Flow' },
-  { id: 'eq', label: 'Stage 3 · Per-Output 20-Band Parametric EQ', group: 'Signal Flow' },
-  { id: 'crossover', label: 'Stage 4 · Per-Output Crossover (HPF/LPF)', group: 'Signal Flow' },
-  { id: 'amplifier', label: 'Stage 5 · Per-Output Power Amplifiers', group: 'Signal Flow' },
-  { id: 'speakers', label: 'Stage 6 · Speakers & Traceable Patchbay', group: 'Signal Flow' },
+  { id: 'mixing', label: 'Mixer · Inputs & FX', group: 'Console' },
+  { id: 'dsp', label: 'Main DSP', group: 'Console' },
+  { id: 'eq', label: 'Output EQ', group: 'Console' },
+  { id: 'crossover', label: 'Output Crossover', group: 'Console' },
+  { id: 'amplifier', label: 'Output Amplifiers', group: 'Console' },
+  { id: 'speakers', label: 'Speaker Patchbay', group: 'Console' },
   { id: 'feedback', label: 'Feedback Analyzer & Ring-Out (RTA)', group: 'Utilities' },
   { id: 'acoustics', label: 'Room Acoustics & RT60', group: 'Utilities' },
   { id: 'livestream', label: 'Livestream & OBS Sync', group: 'Utilities' },

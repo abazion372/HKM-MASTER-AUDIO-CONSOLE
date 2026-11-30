@@ -1,4 +1,12 @@
-# Task 2b — >8-Channel Discrete Jack Topology + Native Jack Hints
+# Historical Task 2b — >8-Channel Discrete Jack Topology + Native Jack Hints
+
+> Historical implementation notes: the browser probing, simulated-card,
+> label-matching, and inferred-jack behavior below were superseded by the
+> native endpoint/topology audit. The current contract is documented in
+> [Physical Output Routing](../docs/DISCRETE-JACK-ROUTING.md) and the
+> [Dashboard Audio Routing Audit](../docs/DASHBOARD-AUDIO-ROUTING-AUDIT.md).
+> Keep this file only as a record of the earlier task; do not use it as current
+> implementation guidance.
 
 Status: COMPLETE. All quality gates pass (`bun run lint` clean, `bunx tsc --noEmit` clean, dev server hot-reloads with no compile errors).
 

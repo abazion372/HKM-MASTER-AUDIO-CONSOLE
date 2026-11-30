@@ -17,8 +17,13 @@ cd HKM-MASTER-AUDIO-CONSOLE
 bun install
 bun run db:generate
 bun run db:push
-bun run dev                        # web app  → http://localhost:3000
+bun run dev                        # control surface → http://localhost:3900
 ```
+
+The browser build is a UI/control preview. The production audio engine and
+Windows connector discovery run in the Tauri desktop app using the Rust/WASAPI
+backend. See [Physical Output Routing](docs/DISCRETE-JACK-ROUTING.md) before
+changing endpoint or jack-routing behavior.
 
 Optional, for remote-companion features:
 
@@ -35,7 +40,7 @@ cd mini-services/audio-ws && bun run dev    # ws://localhost:3030
 - **State**: Zustand for client state, TanStack Query for server state, the JSON store (`src/lib/hkm-store.ts`) for shared console state.
 - **Styling**: Tailwind CSS 4 utility classes with the project theme tokens (`bg-background`, `text-primary-foreground`, ...). Avoid hardcoded hex colors.
 - **Data**: the Prisma schema lives in `prisma/schema.prisma`; primitive types only (no arrays). Run `bun run db:push` after schema changes.
-- **Realtime**: all realtime features go through the WebSocket mini-service in `mini-services/audio-ws` — do not introduce alternative transport mechanisms.
+- **Realtime**: companion synchronization uses the WebSocket mini-service in `mini-services/audio-ws`; audio capture, DSP, endpoint enumeration, and rendering use the native Rust engine through Tauri commands.
 
 ## Code Quality
 

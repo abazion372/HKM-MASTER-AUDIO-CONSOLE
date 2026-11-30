@@ -7,8 +7,6 @@
   ],
   "remote": {
     "urls": [
-      "http://localhost:3000/*",
-      "http://127.0.0.1:3000/*",
       "http://127.0.0.1:37741/*",
       "http://127.0.0.1:37742/*",
       "http://127.0.0.1:37743/*",
@@ -18,7 +16,9 @@
       "http://127.0.0.1:37747/*",
       "http://127.0.0.1:37748/*",
       "http://127.0.0.1:37749/*",
-      "http://127.0.0.1:37750/*"
+      "http://127.0.0.1:37750/*",
+      "http://localhost:3900/*",
+      "http://127.0.0.1:3900/*"
     ]
   },
   "permissions": [
@@ -28,17 +28,16 @@
     "opener:default",
     "allow-desktop-api-request",
     "allow-desktop-audio-status",
+    "allow-engine-list-devices",
+    "allow-engine-start",
+    "allow-engine-stop",
+    "allow-engine-apply-config",
+    "allow-engine-get-status",
+    "allow-engine-get-meters",
+    "allow-engine-get-telemetry",
+    "allow-engine-get-spectrum",
+    "allow-engine-restart",
     "allow-list-desktop-audio-sessions",
-    "allow-native-engine-list-devices",
-    "allow-native-engine-start",
-    "allow-native-engine-stop",
-    "allow-native-engine-update-channels",
-    "allow-native-engine-update-dsp",
-    "allow-native-engine-update-zones",
-    "allow-native-engine-update-monitor",
-    "allow-native-engine-set-output-device",
-    "allow-native-engine-status",
-    "allow-native-engine-telemetry",
     "allow-set-desktop-audio-source-isolation",
     "allow-get-apo-status",
     "allow-set-apo-dry-suppression",

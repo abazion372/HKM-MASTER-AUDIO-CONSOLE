@@ -22,6 +22,7 @@ import {
   Gauge,
 } from 'lucide-react';
 import type {
+  AudioOutputDevice,
   AudioSourceSimulation,
   ConsoleThemeId,
   DriverBackend,
@@ -36,11 +37,6 @@ import type {
   SystemAudioBridgeState,
   SystemAudioCaptureMethod,
 } from '../audio/systemAudioBridge.ts';
-import {
-  liveAudioEngine,
-  type NativeDriverPreference,
-  type NativeEngineStatus,
-} from '../audio/liveAudioEngine.ts';
 
 interface TopBarProps {
   venueName: string;
@@ -75,7 +71,7 @@ interface TopBarProps {
   onOpenShortcuts: () => void;
   shortcutsArmed: boolean;
   inputDevices?: MediaDeviceInfo[];
-  outputDevices?: MediaDeviceInfo[];
+  outputDevices?: AudioOutputDevice[];
   activeOutputDeviceId?: string;
   onSelectOutputDevice?: (deviceId: string) => void;
   dsp?: DspConfig;
@@ -97,9 +93,6 @@ interface TopBarProps {
     device: { deviceId: string | null; label?: string | null; groupId?: string | null },
     autoStartOrRestart?: boolean
   ) => void;
-  /** Training-mode simulated 7.1 PCIe jack card (discrete output jack routing). */
-  simulatedSurroundCard?: boolean;
-  onToggleSimulatedSurroundCard?: () => void;
 }
 
 const THEME_OPTIONS: { id: ConsoleThemeId; label: string }[] = [
@@ -158,26 +151,9 @@ const TopBarInner: React.FC<TopBarProps> = ({
   specializedDesktopInputs = [],
   onSelectDesktopCaptureMethod,
   onSelectSpecializedDesktopDevice,
-  simulatedSurroundCard = false,
-  onToggleSimulatedSurroundCard,
 }) => {
   const [showToolsPopover, setShowToolsPopover] = useState(false);
-  const [nativeStatus, setNativeStatus] = useState<NativeEngineStatus | null>(() =>
-    liveAudioEngine.getNativeStatus()
-  );
-  const [driverPref, setDriverPref] = useState<NativeDriverPreference>(() =>
-    liveAudioEngine.getDriverPreference()
-  );
   const toolsRef = React.useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setNativeStatus(liveAudioEngine.getNativeStatus());
-    if (!engineRunning) return;
-    const id = window.setInterval(() => {
-      setNativeStatus(liveAudioEngine.getNativeStatus());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [engineRunning, totalBypassed]);
   const [tapFlash, setTapFlash] = useState(false);
   const [clockStr, setClockStr] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
@@ -260,38 +236,9 @@ const TopBarInner: React.FC<TopBarProps> = ({
             AUDIO DSP ENGINE
           </span>
           <span className="text-[10px] font-sans text-slate-400 tracking-wide whitespace-nowrap truncate">
-            HKM MASTER CONSOLE · NATIVE 64-BIT
+            HKM MASTER CONSOLE
           </span>
         </div>
-        {engineRunning && nativeStatus && (
-          <div
-            title={`${nativeStatus.backend} · Out: ${nativeStatus.outputDeviceName} · Latency: ${nativeStatus.roundTripLatencyMs.toFixed(1)} ms · XRuns: ${nativeStatus.xruns}`}
-            className={`hidden xl:flex items-center gap-1.5 px-2 py-0.5 rounded border font-mono text-[9.5px] font-bold tracking-wider whitespace-nowrap ${
-              totalBypassed
-                ? 'bg-amber-500/15 border-amber-400/60 text-amber-300'
-                : nativeStatus.exclusiveMode
-                  ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-300'
-                  : 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
-            }`}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-current" />
-            <span>
-              {totalBypassed
-                ? 'WIRE BYPASS'
-                : nativeStatus.backend.includes('ASIO')
-                  ? 'ASIO'
-                  : nativeStatus.exclusiveMode
-                    ? 'WASAPI EXCL'
-                    : nativeStatus.rawMode
-                      ? 'WASAPI RAW'
-                      : 'WASAPI'}
-            </span>
-            <span className="opacity-80">
-              {(nativeStatus.sampleRate / 1000).toFixed(1)}kHz · {nativeStatus.bitDepth}b ·{' '}
-              {nativeStatus.roundTripLatencyMs.toFixed(1)}ms
-            </span>
-          </div>
-        )}
       </div>
 
       {/* Right Zone: Engine Transport, Tools Popover, Lock Pill, Service Mode & Live Clock */}
@@ -335,20 +282,6 @@ const TopBarInner: React.FC<TopBarProps> = ({
           <span className="hidden sm:inline">
             {monitorAudible && !emergencyMuted ? 'MON ON' : 'MON'}
           </span>
-        </button>
-
-        {/* True Bit-Exact Wire Bypass A/B Switch */}
-        <button
-          type="button"
-          onClick={onToggleTotalBypass}
-          title="True Bit-Exact Wire Bypass (out[i] = in[i]): skips all channel, master, EQ, crossover & limiter DSP for direct A/B reference"
-          className={`h-7 px-2 rounded border font-mono text-[10px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-            totalBypassed
-              ? 'bg-amber-500/25 border-amber-400/80 text-amber-200 shadow-[0_0_10px_rgba(245,158,11,0.3)]'
-              : 'bg-[#10151C] border-[#293442] text-slate-300 hover:border-amber-400/50 hover:text-amber-100'
-          }`}
-        >
-          <span>{totalBypassed ? 'WIRE BYP' : 'BYPASS'}</span>
         </button>
 
         {/* System CPU and telemetry scheduling status (opens Hardware Diagnostics) */}
@@ -422,73 +355,6 @@ const TopBarInner: React.FC<TopBarProps> = ({
                   </select>
                 </div>
 
-                {/* Native Rust 64-Bit Hardware Driver Mode */}
-                <div>
-                  <label className="flex items-center justify-between text-[10px] text-slate-400 uppercase mb-1">
-                    <span>Native 64-Bit Driver Mode</span>
-                    {nativeStatus?.running && (
-                      <span className="text-emerald-300 font-bold">
-                        {nativeStatus.exclusiveMode ? 'BIT-PERFECT' : nativeStatus.rawMode ? 'APO BYPASS' : 'SHARED'}
-                      </span>
-                    )}
-                  </label>
-                  <select
-                    aria-label="Native 64-Bit Driver Mode"
-                    value={driverPref}
-                    onChange={(e) => {
-                      const next = e.target.value as NativeDriverPreference;
-                      setDriverPref(next);
-                      void liveAudioEngine.setDriverPreference(next).then(() => {
-                        setNativeStatus(liveAudioEngine.getNativeStatus());
-                      });
-                    }}
-                    className="w-full h-8 px-2 rounded border border-[#293544] bg-[#090D12] text-slate-200 text-[11px] focus:outline-none focus:border-emerald-400"
-                  >
-                    <option value="auto">Auto (WASAPI Exclusive → Shared RAW)</option>
-                    <option value="wasapi-exclusive">WASAPI Exclusive (Bit-Perfect, Zero APO)</option>
-                    <option value="wasapi-raw">WASAPI Shared RAW (APO Bypass, Multi-App)</option>
-                    <option value="asio">Steinberg ASIO (Pro Audio Interface)</option>
-                  </select>
-                  {nativeStatus?.running && (
-                    <div className="mt-1 text-[9.5px] text-slate-400 truncate">
-                      {nativeStatus.backend} · {nativeStatus.roundTripLatencyMs.toFixed(1)} ms · XRuns: {nativeStatus.xruns}
-                    </div>
-                  )}
-                </div>
-
-                {onToggleSimulatedSurroundCard && (
-                  <div className="p-2 rounded border border-[#243445] bg-[#080C12] flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-[9.5px] font-bold text-cyan-300 uppercase flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-sm border border-white/25" style={{ backgroundColor: '#22C55E' }} />
-                        Simulated 7.1 PCIe Jack Card
-                      </div>
-                      <div className="text-[9px] text-slate-400 leading-snug mt-0.5">
-                        Training mode — separate FRONT / REAR / CENTER-SUB / SIDE jack outputs on the Outputs tab.
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={simulatedSurroundCard}
-                      aria-label="Toggle simulated 7.1 PCIe jack card"
-                      onClick={() => onToggleSimulatedSurroundCard()}
-                      className={`shrink-0 w-11 h-6 rounded-full border transition-all cursor-pointer relative ${
-                        simulatedSurroundCard
-                          ? 'bg-amber-500/70 border-amber-300/70'
-                          : 'bg-[#0D141C] border-[#2A3646]'
-                      }`}
-                    >
-                      <span
-                        className={`absolute top-0.5 w-4.5 h-4.5 rounded-full bg-slate-200 transition-all ${
-                          simulatedSurroundCard ? 'left-[22px]' : 'left-0.5'
-                        }`}
-                        style={{ width: 18, height: 18 }}
-                      />
-                    </button>
-                  </div>
-                )}
-
                 {audioSource === 'desktop-audio' && desktopBridgeState && (
                   <div className="p-2 rounded border border-[#243445] bg-[#080C12] space-y-1.5">
                     <div className="flex items-center justify-between text-[9.5px]">
@@ -511,13 +377,38 @@ const TopBarInner: React.FC<TopBarProps> = ({
                     </div>
 
                     {onSelectDesktopCaptureMethod && (
-                      <div className="grid grid-cols-1 gap-1">
+                      <div className="grid grid-cols-2 gap-1">
                         <button
                           type="button"
-                          onClick={() => void onSelectDesktopCaptureMethod('native-wasapi', true)}
-                          className="py-1.5 px-2 rounded border border-emerald-400/70 bg-emerald-500/20 text-emerald-200 text-[9.5px] font-semibold cursor-pointer"
+                          onClick={() => void onSelectDesktopCaptureMethod('display-media', true)}
+                          className={`py-1 px-1.5 rounded border text-[9.5px] font-semibold cursor-pointer ${
+                            desktopBridgeState.method === 'display-media'
+                              ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                              : 'border-[#253140] bg-[#0C1219] text-slate-400 hover:text-white'
+                          }`}
                         >
-                          Native Rust WASAPI Process-Exclusion Loopback ({specializedDesktopInputs.length})
+                          Tab / System Picker
+                        </button>
+                        <button
+                          type="button"
+                          disabled={specializedDesktopInputs.length === 0}
+                          onClick={() => {
+                            const first = specializedDesktopInputs[0];
+                            if (first?.deviceId === 'native-desktop-audio') {
+                              void onSelectDesktopCaptureMethod('native-wasapi', true);
+                            } else if (first && onSelectSpecializedDesktopDevice) {
+                              void onSelectSpecializedDesktopDevice(first, true);
+                            } else {
+                              void onSelectDesktopCaptureMethod('specialized-interface', true);
+                            }
+                          }}
+                          className={`py-1 px-1.5 rounded border text-[9.5px] font-semibold cursor-pointer disabled:opacity-40 ${
+                            desktopBridgeState.method !== 'display-media'
+                              ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+                              : 'border-[#253140] bg-[#0C1219] text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Virtual / OS Bus ({specializedDesktopInputs.length})
                         </button>
                       </div>
                     )}
@@ -562,7 +453,9 @@ const TopBarInner: React.FC<TopBarProps> = ({
                       title="Output routing is managed in Matrix → Traceable Output Patchbay"
                       className="w-full px-2 py-1.5 rounded border border-[#293544] bg-[#090D12] text-emerald-300 text-[11px] font-mono truncate"
                     >
-                      {outputDevices.find((d) => d.deviceId === activeOutputDeviceId)?.label || 'Default System Output'}
+                      {outputDevices.find((d) => d.deviceId === activeOutputDeviceId)?.label ||
+                        outputDevices.find((d) => d.isDefault)?.label ||
+                        'OS default route'}
                     </div>
                   </div>
                 )}

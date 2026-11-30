@@ -14,12 +14,13 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { SpeakerZone } from '../types/audio';
+import type { AudioOutputDevice, SpeakerZone } from '../types/audio';
 import type { OutputJackEndpoint } from '../utils/jackTopology';
+import { buildAutoJackAssignments } from '../utils/jackTopology';
 
 export interface TraceableOutputPatchbayProps {
   zones: SpeakerZone[];
-  outputDevices: MediaDeviceInfo[];
+  outputDevices: AudioOutputDevice[];
   outputJackEndpoints?: OutputJackEndpoint[];
   preferredOutputDeviceId?: string;
   preferredStreamOutputDeviceId?: string;
@@ -104,6 +105,11 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
   const [hoveredWireId, setHoveredWireId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [coords, setCoords] = useState<Record<string, { start: Point; end: Point }>>({});
+  const [routeNotice, setRouteNotice] = useState<string | null>(null);
+  const availableOutputDevices = useMemo(
+    () => outputDevices.filter((device) => device.deviceId && device.deviceId !== 'default' && device.deviceId !== 'communications'),
+    [outputDevices]
+  );
 
   const setSourceRef = useCallback(
     (id: string) => (el: HTMLButtonElement | null) => {
@@ -122,18 +128,29 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
   // Resolve human-readable target labels
   const getDeviceLabel = useCallback(
     (deviceId: string) => {
-      if (!deviceId) return 'System Default Output';
+      if (!deviceId) {
+        return outputDevices.find((device) => device.isDefault)?.label || 'OS default route';
+      }
       const found = outputDevices.find((d) => d.deviceId === deviceId);
-      return found?.label || `Output Port (${deviceId.slice(0, 8)})`;
+      return found?.label || 'Unavailable endpoint';
     },
     [outputDevices]
   );
 
+  const activeEndpointId = preferredOutputDeviceId || outputDevices.find((device) => device.isDefault)?.deviceId || '';
+  const mainZoneId =
+    zones.find((zone) => zone.role === 'main-lr' && zone.hardwareOutputId === activeEndpointId)?.id ||
+    zones.find((zone) => zone.role === 'main-lr')?.id ||
+    zones.find((zone) => zone.hardwareOutputId === activeEndpointId)?.id ||
+    zones[0]?.id;
+
   // Build canonical list of active wires (single source of truth)
   const wires = useMemo<WireConnection[]>(() => {
     const list: WireConnection[] = [];
+    const claimedJackIds = new Set<string>();
+    const claimedDeviceIds = new Set<string>();
 
-    // 1. Master PA Bus -> Physical Device (always wired: '' means System Default)
+    // 1. Main PA bus follows the selected endpoint or OS default route.
     const masterTarget = preferredOutputDeviceId ? `dev:${preferredOutputDeviceId}` : 'dev:__default__';
     list.push({
       id: 'wire:bus:master',
@@ -142,7 +159,9 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
       targetId: masterTarget,
       targetLabel: getDeviceLabel(preferredOutputDeviceId),
       color: '#10b981', // emerald-500
-      isLive: engineRunning,
+      isLive: engineRunning && (preferredOutputDeviceId
+        ? outputDevices.some((device) => device.deviceId === preferredOutputDeviceId)
+        : outputDevices.some((device) => device.isDefault)),
       onDisconnect: () => onSelectOutputDevice?.(''),
     });
 
@@ -155,7 +174,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
         targetId: `dev:${preferredStreamOutputDeviceId}`,
         targetLabel: getDeviceLabel(preferredStreamOutputDeviceId),
         color: '#06b6d4', // cyan-500
-        isLive: engineRunning,
+        isLive: engineRunning && outputDevices.some((device) => device.deviceId === preferredStreamOutputDeviceId),
         onDisconnect: () => onSelectStreamOutputDevice?.(''),
       });
     }
@@ -164,22 +183,28 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
     for (const z of zones) {
       if (z.outputJackId) {
         const jack = outputJackEndpoints.find((j) => j.jackId === z.outputJackId);
+        const duplicateJack = claimedJackIds.has(z.outputJackId);
+        claimedJackIds.add(z.outputJackId);
         list.push({
           id: `wire:zone:${z.id}`,
           sourceId: `zone:${z.id}`,
           sourceLabel: z.name,
           targetId: `jack:${z.outputJackId}`,
-          targetLabel: jack ? `${jack.label} (${jack.jackColorName})` : z.hardwareOutput || z.outputJackId,
+      targetLabel: jack ? `${jack.label} (${jack.jackColorName})` : 'Unavailable physical jack',
           color: getRoleColor(z.role),
-          isLive: engineRunning && !z.mute,
+          isLive: engineRunning && !z.mute && Boolean(jack) && jack?.connected !== false &&
+            !duplicateJack && jack?.parentDeviceId === activeEndpointId,
           onDisconnect: () =>
             onUpdateZone?.(z.id, {
               outputJackId: undefined,
               hardwareOutputId: undefined,
-              hardwareOutput: 'System Default',
+              hardwareOutput: 'Follows Main PA',
             }),
         });
       } else if (z.hardwareOutputId) {
+        const duplicateDevice = claimedDeviceIds.has(z.hardwareOutputId);
+        claimedDeviceIds.add(z.hardwareOutputId);
+        const isPrimaryEndpoint = z.hardwareOutputId === activeEndpointId;
         list.push({
           id: `wire:zone:${z.id}`,
           sourceId: `zone:${z.id}`,
@@ -187,12 +212,14 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
           targetId: `dev:${z.hardwareOutputId}`,
           targetLabel: getDeviceLabel(z.hardwareOutputId),
           color: getRoleColor(z.role),
-          isLive: engineRunning && !z.mute,
+          isLive: engineRunning && !z.mute && !duplicateDevice &&
+            outputDevices.some((device) => device.deviceId === z.hardwareOutputId) &&
+            (!isPrimaryEndpoint || z.id === mainZoneId),
           onDisconnect: () =>
             onUpdateZone?.(z.id, {
               outputJackId: undefined,
               hardwareOutputId: undefined,
-              hardwareOutput: 'System Default',
+              hardwareOutput: 'Follows Main PA',
             }),
         });
       }
@@ -200,12 +227,15 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
 
     return list;
   }, [
+    activeEndpointId,
     engineRunning,
     getDeviceLabel,
     onSelectOutputDevice,
     onSelectStreamOutputDevice,
     onUpdateZone,
     outputJackEndpoints,
+    outputDevices,
+    mainZoneId,
     preferredOutputDeviceId,
     preferredStreamOutputDeviceId,
     zones,
@@ -258,6 +288,17 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
   const handleConnectTarget = (targetType: 'device' | 'jack', targetId: string, label: string, parentDeviceId?: string) => {
     if (!armedSourceId) return;
 
+    if (targetId !== '__default__') {
+      const available = targetType === 'jack'
+        ? outputJackEndpoints.some((jack) => jack.jackId === targetId)
+        : outputDevices.some((device) => device.deviceId === targetId);
+      if (!available) {
+        setRouteNotice('That endpoint is no longer available. Scan outputs and choose a detected destination.');
+        setArmedSourceId(null);
+        return;
+      }
+    }
+
     if (armedSourceId === 'bus:master') {
       if (targetType === 'jack') return; // Master bus routes to a whole physical device
       onSelectOutputDevice?.(targetId === '__default__' ? '' : targetId);
@@ -275,59 +316,60 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
     if (armedSourceId.startsWith('zone:')) {
       const zoneId = armedSourceId.slice('zone:'.length);
       if (targetType === 'jack') {
+        const occupied = zones.find((zone) => zone.id !== zoneId && zone.outputJackId === targetId);
+        if (occupied) {
+          setRouteNotice(`${label} is already assigned to ${occupied.name}. Disconnect it there before reassigning.`);
+          setArmedSourceId(null);
+          return;
+        }
         onUpdateZone?.(zoneId, {
           outputJackId: targetId,
           hardwareOutputId: parentDeviceId || undefined,
           hardwareOutput: label,
         });
       } else {
+        const occupied = targetId !== '__default__'
+          ? zones.find((zone) => zone.id !== zoneId && !zone.outputJackId && zone.hardwareOutputId === targetId)
+          : undefined;
+        if (occupied) {
+          setRouteNotice(`${label} already carries ${occupied.name}. A stereo endpoint can serve one independent zone.`);
+          setArmedSourceId(null);
+          return;
+        }
         onUpdateZone?.(zoneId, {
           outputJackId: undefined,
           hardwareOutputId: targetId === '__default__' ? undefined : targetId,
-          hardwareOutput: targetId === '__default__' ? 'System Default' : label,
+          hardwareOutput: targetId === '__default__' ? 'Follows Main PA' : label,
         });
       }
       setArmedSourceId(null);
     }
   };
 
-  // Auto-patch helper for beginners (prioritizes real physical speakers over virtual cables)
+  // Auto-assign only role-matched jack pairs on the currently selected or
+  // OS-default endpoint. It never changes the master/stream endpoint or
+  // distributes zones across arbitrary devices.
   const handleAutoPatch = () => {
-    const physical = outputDevices.filter((d) => d.deviceId && d.deviceId !== 'default');
-    const nonCablePhysical = physical.filter(
-      (d) => !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(d.label || '')
-    );
-    const prioritized = [...nonCablePhysical, ...physical.filter((d) => !nonCablePhysical.includes(d))];
-    if (prioritized.length > 0) {
-      onSelectOutputDevice?.(prioritized[0].deviceId);
+    const selectedEndpointId = preferredOutputDeviceId || outputDevices.find((device) => device.isDefault)?.deviceId;
+    const availableJacks = outputJackEndpoints.filter((jack) => jack.parentDeviceId === selectedEndpointId);
+    if (!availableJacks.length) {
+      setRouteNotice('No physical jack map is available for the active endpoint. Existing assignments were left unchanged.');
+      return;
     }
-    if (prioritized.length > 1 && !preferredStreamOutputDeviceId) {
-      onSelectStreamOutputDevice?.(prioritized[1].deviceId);
+    const assignments = buildAutoJackAssignments(zones, availableJacks);
+    if (!assignments.length) {
+      setRouteNotice('No unassigned speaker zones match the detected jack pairs.');
+      return;
     }
-    const realJacks = outputJackEndpoints.filter(
-      (j) => !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(j.parentDeviceLabel || '')
-    );
-    zones.forEach((z, idx) => {
-      if (realJacks.length > 0) {
-        const jack = realJacks[idx % realJacks.length];
-        if (jack) {
-          onUpdateZone?.(z.id, {
-            outputJackId: jack.jackId,
-            hardwareOutputId: jack.parentDeviceId,
-            hardwareOutput: `${jack.label} (${jack.jackColorName})`,
-          });
-          return;
-        }
-      }
-      if (prioritized.length > 0) {
-        const dev = prioritized[idx % prioritized.length];
-        onUpdateZone?.(z.id, {
-          outputJackId: undefined,
-          hardwareOutputId: dev.deviceId,
-          hardwareOutput: dev.label || `Output ${idx + 1}`,
-        });
-      }
+    assignments.forEach(({ zoneId, patch }) => {
+      const jack = availableJacks.find((item) => item.jackId === patch.outputJackId);
+      onUpdateZone?.(zoneId, {
+        ...patch,
+        hardwareOutputId: jack?.parentDeviceId,
+        hardwareOutput: jack ? `${jack.label} (${jack.jackColorName})` : undefined,
+      });
     });
+    setRouteNotice(`Assigned ${assignments.length} unassigned zone(s) to detected jack pairs.`);
     setArmedSourceId(null);
   };
 
@@ -338,9 +380,10 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
       onUpdateZone?.(z.id, {
         outputJackId: undefined,
         hardwareOutputId: undefined,
-        hardwareOutput: 'System Default',
+        hardwareOutput: 'Follows Main PA',
       });
     });
+    setRouteNotice('All manual zone assignments and bus overrides were cleared.');
     setArmedSourceId(null);
   };
 
@@ -389,7 +432,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
             TRACEABLE OUTPUT WIRING PATCHBAY
           </h3>
           <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-950/60 border border-emerald-500/30 text-emerald-300">
-            SINGLE SOURCE OF TRUTH · {wires.length} ACTIVE WIRES
+            ROUTES · {wires.filter((wire) => wire.isLive).length} LIVE / {wires.length} STORED
           </span>
         </div>
 
@@ -397,11 +440,11 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
           <button
             type="button"
             onClick={handleAutoPatch}
-            title="Automatically wire buses & zones to available hardware outputs"
+            title="Assign only unassigned zones to role-matched jack pairs on the active endpoint"
             className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 font-mono text-[10px] font-bold cursor-pointer"
           >
             <Wand2 className="w-3 h-3" />
-            AUTO-PATCH
+            ROLE ASSIGN
           </button>
           <button
             type="button"
@@ -427,10 +470,10 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
               type="button"
               onClick={() => void desktopBridge.openSoundControlPanel?.()}
               className="flex items-center gap-1 px-2 py-1 rounded bg-[#0E1420] hover:bg-slate-800 border border-amber-500/30 text-amber-300 font-mono text-[10px] font-bold cursor-pointer"
-              title="Open Windows Sound Control Panel to configure 5.1/7.1 speaker jacks"
+              title="Open Windows sound settings for the selected playback endpoint"
             >
               <Sliders className="w-3 h-3" />
-              5.1/7.1 SETUP
+              WINDOWS SOUND SETUP
             </button>
           )}
           {onAddZone && (
@@ -461,9 +504,9 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
             <div className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]" />
               <span>
-                <strong className="text-amber-300">STEP 2:</strong> Click any highlighted{' '}
-                <strong className="text-white">Hardware Port</strong>
-                {armedSourceId.startsWith('zone:') ? ' or PCIe Jack' : ''} on the right to snap a wire from{' '}
+                <strong className="text-amber-300">PATCH TARGET:</strong> Choose a detected{' '}
+                <strong className="text-white">playback endpoint</strong>
+                {armedSourceId.startsWith('zone:') ? ' or verified jack pair' : ''} for{' '}
                 <strong className="text-white">{armedLabel}</strong>.
               </span>
             </div>
@@ -492,11 +535,13 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span>
-              <strong className="text-slate-200">HOW TO WIRE:</strong>{' '}
-              1. Click a <strong className="text-emerald-300">Bus or Zone socket</strong> on the left → 2. Click a{' '}
-              <strong className="text-cyan-300">Hardware Output Port</strong> on the right. Hover any wire to trace its path.
+              <strong className="text-slate-200">PATCHBAY:</strong>{' '}
+              Select a source to trace its route. Destinations are limited to OS-enumerated endpoints and driver-reported jack maps.
             </span>
           </div>
+        )}
+        {routeNotice && (
+          <span role="status" className="text-[10px] text-cyan-200">{routeNotice}</span>
         )}
       </div>
 
@@ -701,10 +746,12 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
               const isArmed = armedSourceId === sourceId;
               const isWired = Boolean(z.outputJackId || z.hardwareOutputId);
               const wiredLabel = z.outputJackId
-                ? outputJackEndpoints.find((j) => j.jackId === z.outputJackId)?.label || z.hardwareOutput || 'PCIe Jack'
+                ? outputJackEndpoints.find((j) => j.jackId === z.outputJackId)?.label || 'Unavailable physical jack'
                 : z.hardwareOutputId
                   ? getDeviceLabel(z.hardwareOutputId)
-                  : 'Follows Main PA (Default)';
+                  : z.id === mainZoneId
+                    ? `Follows Main PA · ${getDeviceLabel(preferredOutputDeviceId)}`
+                    : 'Unpatched · Meter only';
 
               return (
                 <div
@@ -760,7 +807,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                             onUpdateZone?.(z.id, {
                               outputJackId: undefined,
                               hardwareOutputId: undefined,
-                              hardwareOutput: 'System Default',
+                              hardwareOutput: 'Follows Main PA',
                             })
                           }
                           title="Unplug Zone Wire"
@@ -817,19 +864,20 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
         {/* RIGHT COLUMN: Physical Hardware Output Ports & Discrete PCIe Jacks */}
         <div className="lg:col-span-5 space-y-2 relative z-20">
           <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-slate-400 px-1">
-            PHYSICAL HARDWARE OUTPUTS (DESTINATIONS)
+            DETECTED PLAYBACK DESTINATIONS
           </div>
 
-          {/* Discrete 5.1 / 7.1 PCIe Card Jacks (Zone targets) */}
+          {/* Windows-verified physical connectors (zone targets) */}
           {outputJackEndpoints.length > 0 && (
             <div className="space-y-1.5 pb-1">
               <div className="font-mono text-[9.5px] uppercase tracking-wider text-amber-300/80 px-1">
-                Discrete Sound Card Jacks (Zones)
+                Verified Output Connectors (Zones)
               </div>
               {outputJackEndpoints.map((jack) => {
                 const targetId = `jack:${jack.jackId}`;
                 const canAcceptArmed = Boolean(armedSourceId && armedSourceId.startsWith('zone:'));
                 const connectedWires = wires.filter((w) => w.targetId === targetId);
+                const occupiedByOtherZone = connectedWires.some((wire) => wire.sourceId !== armedSourceId);
 
                 return (
                   <div
@@ -847,7 +895,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                     <button
                       ref={setTargetRef(targetId)}
                       type="button"
-                      disabled={Boolean(armedSourceId && !canAcceptArmed)}
+                      disabled={Boolean(armedSourceId && !canAcceptArmed) || (canAcceptArmed && occupiedByOtherZone)}
                       onClick={() =>
                         handleConnectTarget(
                           'jack',
@@ -878,6 +926,9 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                       </div>
                       <div className="font-mono text-[9.5px] text-slate-400 truncate">
                         Ch {jack.channelIndices[0] + 1}-{jack.channelIndices[1] + 1} · {jack.parentDeviceLabel}
+                        {jack.connectorType ? ` · ${jack.connectorType}` : ''}
+                        {jack.location ? ` · ${jack.location}` : ''}
+                        {jack.connected === false ? ' · no plug detect' : ''}
                       </div>
                     </div>
                   </div>
@@ -889,7 +940,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
           {/* Physical System Output Devices */}
           <div className="space-y-1.5 max-h-[340px] overflow-y-auto pr-1">
             <div className="font-mono text-[9.5px] uppercase tracking-wider text-cyan-300/80 px-1">
-              System Speaker / Audio Interfaces
+              Playback Endpoints
             </div>
 
             {/* System Default Port */}
@@ -912,7 +963,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                   <button
                     ref={setTargetRef(targetId)}
                     type="button"
-                    onClick={() => handleConnectTarget('device', '__default__', 'System Default Output')}
+                    onClick={() => handleConnectTarget('device', '__default__', 'OS default route')}
                     className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[10px] font-bold transition-all ${
                       canAcceptArmed
                         ? 'bg-emerald-500 text-slate-950 border-emerald-300 cursor-pointer shadow-[0_0_10px_rgba(16,185,129,0.45)]'
@@ -924,21 +975,22 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                   </button>
                   <div className="min-w-0 flex-1 text-right">
                     <div className="font-mono text-[11px] font-bold text-slate-100 truncate">
-                      System Default Output
+                      {outputDevices.find((device) => device.isDefault)?.label || 'OS default route'}
                     </div>
                     <div className="font-mono text-[9.5px] text-slate-400 truncate">
-                      OS Primary Playback Endpoint · {connectedWires.length} wired
+                      OS default playback route · {connectedWires.length} source(s)
                     </div>
                   </div>
                 </div>
               );
             })()}
 
-            {outputDevices.map((dev, idx) => {
+            {availableOutputDevices.map((dev, idx) => {
               const targetId = `dev:${dev.deviceId}`;
-              const label = dev.label || `System Output ${idx + 1}`;
+              const label = dev.label || 'Unnamed playback endpoint';
               const canAcceptArmed = Boolean(armedSourceId);
               const connectedWires = wires.filter((w) => w.targetId === targetId);
+              const occupiedByOtherZone = connectedWires.some((wire) => wire.sourceId.startsWith('zone:') && wire.sourceId !== armedSourceId);
 
               return (
                 <div
@@ -956,6 +1008,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                   <button
                     ref={setTargetRef(targetId)}
                     type="button"
+                    disabled={Boolean(armedSourceId?.startsWith('zone:') && occupiedByOtherZone)}
                     onClick={() => handleConnectTarget('device', dev.deviceId, label)}
                     className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[10px] font-bold transition-all ${
                       canAcceptArmed
@@ -972,7 +1025,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                     </div>
                     <div className="font-mono text-[9.5px] text-slate-400 truncate">
                       {connectedWires.length > 0
-                        ? `Wired: ${connectedWires.map((w) => w.sourceLabel).join(', ')}`
+                      ? `Wired: ${connectedWires.map((w) => w.sourceLabel).join(', ')}`
                         : 'Available hardware port'}
                     </div>
                   </div>

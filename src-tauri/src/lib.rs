@@ -1,23 +1,28 @@
 //! HKM Audio System — Tauri 2 desktop shell.
 //!
-//! Architecture:
+//! Architecture (v1.5 — native audio engine):
 //! - The web console (Next.js, `src/`) runs on a local HTTP server managed by
 //!   [`server::ManagedServer`] and is displayed in the main webview window.
+//! - **All audio runs in Rust** (`engine` module): WASAPI capture threads →
+//!   rtrb rings → the DSP graph on the primary render thread → WASAPI render
+//!   (primary + aux zone sinks + OBS stream bus). The webview is a PURE
+//!   control surface — it swaps `EngineConfig` snapshots in over
+//!   `engine_apply_config` and polls `engine_get_meters`/`engine_get_telemetry`.
+//!   No audio byte ever crosses the IPC boundary.
 //! - The frontend detects the shell via `window.__TAURI__.core.invoke`
-//!   (`withGlobalTauri: true`) and unlocks the native desktop features:
-//!   WASAPI process-exclusion loopback, per-app capture, source isolation,
-//!   raw output, APO management and the native state API bridge.
-//! - All commands implement the exact contract in
-//!   `src/hkm/utils/{appApi,nativeDesktopAudio,appUpdater,systemMetrics}.ts`.
+//!   (`withGlobalTauri: true`) and unlocks the native engine, per-app process
+//!   loopback, APO management and the native state API bridge.
 
 mod apo;
-mod audio_engine;
+pub mod engine;
 mod http_api;
 mod server;
 mod sys_cmds;
+#[allow(dead_code)] // legacy v1.4 capture/raw-output engines retained as reference; the IPC audio bridge is unwired
 mod win_audio;
 mod win_sessions;
 
+use engine::params::EngineConfig;
 use serde::Serialize;
 use tauri::{
     webview::{PermissionKind, PermissionResponse},
@@ -25,10 +30,9 @@ use tauri::{
 };
 
 /// Shared runtime state managed on the Tauri app.
-/// Single pure Native Rust 64-Bit Audio Engine — zero legacy WebAudio/IPC audio pumps.
 pub struct DesktopState {
     pub http: reqwest::Client,
-    pub native_engine: std::sync::Arc<audio_engine::NativeAudioEngine>,
+    pub engine: std::sync::Arc<engine::NativeEngine>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +64,10 @@ pub struct DesktopJackDescription {
     pub color_rgb: u32,
     /// First WAVEFORMATEXTENSIBLE channel position this jack feeds (-1 unknown).
     pub channel: i32,
+    /// Original KSJACK_DESCRIPTION ChannelMapping speaker-position bitmask.
+    pub channel_mask: u32,
+    /// Number of channel positions in channel_mask.
+    pub channel_count: u32,
     /// Whether a plug is physically detected in the jack.
     pub is_connected: bool,
     /// Connector type hint (e.g. "analog-jack-3.5mm", "optical", "hdmi").
@@ -90,19 +98,19 @@ async fn desktop_api_request(
 fn desktop_audio_status(state: tauri::State<'_, DesktopState>) -> DesktopAudioStatus {
     #[cfg(windows)]
     {
-        let os_build = os_build_number();
-        let st = state.native_engine.status();
+        let engine = state.engine.status();
         DesktopAudioStatus {
             supported: true,
-            os_build,
+            os_build: os_build_number(),
             apo_active: apo::get_apo_status().apo_registered_any,
-            active_streams: if st.running {
-                vec![st.active_input_label]
-            } else {
-                Vec::new()
-            },
-            raw_output_mode: if st.running { Some(st.backend) } else { None },
-            reason: st.last_error,
+            active_streams: engine.captures,
+            raw_output_mode: Some(format!(
+                "{} {}ch {}",
+                engine.render_mode.as_deref().unwrap_or("off"),
+                engine.render_channels,
+                engine.sample_rate
+            )),
+            reason: engine.last_error,
         }
     }
     #[cfg(not(windows))]
@@ -119,131 +127,156 @@ fn desktop_audio_status(state: tauri::State<'_, DesktopState>) -> DesktopAudioSt
     }
 }
 
-#[tauri::command]
-fn list_desktop_audio_sessions() -> Vec<win_sessions::DesktopAudioSession> {
-    win_sessions::list_sessions()
-}
-
 // ---------------------------------------------------------------------------
-// HKM Core Audio Engine v2 — 100% Native Rust 64-Bit Real-Time Audio Commands
+// Native engine commands (pure control plane — no audio bytes over IPC)
+// All hardware/COM commands run on `spawn_blocking` + `catch_unwind` so they
+// NEVER freeze the WebView2 GUI thread, NEVER poison the GUI STA apartment,
+// and NEVER crash the desktop process!
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-async fn native_engine_list_devices(
-    state: tauri::State<'_, DesktopState>,
-) -> Result<Vec<audio_engine::params::NativeAudioDeviceInfo>, String> {
-    let eng = state.native_engine.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || eng.list_devices()))
+async fn engine_list_devices() -> Vec<engine::params::EngineDeviceInfo> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(engine::io::enumerate_devices))
             .unwrap_or_default()
     })
     .await
-    .map_err(|e| format!("Device list worker error: {e}"))
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-async fn native_engine_start(
+async fn engine_start(
     state: tauri::State<'_, DesktopState>,
-    request: audio_engine::params::NativeStartRequest,
-) -> Result<audio_engine::params::NativeEngineStatus, String> {
-    let eng = state.native_engine.clone();
+    config: EngineConfig,
+) -> Result<engine::params::EngineStatus, String> {
+    let eng = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        apo::set_raw_output_active(true);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || eng.start(request))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.start(config))) {
             Ok(res) => res,
-            Err(_) => Err("Audio engine recovered from an internal start fault.".to_string()),
+            Err(_) => Err("Internal audio engine fault recovered cleanly; please retry.".into()),
         }
     })
     .await
-    .map_err(|e| format!("Engine start worker error: {e}"))?
+    .map_err(|e| format!("Audio worker join error: {e}"))?
 }
 
 #[tauri::command]
-async fn native_engine_stop(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
-    let eng = state.native_engine.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        apo::set_raw_output_active(false);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || eng.stop()));
+async fn engine_stop(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<engine::params::EngineStatus, String> {
+    let eng = state.engine.clone();
+    let fallback = eng.status();
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.stop())).unwrap_or(fallback)
     })
     .await
-    .map_err(|e| format!("Engine stop worker error: {e}"))
+    .unwrap_or_default();
+    Ok(st)
 }
 
 #[tauri::command]
-fn native_engine_update_channels(
+async fn engine_apply_config(
     state: tauri::State<'_, DesktopState>,
-    channels: Vec<audio_engine::params::NativeChannelParam>,
-    source_mode: String,
-) {
-    state.native_engine.update_channels(channels, source_mode);
+    config: EngineConfig,
+) -> Result<engine::params::EngineStatus, String> {
+    let eng = state.engine.clone();
+    let fallback = eng.status();
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.apply_config(config)))
+            .unwrap_or_else(|_| {
+                let mut st = fallback;
+                st.last_error =
+                    Some("Recovered from transient audio route fault during config update.".into());
+                st
+            })
+    })
+    .await
+    .unwrap_or_default();
+    Ok(st)
 }
 
 #[tauri::command]
-fn native_engine_update_dsp(
-    state: tauri::State<'_, DesktopState>,
-    dsp: audio_engine::params::NativeDspConfig,
-) {
-    state.native_engine.update_dsp(dsp);
+fn engine_get_status(state: tauri::State<'_, DesktopState>) -> engine::params::EngineStatus {
+    state.engine.status()
 }
 
 #[tauri::command]
-fn native_engine_update_zones(
-    state: tauri::State<'_, DesktopState>,
-    zones: Vec<audio_engine::params::NativeSpeakerZone>,
-) {
-    state.native_engine.update_zones(zones);
+fn engine_get_meters(state: tauri::State<'_, DesktopState>) -> engine::FastMeters {
+    state.engine.fast_meters()
 }
 
 #[tauri::command]
-fn native_engine_update_monitor(
+fn engine_get_telemetry(
     state: tauri::State<'_, DesktopState>,
-    monitor: audio_engine::params::NativeMonitorState,
-) {
-    state.native_engine.update_monitor(monitor);
+) -> engine::analyzer::SignalTelemetry {
+    state.engine.telemetry()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpectrumPayload {
+    frequencies: Vec<f32>,
+    pre_db: Vec<f32>,
+    post_db: Vec<f32>,
 }
 
 #[tauri::command]
-async fn native_engine_set_output_device(
+fn engine_get_spectrum(state: tauri::State<'_, DesktopState>) -> SpectrumPayload {
+    let (frequencies, pre_db, post_db) = state.engine.spectrum();
+    SpectrumPayload {
+        frequencies,
+        pre_db,
+        post_db,
+    }
+}
+
+#[tauri::command]
+async fn engine_restart(
     state: tauri::State<'_, DesktopState>,
-    output_device_id: Option<String>,
-    output_device_label: Option<String>,
-    driver_preference: Option<String>,
-) -> Result<audio_engine::params::NativeEngineStatus, String> {
-    let eng = state.native_engine.clone();
+) -> Result<engine::params::EngineStatus, String> {
+    let eng = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            eng.set_output_device(output_device_id, output_device_label, driver_preference)
-        })) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.restart())) {
             Ok(res) => res,
-            Err(_) => Err("Output device swap recovered from an internal driver fault.".to_string()),
+            Err(_) => Err("Recovered from internal fault during audio engine restart.".into()),
         }
     })
     .await
-    .map_err(|e| format!("Output swap worker error: {e}"))?
+    .map_err(|e| format!("Audio restart worker join error: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_status(
-    state: tauri::State<'_, DesktopState>,
-) -> audio_engine::params::NativeEngineStatus {
-    state.native_engine.status()
+async fn list_desktop_audio_sessions() -> Vec<win_sessions::DesktopAudioSession> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(win_sessions::list_sessions))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-fn native_engine_telemetry(
-    state: tauri::State<'_, DesktopState>,
-    include_spectrum: Option<bool>,
-) -> audio_engine::params::NativeTelemetrySnapshot {
-    state
-        .native_engine
-        .telemetry(include_spectrum.unwrap_or(false))
-}
-
-#[tauri::command]
-fn set_desktop_audio_source_isolation(
+async fn set_desktop_audio_source_isolation(
     enabled: bool,
 ) -> win_sessions::DesktopSourceIsolationStatus {
-    win_sessions::isolation_singleton().set_isolation(enabled)
+    tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            win_sessions::isolation_singleton().set_isolation(enabled)
+        }))
+        .unwrap_or(win_sessions::DesktopSourceIsolationStatus {
+            enabled: false,
+            muted_sessions: 0,
+            skipped_sessions: 0,
+            message: Some("Recovered from transient audio session fault.".into()),
+        })
+    })
+    .await
+    .unwrap_or(win_sessions::DesktopSourceIsolationStatus {
+        enabled: false,
+        muted_sessions: 0,
+        skipped_sessions: 0,
+        message: Some("Audio session worker interrupted.".into()),
+    })
 }
 
 #[tauri::command]
@@ -267,8 +300,15 @@ fn uninstall_system_apo(endpoint_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn list_jack_descriptions() -> Vec<DesktopJackDescription> {
-    win_audio::list_jack_descriptions()
+async fn list_jack_descriptions() -> Vec<DesktopJackDescription> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            win_audio::list_jack_descriptions,
+        ))
+        .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -283,10 +323,10 @@ fn system_cpu_usage() -> Option<f64> {
 
 #[tauri::command]
 fn prepare_for_update(app: AppHandle) {
-    // Cleanly stop native audio engine before the NSIS passive updater
-    // launches so no audio or file handle remains locked during in-place update.
+    // Cleanly stop the native engine before the NSIS passive updater launches
+    // so no audio stream or device handle remains locked during in-place update.
     if let Some(state) = app.try_state::<DesktopState>() {
-        state.native_engine.stop();
+        state.engine.stop();
     }
     let _ = win_sessions::isolation_singleton().set_isolation(false);
 }
@@ -372,9 +412,6 @@ fn crash_log_path() -> std::path::PathBuf {
     std::env::temp_dir().join("hkm-audio-system-crash.log")
 }
 
-/// Win32 Unhandled Exception Filter — writes SEH crash codes (such as
-/// `0xC00000FD` stack overflow or `0xC0000005` access violation inside a
-/// third-party audio driver) to `hkm-crash.log` before process termination.
 #[cfg(windows)]
 fn install_native_seh_logger() {
     #[repr(C)]
@@ -428,6 +465,8 @@ fn install_native_seh_logger() {
         EXCEPTION_CONTINUE_SEARCH
     }
 
+    // SAFETY: `seh_handler` has exact Win32 `LPTOP_LEVEL_EXCEPTION_FILTER` ABI,
+    // validates all pointers for null, and only writes diagnostic crash evidence.
     unsafe {
         let _ = SetUnhandledExceptionFilter(seh_handler);
     }
@@ -512,7 +551,7 @@ pub(crate) fn chrono_local_timestamp() -> String {
 fn shutdown_everything(app: &AppHandle) {
     win_audio::set_system_awake(false);
     if let Some(state) = app.try_state::<DesktopState>() {
-        state.native_engine.stop();
+        state.engine.stop();
     }
     let _ = win_sessions::isolation_singleton().set_isolation(false);
     if let Some(server) = app.try_state::<server::ManagedServer>() {
@@ -556,7 +595,7 @@ pub fn run() {
             let http = reqwest::Client::new();
             let state = DesktopState {
                 http,
-                native_engine: std::sync::Arc::new(audio_engine::NativeAudioEngine::new()),
+                engine: engine::NativeEngine::new(),
             };
             app.manage(state);
 
@@ -598,17 +637,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             desktop_api_request,
             desktop_audio_status,
+            engine_list_devices,
+            engine_start,
+            engine_stop,
+            engine_apply_config,
+            engine_get_status,
+            engine_get_meters,
+            engine_get_telemetry,
+            engine_get_spectrum,
+            engine_restart,
             list_desktop_audio_sessions,
-            native_engine_list_devices,
-            native_engine_start,
-            native_engine_stop,
-            native_engine_update_channels,
-            native_engine_update_dsp,
-            native_engine_update_zones,
-            native_engine_update_monitor,
-            native_engine_set_output_device,
-            native_engine_status,
-            native_engine_telemetry,
             set_desktop_audio_source_isolation,
             get_apo_status,
             set_apo_dry_suppression,

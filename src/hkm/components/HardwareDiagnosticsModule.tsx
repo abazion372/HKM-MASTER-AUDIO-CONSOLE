@@ -986,8 +986,8 @@ export const HardwareDiagnosticsModule: React.FC<HardwareDiagnosticsModuleProps>
                     {desktopBridgeState?.safetyReason
                       ? 'SAFETY: ' + desktopBridgeState.safetyReason
                       : desktopBuild
-                        ? 'NATIVE 64-BIT RUST WASAPI PROCESS-EXCLUSION LOOPBACK — ZERO SELF-FEEDBACK'
-                        : 'NATIVE 64-BIT DESKTOP ENGINE REQUIRED FOR DIRECT HARDWARE BRIDGE'}
+                        ? 'WASAPI PROCESS-EXCLUSION LOOPBACK — ZERO-FEEDBACK ENGINE 1'
+                        : 'GETDISPLAYMEDIA / VIRTUAL CABLE BRIDGE — SELF-LOOPBACK FIREWALL ON'}
                   </span>
                   <button
                     type="button"
@@ -1045,9 +1045,9 @@ export const HardwareDiagnosticsModule: React.FC<HardwareDiagnosticsModuleProps>
                   <div className="flex items-center justify-between">
                     <span
                       className="font-mono text-[11px] font-bold text-cyan-300 uppercase"
-                      title="Native 64-Bit Rust WASAPI Process-Exclusion Loopback (Desktop App)"
+                      title="Method 1 · Web Audio getDisplayMedia (Zero Driver)"
                     >
-                      NATIVE WASAPI PROCESS-EXCLUSION
+                      METHOD 1 · GETDISPLAYMEDIA
                     </span>
                     <button
                       type="button"

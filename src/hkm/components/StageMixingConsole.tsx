@@ -185,7 +185,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   onEnsureEngineStarted,
   monitorAudible = false,
   onToggleMonitor,
-  activeOutputLabel = 'System Speakers',
+  activeOutputLabel = 'OS default route',
   onUpdateChannel,
   onUpdateChannelFx,
   onAddChannel,
@@ -201,7 +201,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   const [editingName, setEditingName] = useState(false);
   const [fastMeters, setFastMeters] = useState<FastMeterSnapshot | null>(null);
 
-  // Low-power 10Hz live hardware meter polling with 0.25 dB change threshold + visibility pause
+  // Smooth live hardware meter polling (quantized diffing = ZERO React re-renders on silence/idle!)
   useEffect(() => {
     if (!engineRunning) {
       setFastMeters(null);
@@ -209,6 +209,10 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
     }
     let active = true;
     let id: number | null = null;
+    const q = (v: number) => (Number.isFinite(v) ? Math.round(v * 4) / 4 : -96);
+    const arrEq = (a: number[], b: number[]) =>
+      a.length === b.length && a.every((v, i) => q(v) === q(b[i]));
+
     const sample = () => {
       if (!active || document.hidden) return;
       const next = liveAudioEngine.sampleFastLevels();
@@ -216,22 +220,29 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
         if (
           prev &&
           prev.isRunning === next.isRunning &&
-          Math.abs(prev.preRmsDb - next.preRmsDb) < 0.25 &&
-          Math.abs(prev.postRmsDb - next.postRmsDb) < 0.25 &&
-          Math.abs(prev.postPeakDb - next.postPeakDb) < 0.25 &&
-          Math.abs(prev.masterGrDb - next.masterGrDb) < 0.2 &&
-          prev.channelRmsDb.length === next.channelRmsDb.length &&
-          prev.channelRmsDb.every((v, i) => Math.abs(v - (next.channelRmsDb[i] ?? -96)) < 0.25)
+          prev.capturedChannels === next.capturedChannels &&
+          q(prev.preRmsDb) === q(next.preRmsDb) &&
+          q(prev.postRmsDb) === q(next.postRmsDb) &&
+          q(prev.postLRmsDb) === q(next.postLRmsDb) &&
+          q(prev.postRRmsDb) === q(next.postRRmsDb) &&
+          q(prev.postPeakDb) === q(next.postPeakDb) &&
+          q(prev.postLPeakDb) === q(next.postLPeakDb) &&
+          q(prev.postRPeakDb) === q(next.postRPeakDb) &&
+          q(prev.masterGrDb) === q(next.masterGrDb) &&
+          arrEq(prev.channelRmsDb, next.channelRmsDb) &&
+          arrEq(prev.channelPeakDb, next.channelPeakDb) &&
+          arrEq(prev.channelCompGrDb, next.channelCompGrDb)
         ) {
           return prev;
         }
         return next;
       });
     };
+
     const start = () => {
       if (id === null && !document.hidden) {
         sample();
-        id = window.setInterval(sample, 100);
+        id = window.setInterval(sample, 80);
       }
     };
     const stop = () => {
@@ -244,6 +255,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
       if (document.hidden) stop();
       else start();
     };
+
     start();
     document.addEventListener('visibilitychange', onVis);
     return () => {
@@ -513,7 +525,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
           )}
         </div>
 
-        {/* Right Controls: Engine Start/Live, Capture Mode, Scan, Clear Solos, Stage 2 Next */}
+        {/* Right Controls: Engine, Capture Mode, Scan, Solo Clear and DSP */}
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] shrink-0">
           {onToggleEngine && (
             <button
@@ -581,7 +593,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
             onClick={onNextStage}
             className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
           >
-            Stage 2: DSP
+            DSP RACK
             <ArrowRight className="w-3 h-3" />
           </button>
         </div>
@@ -828,15 +840,15 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                     <div className="w-10 h-px bg-[#1E2A3A]" />
                     <RotaryKnob
                       label="HPF"
-                      value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 80}
+                      value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 20}
                       min={20}
                       max={300}
                       step={5}
-                      defaultValue={80}
-                      unit="Hz"
+                      defaultValue={20}
                       size={44}
                       accent="amber"
                       disabled={locked}
+                      formatValue={(v) => (v <= 21 ? 'OFF' : `${Math.round(v)} Hz`)}
                       onChange={(next) => onUpdateChannel(activeChannel.id, { hpfHz: next })}
                     />
                     <div className="w-10 h-px bg-[#1E2A3A]" />
@@ -958,25 +970,51 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                       onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidFreqHz: next })}
                     />
                     <div className="w-10 h-px bg-[#23223A]" />
-                    <RotaryKnob
-                      label="COMP"
-                      value={
-                        Number.isFinite(activeChannel.compThresholdDb)
-                          ? activeChannel.compThresholdDb
-                          : -18
-                      }
-                      min={-48}
-                      max={0}
-                      step={1}
-                      defaultValue={-18}
-                      unit="dB"
-                      size={44}
-                      accent="fuchsia"
-                      disabled={locked}
-                      onChange={(next) =>
-                        onUpdateChannel(activeChannel.id, { compThresholdDb: next })
-                      }
-                    />
+                    <div className="flex flex-col items-center gap-0.5">
+                      <RotaryKnob
+                        label="COMP"
+                        value={
+                          Number.isFinite(activeChannel.compThresholdDb)
+                            ? activeChannel.compThresholdDb
+                            : -18
+                        }
+                        min={-48}
+                        max={0}
+                        step={1}
+                        defaultValue={-18}
+                        unit="dB"
+                        size={40}
+                        accent="fuchsia"
+                        disabled={locked || !activeChannel.compEnabled}
+                        onChange={(next) =>
+                          onUpdateChannel(activeChannel.id, {
+                            compEnabled: true,
+                            compThresholdDb: next,
+                          })
+                        }
+                      />
+                      <button
+                        type="button"
+                        disabled={locked}
+                        onClick={() =>
+                          onUpdateChannel(activeChannel.id, {
+                            compEnabled: !activeChannel.compEnabled,
+                          })
+                        }
+                        title={
+                          activeChannel.compEnabled
+                            ? 'Channel strip RMS+Peak compressor active (with auto-makeup). Click to bypass.'
+                            : 'Channel strip compressor bypassed (clean unity). Click to engage.'
+                        }
+                        className={`px-1.5 py-0.5 rounded font-mono text-[7.5px] font-black uppercase tracking-wider border cursor-pointer disabled:opacity-40 transition-colors ${
+                          activeChannel.compEnabled
+                            ? 'bg-fuchsia-600/35 border-fuchsia-400 text-fuchsia-100 shadow-[0_0_8px_rgba(232,121,249,0.35)]'
+                            : 'bg-[#090C14] border-slate-700 text-slate-400 hover:border-slate-500'
+                        }`}
+                      >
+                        {activeChannel.compEnabled ? 'COMP ON' : 'COMP OFF'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

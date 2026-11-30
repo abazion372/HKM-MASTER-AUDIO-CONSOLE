@@ -2,7 +2,7 @@
 
 **Church Audio Intelligence & DSP Platform**
 
-A 16-channel virtual sound console with WASAPI process-exclusion loopback, feedback analysis, gain-staging intelligence, and remote companion control — built for church audio teams. Runs as a web app (Next.js) and ships as a native **Windows desktop app** via Tauri 2.
+A native Windows audio console for church teams, with a Rust/WASAPI signal engine, process-aware desktop capture, per-zone DSP, feedback analysis, and remote companion control. The Next.js web build supplies the control surface; real-time audio processing and Windows connector discovery require the **Windows desktop app** via Tauri 2.
 
 [![CI](https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/actions/workflows/ci.yml/badge.svg)](https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-informational.svg)](LICENSE)
@@ -33,7 +33,7 @@ A 16-channel virtual sound console with WASAPI process-exclusion loopback, feedb
 
 ## Overview
 
-HKM Audio System gives front-of-house (FOH) operators a single console for the entire Sunday-morning audio workflow: capture system audio per process via WASAPI loopback, analyze feedback risk, keep every channel in a healthy gain-staging window, drive outboard/DSP routing through MIDI mappings, and let a phone-wielding companion adjust monitors from the stage — all from one screen.
+HKM Audio System gives front-of-house (FOH) operators a console for capture, mixing, main-bus DSP, output EQ and crossover, amplifier controls, endpoint routing, feedback analysis, MIDI control, and phone-based companion operation. On Windows, the native Rust engine owns audio capture, DSP, and WASAPI rendering. A browser build can display the control surface, but it does not run the native real-time audio engine.
 
 The application is a standard Next.js web app during development, and the exact same build is wrapped by a Tauri 2 shell that ships as a Windows NSIS installer with a bundled self-contained server runtime.
 
@@ -41,10 +41,10 @@ The application is a standard Next.js web app during development, and the exact 
 
 | Area | Capabilities |
 |---|---|
-| **Virtual console** | 16-channel mixer with per-channel fader, mute/solo, metering, and gain-staging intelligence |
-| **Audio capture** | WASAPI process-exclusion loopback — capture the stream you want (e.g. media player) and exclude processes you don't |
+| **Mixer & DSP** | Input strips, main-bus processing, output-rail EQ, crossover, level, delay, polarity, mute, and limiter controls |
+| **Audio capture** | Native WASAPI endpoint and process-loopback capture, with per-process inclusion or exclusion |
 | **Feedback analysis** | Live feedback detection and risk analysis on captured audio |
-| **Routing** | Live patchbay with input-source and output-destination drawers |
+| **Output routing** | Patchbay over operating-system playback endpoints; Windows jack targets appear only when current endpoint and connector metadata are reported |
 | **MIDI** | MIDI mapping editor for outboard gear and DSP control |
 | **Hardware recognition** | Audio endpoint recognition/detection helpers for recognized interfaces |
 | **Presets & venues** | Preset library with venue-scoped configuration |
@@ -59,7 +59,7 @@ The application is a standard Next.js web app during development, and the exact 
                 +-----------------------------------------------+
                 |              HKM Audio System                  |
                 |                                               |
-  Browser  ---> |  Next.js 16 App Router (port 3000)            |
+  Browser  ---> |  Next.js 16 App Router (development port 3900) |
   / Tauri       |   ├─ src/hkm/  (console UI, audio, midi,      |
   WebView       |   │             plugins, store)                |
                 |   ├─ /api/*    (14 REST namespaces)            |
@@ -76,10 +76,17 @@ The application is a standard Next.js web app during development, and the exact 
                 +-----------------------------------------------+
 
   Windows desktop: Tauri 2 shell (NSIS installer)
-   ├─ WebView2 renders the Next.js UI
-   └─ Bundled bun runtime (hkm-server.exe) runs the
-      Next.js standalone server locally
+   ├─ WebView2 renders the Next.js control surface
+   ├─ Rust WASAPI engine owns capture, DSP and rendering
+   └─ Bundled server runtime runs the Next.js standalone UI/API locally
 ```
+
+Output endpoints are enumerated from Windows at runtime. Jack targets require
+an exact endpoint match and a Windows Device Topology jack description; HKM
+does not fabricate speakers from device names or channel counts. The OS may
+also enumerate virtual playback endpoints, so operators must choose the
+intended installed output. See [Physical Output Routing](docs/DISCRETE-JACK-ROUTING.md)
+and the [Dashboard Audio Routing Audit](docs/DASHBOARD-AUDIO-ROUTING-AUDIT.md).
 
 Both the Next.js server and the WebSocket mini-service read/write the same JSON store (`db/hkm-state.json`), so the web API layer and the realtime layer always operate on one source of truth.
 
@@ -129,7 +136,7 @@ bun run db:push
 
 # 5. Start the app
 bun run dev
-# → http://localhost:3000
+# → http://localhost:3900
 ```
 
 To enable **remote companion** (mobile pairing) features, also start the WebSocket service in a second terminal:
@@ -144,9 +151,9 @@ bun run dev
 
 | Command | Description |
 |---|---|
-| `bun run dev` | Start Next.js dev server on port 3000 (logs to `dev.log`) |
-| `bun run build` | Production build → `.next/standalone` (self-contained server) |
-| `bun run start` | Run the production standalone server with Bun |
+| `bun run dev` | Start the Next.js dev server on port 3900 |
+| `bun run build` | Production build and desktop asset preparation |
+| `bun run start` | Run the production standalone server with Node.js |
 | `bun run lint` | ESLint over the whole project |
 | `bun run db:push` | Push Prisma schema to SQLite (fast iteration) |
 | `bun run db:generate` | Generate the Prisma client |
@@ -295,7 +302,7 @@ The store is cached in-process and re-read on modification time change (`src/lib
 
 | Symptom | Fix |
 |---|---|
-| `EADDRINUSE` on port 3000 | Another dev server is running — stop it or change the port |
+| `EADDRINUSE` on port 3900 | Another dev server is running — stop it or change the port |
 | Remote pairing does nothing | The WebSocket service is not running — `cd mini-services/audio-ws && bun run dev` |
 | `bun: command not found` in mini-service | Install Bun — the WS service requires it (Node cannot run it) |
 | Desktop build: `link.exe not found` | Install Microsoft C++ Build Tools and reopen the terminal |

@@ -1,15 +1,15 @@
 /**
- * Native Windows System-Audio Loopback Bridge Metadata & Device Classifier.
- * 100% Native Rust WASAPI — zero browser `getDisplayMedia` or `AudioContext` code.
+ * System-audio input bridge — types and virtual-interface enumeration.
+ *
+ * v1.5 native engine: the actual desktop-audio capture is a WASAPI
+ * process-exclusion loopback running inside the Rust engine, so this module
+ * no longer owns any stream acquisition — it keeps the UI-facing state
+ * shapes (risk pills, method selectors) that TopBar / Diagnostics /
+ * useHardwareManager consume.
  */
 
 import { isDesktopApp } from '../utils/appApi.ts';
-import {
-  NATIVE_DESKTOP_AUDIO_ID,
-  isLoopbackInputLabel,
-  normalizeDeviceLabel,
-} from '../utils/audioNaming.ts';
-import { nativeEngineListDevices } from '../utils/nativeDesktopAudio.ts';
+import { listEngineDevices } from '../utils/nativeDesktopAudio.ts';
 
 export type SystemAudioCaptureMethod =
   | 'display-media'
@@ -45,7 +45,7 @@ export interface SystemAudioBridgeState {
 
 export const INITIAL_DESKTOP_BRIDGE_STATE: SystemAudioBridgeState = {
   active: false,
-  method: 'native-wasapi',
+  method: isDesktopApp() ? 'native-wasapi' : 'display-media',
   displaySurface: null,
   inputLabel: null,
   specializedDeviceId: null,
@@ -56,57 +56,62 @@ export const INITIAL_DESKTOP_BRIDGE_STATE: SystemAudioBridgeState = {
   sampleRate: null,
 };
 
-function classifySpecializedInterfaceKind(
-  label: string,
-  deviceId: string
-): SpecializedDesktopInterface['kind'] {
-  if (deviceId === NATIVE_DESKTOP_AUDIO_ID) return 'native-wasapi';
-  const l = label.toLowerCase();
-  if (/voicemeeter/i.test(l)) return 'voicemeeter';
-  if (/blackhole|soundflower/i.test(l)) return 'blackhole';
-  if (/cable|vb-audio/i.test(l)) return 'virtual-cable';
-  if (/stereo\s*mix|what\s*u\s*hear|wave\s*out\s*mix/i.test(l)) return 'stereo-mix';
+const VIRTUAL_CABLE_RE = /\b(vb-?audio|cable\s*out|cable\s*in|virtual\s*cable|voicemeeter|blackhole)\b/i;
+
+function classifyInterface(label: string): SpecializedDesktopInterface['kind'] {
+  if (VIRTUAL_CABLE_RE.test(label)) {
+    if (/voicemeeter/i.test(label)) return 'voicemeeter';
+    if (/blackhole/i.test(label)) return 'blackhole';
+    return 'virtual-cable';
+  }
+  if (/stereo\s*mix/i.test(label)) return 'stereo-mix';
   return 'custom';
 }
 
 /**
- * Discovers OS-level specialized desktop loopback bridges (Windows Process-Exclusion
- * Loopback + virtual audio cables) directly from the Native Rust Audio Engine.
+ * Enumerate the interfaces usable as a "system audio" source.
+ *
+ * - Desktop shell: the native WASAPI process-exclusion loopback entry plus
+ *   render endpoints that look like virtual cables (loopback-capturable).
+ * - Web: browser input devices that look like virtual cables.
  */
 export async function enumerateSpecializedDesktopInterfaces(): Promise<SpecializedDesktopInterface[]> {
-  const results: SpecializedDesktopInterface[] = [];
-  const seenIds = new Set<string>();
-  const seenNames = new Set<string>();
-
   if (isDesktopApp()) {
-    results.push({
-      deviceId: NATIVE_DESKTOP_AUDIO_ID,
-      label: 'Windows Desktop Audio (Native Rust WASAPI Process-Exclusion)',
-      groupId: 'native-wasapi-loopback',
-      kind: 'native-wasapi',
-    });
-    seenIds.add(NATIVE_DESKTOP_AUDIO_ID);
-  }
-
-  try {
-    const nativeDevs = await nativeEngineListDevices();
-    for (const d of nativeDevs) {
-      if (d.kind !== 'input') continue;
-      if (!isLoopbackInputLabel(d.name)) continue;
-      const norm = normalizeDeviceLabel(d.name);
-      if (seenIds.has(d.id) || (norm && seenNames.has(norm))) continue;
-      seenIds.add(d.id);
-      if (norm) seenNames.add(norm);
-      results.push({
-        deviceId: d.id,
-        label: d.name,
-        groupId: 'native-wasapi',
-        kind: classifySpecializedInterfaceKind(d.name, d.id),
-      });
+    const devices = await listEngineDevices();
+    const out: SpecializedDesktopInterface[] = [
+      {
+        deviceId: 'native-desktop-audio',
+        label: 'Windows WASAPI Process-Exclusion Loopback (All Apps)',
+        groupId: 'hkm-native-desktop',
+        kind: 'native-wasapi',
+      },
+    ];
+    for (const d of devices) {
+      if (d.direction === 'render' && VIRTUAL_CABLE_RE.test(d.label)) {
+        out.push({
+          deviceId: d.id,
+          label: d.label,
+          groupId: 'hkm-native-desktop',
+          kind: classifyInterface(d.label),
+        });
+      }
     }
-  } catch {
-    // ignore enumeration error
+    return out;
   }
-
-  return results;
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return [];
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter((d) => d.kind === 'audioinput' && VIRTUAL_CABLE_RE.test(d.label || ''))
+      .map((d) => ({
+        deviceId: d.deviceId,
+        label: d.label || 'Virtual Interface',
+        groupId: d.groupId || 'web-virtual',
+        kind: classifyInterface(d.label || ''),
+      }));
+  } catch {
+    return [];
+  }
 }
