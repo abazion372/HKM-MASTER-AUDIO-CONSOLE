@@ -107,13 +107,13 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
 
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#060B14]">
-      {/* Stage 2 Header */}
+      {/* Main DSP rack header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-indigo-500/40 bg-[#0B1226]">
         <div className="flex items-center gap-2.5">
           <Cpu className="w-5 h-5 text-indigo-400" />
           <div>
             <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-indigo-300">
-              STAGE 2 OF 6 · MAIN DSP PROCESSOR & CLARITY KITCHEN
+              MAIN DSP · DYNAMICS · CLARITY
             </div>
             <h2 className="font-mono text-base font-black text-white">
               64-Bit Studio Clarity Engine, Dynamics, Feedback Guard & Distribution
@@ -153,7 +153,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
             onClick={onNextStage}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
           >
-            Stage 3: 20-Band EQ ({zones.length})
+            NEXT: OUTPUT EQ ({zones.length} RAILS)
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -753,7 +753,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
             />
           </div>
           <div className="px-2.5 py-1.5 rounded bg-indigo-950/40 border border-indigo-500/30 font-mono text-[9.5px] text-indigo-200 text-center">
-            Clean Master Bus splits identically to <strong>{zones.length} Independent Outputs</strong> ➔ Stage 3 (20-Band EQ)
+            The master bus feeds <strong>{zones.length} output rail(s)</strong> before output EQ.
           </div>
         </div>
       </div>

@@ -31,6 +31,7 @@ import {
   type EngineStatus,
 } from '../utils/nativeDesktopAudio.ts';
 import { isDesktopApp } from '../utils/appApi.ts';
+import type { AudioOutputDevice } from '../types/audio.ts';
 
 export type {
   SpecializedDesktopInterface,
@@ -89,6 +90,7 @@ interface EngineConfigPayload {
   channels: InputChannel[];
   dsp: DspConfig;
   zones: SpeakerZone[];
+  verifiedOutputJackIds: string[];
   monitor: EngineMonitorParams;
 }
 
@@ -173,6 +175,7 @@ class NativeEngineAdapter {
   private lastChannels: InputChannel[] = [];
   private lastDsp: DspConfig | null = null;
   private lastZones: SpeakerZone[] = [];
+  private verifiedOutputJackIds: string[] = [];
   private monitor: EngineMonitorParams = {
     audible: false,
     levelDb: 0,
@@ -255,6 +258,7 @@ class NativeEngineAdapter {
           },
         },
       zones: this.lastZones,
+      verifiedOutputJackIds: this.verifiedOutputJackIds,
       monitor: {
         ...this.monitor,
         rawOutput: { ...this.monitor.rawOutput },
@@ -546,6 +550,11 @@ class NativeEngineAdapter {
 
   setKnownDeviceChannelCounts(counts: Record<string, number>): void {
     this.knownDeviceChannelCounts = counts;
+  }
+
+  setVerifiedOutputJackIds(jackIds: string[]): void {
+    this.verifiedOutputJackIds = [...new Set(jackIds)];
+    if (this.running) this.pushConfig();
   }
 
   setDesktopCaptureMethod(method: SystemAudioCaptureMethod): void {
@@ -867,13 +876,26 @@ function nativeToMediaDeviceInfo(d: {
   id: string;
   label: string;
   direction: string;
-}): MediaDeviceInfo {
-  return {
+  channels?: number;
+  isDefault?: boolean;
+}): MediaDeviceInfo | AudioOutputDevice {
+  const info = {
     deviceId: d.id,
     label: d.label,
     groupId: 'hkm-native-endpoint',
     kind: d.direction === 'render' ? 'audiooutput' : 'audioinput',
     toJSON: () => ({}),
+  };
+  if (d.direction === 'render') {
+    return {
+      ...info,
+      isDefault: Boolean(d.isDefault),
+      channelCount: d.channels,
+      nativeEndpoint: true,
+    } as AudioOutputDevice;
+  }
+  return {
+    ...info,
   } as MediaDeviceInfo;
 }
 
@@ -893,17 +915,23 @@ export async function enumerateAudioInputs(): Promise<MediaDeviceInfo[]> {
   }
 }
 
-export async function enumerateAudioOutputs(): Promise<MediaDeviceInfo[]> {
+export async function enumerateAudioOutputs(): Promise<AudioOutputDevice[]> {
   if (isDesktopApp()) {
     const devices = await listEngineDevices();
     return devices
       .filter((d) => d.direction === 'render')
-      .map(nativeToMediaDeviceInfo);
+      .map(nativeToMediaDeviceInfo) as AudioOutputDevice[];
   }
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return [];
   try {
     const all = await navigator.mediaDevices.enumerateDevices();
-    return all.filter((d) => d.kind === 'audiooutput');
+    return all
+      .filter((d) => d.kind === 'audiooutput')
+      .map((d) => ({
+        ...d,
+        isDefault: d.deviceId === 'default',
+        nativeEndpoint: false,
+      } as AudioOutputDevice));
   } catch {
     return [];
   }

@@ -20,7 +20,6 @@ export interface SignalFlowPipelineBarProps {
 
 interface StageItem {
   id: ModuleId;
-  step: number;
   label: string;
   sub: string;
   icon: React.FC<{ className?: string }>;
@@ -32,8 +31,7 @@ interface StageItem {
 const PIPELINE_STAGES: StageItem[] = [
   {
     id: 'mixing',
-    step: 1,
-    label: 'Mixing & Inputs',
+    label: 'MIXER',
     sub: 'Console + FX',
     icon: Sliders,
     accentClass: 'text-cyan-300',
@@ -42,8 +40,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'dsp',
-    step: 2,
-    label: 'DSP Processing',
+    label: 'DSP',
     sub: 'Main Bus',
     icon: Cpu,
     accentClass: 'text-indigo-300',
@@ -52,8 +49,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'eq',
-    step: 3,
-    label: 'Equalization',
+    label: 'OUTPUT EQ',
     sub: '20-Band PEQ',
     icon: Activity,
     accentClass: 'text-emerald-300',
@@ -62,8 +58,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'crossover',
-    step: 4,
-    label: 'Crossover',
+    label: 'CROSSOVER',
     sub: 'HPF / LPF',
     icon: GitBranch,
     accentClass: 'text-amber-300',
@@ -72,8 +67,7 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'amplifier',
-    step: 5,
-    label: 'Amplification',
+    label: 'AMPLIFIERS',
     sub: 'Power Amp',
     icon: Zap,
     accentClass: 'text-violet-300',
@@ -82,9 +76,8 @@ const PIPELINE_STAGES: StageItem[] = [
   },
   {
     id: 'speakers',
-    step: 6,
-    label: 'Speakers',
-    sub: 'Patch Wiring',
+    label: 'PATCHBAY',
+    sub: 'Output routing',
     icon: Speaker,
     accentClass: 'text-sky-200',
     activeBorder: 'border-sky-300',
@@ -100,51 +93,36 @@ export const SignalFlowPipelineBar: React.FC<SignalFlowPipelineBarProps> = ({
 }) => {
   return (
     <nav
-      aria-label="6-Stage Real-World Audio Signal Flow Navigation"
-      className="shrink-0 px-2.5 py-1.5 bg-[#060A12] border-t border-[#1D2B40] flex items-center gap-1.5 overflow-x-auto"
+      aria-label="Console modules"
+      className="shrink-0 px-3 py-2 bg-[#070B12] border-t border-[#263246] flex items-center gap-2 overflow-x-auto"
     >
-      {/* 6-Stage Interlocking Chevron Rail */}
-      <div className="flex-1 min-w-0 grid grid-cols-6 gap-1">
-        {PIPELINE_STAGES.map((stage, idx) => {
+      {/* Physical-console style module bank */}
+      <div className="flex-1 min-w-0 grid grid-cols-6 gap-1.5">
+        {PIPELINE_STAGES.map((stage) => {
           const Icon = stage.icon;
           const isActive = activeModule === stage.id;
           return (
             <button
               key={stage.id}
               type="button"
+              role="tab"
+              aria-selected={isActive}
               onClick={() => onSelectModule(stage.id)}
-              style={{
-                clipPath:
-                  idx === 0
-                    ? 'polygon(0% 0%, calc(100% - 10px) 0%, 100% 50%, calc(100% - 10px) 100%, 0% 100%)'
-                    : idx === PIPELINE_STAGES.length - 1
-                      ? 'polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%, 10px 50%)'
-                      : 'polygon(0% 0%, calc(100% - 10px) 0%, 100% 50%, calc(100% - 10px) 100%, 0% 100%, 10px 50%)',
-              }}
-              className={`group relative flex items-center justify-center gap-1.5 px-3 py-1.5 border font-mono transition-all cursor-pointer min-w-[125px] ${
+              className={`group relative flex items-center gap-2 px-3 py-2 rounded-md border font-mono transition-all cursor-pointer min-w-[120px] ${
                 isActive
-                  ? `${stage.activeBg} ${stage.activeBorder} text-white`
-                  : 'border-[#1B2B42] bg-[#0B1424] text-slate-300 hover:bg-[#11203A] hover:text-white hover:border-sky-500/40'
+                  ? `${stage.activeBg} ${stage.activeBorder} bg-[#111D2E] text-white shadow-inner`
+                  : 'border-[#202B3B] bg-[#0B111B] text-slate-400 hover:bg-[#121C2A] hover:text-slate-100 hover:border-slate-500/60'
               }`}
-              title={`Stage ${stage.step}: ${stage.label} (${stage.sub})`}
+              title={`${stage.label} · ${stage.sub}`}
             >
-              <span
-                className={`w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-black shrink-0 ${
-                  isActive ? 'bg-white/20 text-white' : 'bg-slate-900/90 text-slate-400'
-                }`}
-              >
-                {stage.step}
-              </span>
-              <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-white' : stage.accentClass}`} />
+              <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-white' : stage.accentClass}`} />
               <div className="flex flex-col items-start leading-tight min-w-0">
-                <span className="text-[10px] font-bold tracking-wide truncate">{stage.label}</span>
-                <span className="text-[8.5px] text-slate-400 group-hover:text-slate-200 truncate">
-                  {stage.step >= 3 ? `${outputCount}× ${stage.sub}` : stage.sub}
+                <span className="text-[10px] font-black tracking-[0.12em] truncate">{stage.label}</span>
+                <span className="text-[8.5px] text-slate-500 group-hover:text-slate-300 truncate">
+                  {['eq', 'crossover', 'amplifier'].includes(stage.id) ? `${outputCount} RAILS` : stage.sub}
                 </span>
               </div>
-              {engineRunning && isActive && (
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-              )}
+              <span className={`ml-auto w-1.5 h-1.5 rounded-full shrink-0 ${engineRunning ? 'bg-emerald-400' : 'bg-slate-700'} ${engineRunning && isActive ? 'shadow-[0_0_6px_rgba(52,211,153,0.9)]' : ''}`} />
             </button>
           );
         })}

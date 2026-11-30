@@ -29,26 +29,31 @@ function freqToX(freq: number, width: number): number {
   return ((Math.log10(clamped) - minLog) / (maxLog - minLog)) * width;
 }
 
-function slopeOrder(slope: CrossoverSlopeType): number {
-  if (slope === 'LR24') return 4;
-  if (slope === 'BW18') return 3;
-  return 2;
+function sectionDb(kind: 'highpass' | 'lowpass', slope: CrossoverSlopeType, freq: number, cutoff: number): number {
+  const ratio = kind === 'lowpass' ? freq / cutoff : cutoff / freq;
+  if (slope === 'LR24') {
+    const r4 = Math.pow(ratio, 4);
+    return kind === 'lowpass'
+      ? -20 * Math.log10(1 + r4)
+      : 20 * Math.log10(Math.max(1e-12, r4 / (1 + r4)));
+  }
+  const r2 = ratio * ratio;
+  return kind === 'lowpass'
+    ? -20 * Math.log10(1 + r2)
+    : 20 * Math.log10(Math.max(1e-12, r2 / (1 + r2)));
 }
 
 function evalCrossoverDb(xover: OutputCrossoverConfig, freq: number): number {
   if (!xover.enabled) return 0;
+  if (xover.hpfEnabled && xover.lpfEnabled && xover.hpfHz >= xover.lpfHz) return -36;
   let magDb = 0;
   if (xover.hpfEnabled) {
     const fc = Math.max(20, xover.hpfHz);
-    const n = slopeOrder(xover.hpfSlope);
-    const ratio = fc / Math.max(1, freq);
-    magDb += -10 * Math.log10(1 + Math.pow(ratio, 2 * n));
+    magDb += sectionDb('highpass', xover.hpfSlope, freq, fc);
   }
   if (xover.lpfEnabled) {
     const fc = Math.max(40, xover.lpfHz);
-    const n = slopeOrder(xover.lpfSlope);
-    const ratio = freq / fc;
-    magDb += -10 * Math.log10(1 + Math.pow(ratio, 2 * n));
+    magDb += sectionDb('lowpass', xover.lpfSlope, freq, fc);
   }
   return Math.max(-36, Math.min(0, magDb));
 }
@@ -97,25 +102,34 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
 
   if (!activeZone) return null;
   const xover = activeZone.crossover!;
+  const invalidPassband =
+    xover.enabled && xover.hpfEnabled && xover.lpfEnabled && xover.hpfHz >= xover.lpfHz;
 
   const patchCrossover = (patch: Partial<OutputCrossoverConfig>) => {
     const next: OutputCrossoverConfig = { ...xover, ...patch };
+    if (next.hpfEnabled && next.lpfEnabled && next.hpfHz >= next.lpfHz) {
+      if ('hpfHz' in patch || 'hpfEnabled' in patch) {
+        next.hpfHz = Math.max(20, next.lpfHz - 5);
+      } else {
+        next.lpfHz = Math.min(20000, next.hpfHz + 5);
+      }
+    }
     onUpdateZone(activeZone.id, {
       crossover: next,
       crossoverHz: activeZone.role === 'sub' ? next.lpfHz : next.hpfHz,
-      crossoverSlope: !next.enabled ? 'None' : next.hpfSlope === 'BW18' ? 'BW18' : 'LR24',
+      crossoverSlope: !next.enabled ? 'None' : next.hpfSlope,
     });
   };
 
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#060B14]">
-      {/* Stage 5 Header */}
+      {/* Crossover module header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-amber-500/40 bg-[#171107]">
         <div className="flex items-center gap-2.5">
           <GitBranch className="w-5 h-5 text-amber-400" />
           <div>
             <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-amber-300">
-              STAGE 4 OF 6 · INDEPENDENT CROSSOVER (HPF / LPF) PER OUTPUT
+              OUTPUT CROSSOVER · HPF / LPF PER RAIL
             </div>
             <h2 className="font-mono text-base font-black text-white">
               {activeZone.name} — High-Pass & Low-Pass Acoustic Band Splitting
@@ -136,16 +150,22 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
             onClick={onNextStage}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-bold cursor-pointer"
           >
-            Stage 5: Power Amplifiers
+              NEXT: AMPLIFIERS
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
+      {invalidPassband && (
+        <div role="alert" className="rounded-lg border border-rose-500/60 bg-rose-950/40 px-3 py-2 font-mono text-[11px] text-rose-200">
+          HPF must be below LPF. This saved rail is muted until the crossover range is corrected.
+        </div>
+      )}
+
       {/* Composite Multi-Output Crossover Graph */}
       <div className="rounded-xl border border-amber-500/30 bg-[#0A0805] p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-slate-400 mb-2 px-1">
-          <span>SYSTEM-WIDE OUTPUT CROSSOVER OVERLAY (20 Hz — 20 kHz)</span>
+          <span>OUTPUT FILTER RESPONSE · ELECTRICAL MODEL (20 Hz — 20 kHz)</span>
           <div className="flex flex-wrap items-center gap-3">
             {curves.map((c) => (
               <button
@@ -201,6 +221,9 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
             );
           })}
         </svg>
+        <p className="px-1 pt-2 text-[10px] text-slate-500">
+          Electrical filter curves do not predict a loudspeaker’s acoustic response. Start from the manufacturer’s crossover limits, then verify polarity, delay, and summed response with measurement.
+        </p>
       </div>
 
       {/* Output Rail Selector Strip */}
@@ -278,7 +301,7 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
             />
             <div className="space-y-1.5 font-mono">
               <div className="text-[9.5px] text-slate-400 uppercase">Filter Slope</div>
-              {(['LR24', 'BW18', 'LR12'] as const).map((s) => (
+              {(['LR24', 'LR12'] as const).map((s) => (
                 <button
                   key={s}
                   type="button"
@@ -290,7 +313,7 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
                       : 'bg-[#060A12] border-slate-800 text-slate-400'
                   }`}
                 >
-                  {s === 'LR24' ? 'LR 24 dB/oct' : s === 'BW18' ? 'BW 18 dB/oct' : 'LR 12 dB/oct'}
+                  {s === 'LR24' ? 'LR 24 dB/oct' : 'LR 12 dB/oct'}
                 </button>
               ))}
             </div>
@@ -329,7 +352,7 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
             />
             <div className="space-y-1.5 font-mono">
               <div className="text-[9.5px] text-slate-400 uppercase">Filter Slope</div>
-              {(['LR24', 'BW18', 'LR12'] as const).map((s) => (
+              {(['LR24', 'LR12'] as const).map((s) => (
                 <button
                   key={s}
                   type="button"
@@ -341,7 +364,7 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
                       : 'bg-[#060A12] border-slate-800 text-slate-400'
                   }`}
                 >
-                  {s === 'LR24' ? 'LR 24 dB/oct' : s === 'BW18' ? 'BW 18 dB/oct' : 'LR 12 dB/oct'}
+                  {s === 'LR24' ? 'LR 24 dB/oct' : 'LR 12 dB/oct'}
                 </button>
               ))}
             </div>
@@ -351,10 +374,10 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
         {/* BEGINNER QUICK ROLE PRESETS */}
         <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#0A111F] p-4 space-y-2.5 font-mono">
           <div className="text-xs font-black text-white border-b border-slate-800 pb-2">
-            1-CLICK CROSSOVER TEMPLATES
+            STARTING POINTS · VERIFY SPEAKER SPECS
           </div>
           <p className="text-[10px] text-slate-400">
-            Apply proven pro-sound band-splitting directly to <strong>{activeZone.name}</strong>:
+            Apply a recalled starting curve to <strong>{activeZone.name}</strong>; verify against the speaker data and room measurement:
           </p>
           <div className="space-y-1.5">
             {(

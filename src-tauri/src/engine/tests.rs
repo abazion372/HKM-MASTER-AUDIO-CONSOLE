@@ -565,7 +565,7 @@ fn serde_deserializes_exact_frontend_payload_including_superbass_and_slopes() {
     assert_eq!(cfg.dsp.eq_bands[1].type_, EqFilterType::Highshelf);
     assert_eq!(cfg.dsp.crossover.super_bass.unwrap().mode, 2);
     assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().hpf_slope, OutputCrossoverSlope::LR24);
-    assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().lpf_slope, OutputCrossoverSlope::BW18);
+    assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().lpf_slope, OutputCrossoverSlope::LR24);
 
     // Also verify real persisted db/hkm-state.json if present on disk!
     let state_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../db/hkm-state.json");
@@ -1006,19 +1006,19 @@ fn analytical_bilinear_mag_db(
 #[test]
 fn conformance_gate2_eq_reference_accuracy_within_0_05db() {
     let sample_rates = [44_100.0_f64, 48_000.0, 96_000.0, 192_000.0];
-    let bw = std::f64::consts::FRAC_1_SQRT_2;
-    let cases: &[(BiquadKind, f64, f64, f64, &[f64])] = &[
-        (BiquadKind::Peaking, 1_000.0, 2.0, 12.0, &[250.0, 1_000.0, 4_000.0]),
-        (BiquadKind::Peaking, 3_200.0, 16.0, -18.0, &[1_000.0, 3_200.0, 6_000.0]),
-        (BiquadKind::Peaking, 120.0, 0.3, 18.0, &[60.0, 120.0, 500.0]),
-        (BiquadKind::Lowshelf, 200.0, bw, 15.0, &[40.0, 200.0, 2_000.0]),
-        (BiquadKind::Lowshelf, 180.0, 1.2, -18.0, &[50.0, 180.0, 1_500.0]),
-        (BiquadKind::Highshelf, 6_000.0, bw, 12.0, &[500.0, 6_000.0, 14_000.0]),
-        (BiquadKind::Highshelf, 8_000.0, 0.9, -15.0, &[1_000.0, 8_000.0, 16_000.0]),
-        (BiquadKind::Highpass, 120.0, bw, 0.0, &[60.0, 120.0, 1_000.0]),
-        (BiquadKind::Lowpass, 4_000.0, bw, 0.0, &[500.0, 4_000.0, 12_000.0]),
-        (BiquadKind::Notch, 1_000.0, 8.0, 0.0, &[250.0, 800.0, 2_500.0]),
-    ];
+        let bw = std::f64::consts::FRAC_1_SQRT_2;
+        let cases: &[(BiquadKind, f64, f64, f64, &[f64])] = &[
+            (BiquadKind::Peaking, 1_000.0, 2.0, 12.0, &[250.0, 1_000.0, 4_000.0]),
+            (BiquadKind::Peaking, 3_200.0, 16.0, -18.0, &[1_000.0, 3_200.0, 6_000.0]),
+            (BiquadKind::Peaking, 120.0, 0.3, 18.0, &[60.0, 120.0, 500.0]),
+            (BiquadKind::Lowshelf, 200.0, bw, 15.0, &[40.0, 200.0, 2_000.0]),
+            (BiquadKind::Lowshelf, 180.0, 1.2, -18.0, &[50.0, 180.0, 1_500.0]),
+            (BiquadKind::Highshelf, 6_000.0, bw, 12.0, &[500.0, 6_000.0, 14_000.0]),
+            (BiquadKind::Highshelf, 8_000.0, 0.9, -15.0, &[1_000.0, 8_000.0, 16_000.0]),
+            (BiquadKind::Highpass, 120.0, bw, 0.0, &[60.0, 120.0, 1_000.0]),
+            (BiquadKind::Lowpass, 4_000.0, bw, 0.0, &[500.0, 4_000.0, 12_000.0]),
+            (BiquadKind::Notch, 1_000.0, 8.0, 0.0, &[250.0, 800.0, 2_500.0]),
+        ];
 
     let mut worst_err_db = 0.0_f64;
     let mut total_checks = 0usize;
@@ -1702,6 +1702,7 @@ fn stability_live_rapid_output_swaps_and_invalid_endpoint_self_heal() {
         render_eps.len().min(4)
     );
 }
+
 /// Zero-Noise / Zero-Heatup Efficiency Proof:
 /// 1. `TpdfDither` outputs exact `0.0` (-inf dBFS, ZERO PA hiss) during sustained digital silence,
 ///    and resumes full 1-LSB TPDF dithering immediately on live audio.
@@ -1882,4 +1883,3 @@ fn efficiency_digital_silence_zero_noise_and_near_zero_cpu() {
         active_us_per_blk / idle_us_per_blk.max(0.01)
     );
 }
-

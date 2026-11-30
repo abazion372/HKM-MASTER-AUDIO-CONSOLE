@@ -20,6 +20,7 @@ export interface StageOutputEqRackProps {
   engineRunning: boolean;
   locked: boolean;
   onNextStage: () => void;
+  sampleRate?: number;
 }
 
 const GRID_FREQS = [20, 31, 50, 80, 125, 250, 500, 1000, 2000, 4000, 8000, 16000, 20000];
@@ -36,20 +37,78 @@ function gainToY(gainDb: number, height: number): number {
   return height / 2 - (clamped / 18) * (height / 2 - 14);
 }
 
-function evaluateBandGainDb(band: EqBand, freq: number): number {
-  if (!band.enabled || Math.abs(band.gainDb) < 0.01) return 0;
-  const f0 = Math.max(20, band.frequency);
-  if (band.type === 'lowshelf') {
-    const ratio = freq / f0;
-    return band.gainDb / (1 + Math.pow(ratio, 2.2));
+interface Complex {
+  re: number;
+  im: number;
+}
+
+const cAdd = (a: Complex, b: Complex): Complex => ({ re: a.re + b.re, im: a.im + b.im });
+const cSub = (a: Complex, b: Complex): Complex => ({ re: a.re - b.re, im: a.im - b.im });
+const cMul = (a: Complex, b: Complex): Complex => ({
+  re: a.re * b.re - a.im * b.im,
+  im: a.re * b.im + a.im * b.re,
+});
+const cScale = (a: Complex, value: number): Complex => ({ re: a.re * value, im: a.im * value });
+const cDiv = (a: Complex, b: Complex): Complex => {
+  const den = b.re * b.re + b.im * b.im;
+  return den < 1e-24 ? { re: 0, im: 0 } : {
+    re: (a.re * b.re + a.im * b.im) / den,
+    im: (a.im * b.re - a.re * b.im) / den,
+  };
+};
+
+/** Exact response of the native Cytomic TPT-SVF coefficients for this EQ band. */
+function evaluateBandGainDb(band: EqBand, freq: number, sampleRate: number): number {
+  if (!band.enabled) return 0;
+  const gainBearing = band.type === 'peaking' || band.type === 'lowshelf' || band.type === 'highshelf';
+  const gainDb = Math.max(-18, Math.min(18, band.gainDb));
+  if (gainBearing && Math.abs(gainDb) < 0.01) return 0;
+
+  const sr = Math.max(8000, sampleRate);
+  const f0 = Math.max(5, Math.min(sr * 0.49, band.frequency));
+  const q = Math.max(0.2, Math.min(18, band.q));
+  const gBase = Math.tan((Math.PI * f0) / sr);
+  const A = Math.pow(10, gainDb / 40);
+  const kBase = 1 / q;
+  let g = gBase;
+  let k = kBase;
+  if (band.type === 'peaking') k = 1 / (q * A);
+  if (band.type === 'lowshelf') g = gBase / Math.sqrt(A);
+  if (band.type === 'highshelf') g = gBase * Math.sqrt(A);
+
+  const a1 = 1 / (1 + g * (g + k));
+  const a2 = g * a1;
+  const a3 = g * a2;
+  let m0 = 0;
+  let m1 = 0;
+  let m2 = 0;
+  switch (band.type) {
+    case 'lowpass': m2 = 1; break;
+    case 'highpass': m0 = 1; m1 = -kBase; m2 = -1; break;
+    case 'notch': m0 = 1; m1 = -kBase; break;
+    case 'allpass': m0 = 1; m1 = -2 * kBase; break;
+    case 'peaking': m0 = 1; m1 = k * (A * A - 1); break;
+    case 'lowshelf': m0 = 1; m1 = kBase * (A - 1); m2 = A * A - 1; break;
+    case 'highshelf': m0 = A * A; m1 = kBase * (1 - A) * A; m2 = 1 - A * A; break;
   }
-  if (band.type === 'highshelf') {
-    const ratio = f0 / freq;
-    return band.gainDb / (1 + Math.pow(ratio, 2.2));
-  }
-  const octDist = Math.log2(freq / f0);
-  const bw = Math.max(0.18, 1.4 / Math.max(0.25, band.q));
-  return band.gainDb * Math.exp(-(octDist * octDist) / (2 * bw * bw));
+
+  const omega = (2 * Math.PI * Math.max(1, Math.min(freq, sr * 0.49))) / sr;
+  const z = { re: Math.cos(omega), im: Math.sin(omega) };
+  const one = { re: 1, im: 0 };
+  const a11 = cSub(cAdd(z, one), { re: 2 * a1, im: 0 });
+  const a12 = { re: 2 * a2, im: 0 };
+  const a21 = { re: -2 * a2, im: 0 };
+  const a22 = cAdd(cSub(z, one), { re: 2 * a3, im: 0 });
+  const b1 = { re: 2 * a2, im: 0 };
+  const b2 = { re: 2 * a3, im: 0 };
+  const determinant = cSub(cMul(a11, a22), cMul(a12, a21));
+  const i1 = cDiv(cSub(cMul(b1, a22), cMul(a12, b2)), determinant);
+  const i2 = cDiv(cSub(cMul(a11, b2), cMul(a21, b1)), determinant);
+  const v1 = cAdd(cScale(i1, a1), cScale(cSub(one, i2), a2));
+  const v2 = cAdd(cAdd(i2, cScale(i1, a2)), cScale(cSub(one, i2), a3));
+  const response = cAdd(cAdd({ re: m0, im: 0 }, cScale(v1, m1)), cScale(v2, m2));
+  const magnitude = Math.hypot(response.re, response.im);
+  return magnitude > 1e-12 ? 20 * Math.log10(magnitude) : -120;
 }
 
 function bandZoneColor(idx: number): string {
@@ -57,6 +116,10 @@ function bandZoneColor(idx: number): string {
   if (idx < 9) return '#10b981'; // Low-Mid (180–700 Hz)
   if (idx < 14) return '#f59e0b'; // Mid / Presence (1k–4k Hz)
   return '#a855f7'; // Brilliance / Air (5.6k–20k Hz)
+}
+
+function bandUsesGain(type: EqFilterType): boolean {
+  return type === 'peaking' || type === 'lowshelf' || type === 'highshelf';
 }
 
 export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
@@ -68,6 +131,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
   engineRunning,
   locked,
   onNextStage,
+  sampleRate = 48000,
 }) => {
   const [selectedBandIdx, setSelectedBandIdx] = useState<number>(9); // 1 kHz default
 
@@ -90,19 +154,20 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
       const totalGain =
         activeZone.eqEnabled === false
           ? 0
-          : bands.reduce((acc, b) => acc + evaluateBandGainDb(b, freq), 0);
+          : bands.reduce((acc, b) => acc + evaluateBandGainDb(b, freq, sampleRate), 0);
       const x = t * svgWidth;
       const y = gainToY(totalGain, svgHeight);
       pts.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`);
     }
     return pts.join(' ');
-  }, [activeZone]);
+  }, [activeZone, sampleRate]);
 
   if (!activeZone) return null;
 
   const bands = activeZone.eqBands || [];
   const safeBandIdx = Math.min(Math.max(0, selectedBandIdx), Math.max(0, bands.length - 1));
   const selectedBand = bands[safeBandIdx];
+  const selectedBandUsesGain = selectedBand ? bandUsesGain(selectedBand.type) : false;
   const rt = outputRailTelemetry[activeZone.id];
 
   const updateBand = (bandIndex: number, patch: Partial<EqBand>) => {
@@ -112,6 +177,46 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
 
   const handleFlatten = () => {
     onUpdateZone(activeZone.id, { eqBands: createDefaultOutputEqBands(activeZone.id) });
+  };
+
+  const subXover = activeZone.crossover!;
+  const subBassReady =
+    activeZone.role === 'sub' &&
+    subXover.enabled &&
+    subXover.hpfEnabled &&
+    subXover.lpfEnabled &&
+    subXover.hpfHz < subXover.lpfHz &&
+    subXover.hpfHz * 1.25 < subXover.lpfHz * 0.8 &&
+    activeZone.amp?.limiterEnabled !== false;
+
+  const applySubBassVoicing = (voicing: 'flat' | 'deep' | 'punch') => {
+    if (!subBassReady && voicing !== 'flat') return;
+    const nextBands = bands.map((band, index) => {
+      if (index === 0 && voicing === 'deep') {
+        return {
+          ...band,
+          enabled: true,
+          type: 'lowshelf' as const,
+          frequency: Math.max(20, Math.min(subXover.lpfHz * 0.8, subXover.hpfHz * 1.5)),
+          gainDb: 1,
+          q: 0.71,
+        };
+      }
+      if (index === 1 && voicing === 'punch') {
+        return {
+          ...band,
+          enabled: true,
+          type: 'peaking' as const,
+          frequency: Math.max(subXover.hpfHz * 1.25, Math.min(subXover.lpfHz * 0.8, Math.sqrt(subXover.hpfHz * subXover.lpfHz))),
+          gainDb: 1,
+          q: 1,
+        };
+      }
+      if (voicing === 'flat' && index < 2) return { ...band, gainDb: 0 };
+      if (index < 2) return { ...band, gainDb: 0 };
+      return band;
+    });
+    onUpdateZone(activeZone.id, { eqBands: nextBands });
   };
 
   const handleCopyToOutput = (targetId: string) => {
@@ -131,7 +236,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
           <Activity className="w-5 h-5 text-emerald-400" />
           <div>
             <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-emerald-300">
-              STAGE 3 OF 6 · 20-BAND PRECISION PARAMETRIC EQ PER OUTPUT
+              OUTPUT EQ · 20-BAND PARAMETRIC RACK
             </div>
             <h2 className="font-mono text-base font-black text-white">
               {activeZone.name} — 20-Band Surgical Equalizer
@@ -182,7 +287,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
             onClick={onNextStage}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold cursor-pointer"
           >
-            Stage 4: Crossover
+            NEXT: CROSSOVER
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -194,7 +299,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
           const z = normalizeSpeakerZone(raw);
           const isSelected = z.id === activeZone.id;
           const activeCuts = (z.eqBands || []).filter(
-            (b) => b.enabled && Math.abs(b.gainDb) >= 0.1
+            (b) => b.enabled && (!bandUsesGain(b.type) || Math.abs(b.gainDb) >= 0.1)
           ).length;
           const zTele = outputRailTelemetry[z.id];
           return (
@@ -229,10 +334,24 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
         })}
       </div>
 
+      {activeZone.role === 'sub' && (
+        <div className="rounded-xl border border-amber-500/35 bg-[#151108] p-3 flex flex-wrap items-center gap-2">
+          <div className="mr-2 min-w-[180px]">
+            <div className="font-mono text-[10px] font-black tracking-wider text-amber-200">SUB BASS VOICING</div>
+            <div className="font-mono text-[9px] text-slate-400">Gentle +1 dB EQ · rail limiter required</div>
+          </div>
+          <button type="button" disabled={locked || !subBassReady} onClick={() => applySubBassVoicing('deep')} className="px-3 py-2 rounded-md border border-amber-400/50 bg-amber-950/40 text-amber-100 font-mono text-[10px] font-bold disabled:opacity-40">SUPER DEEP · +1 dB</button>
+          <button type="button" disabled={locked || !subBassReady} onClick={() => applySubBassVoicing('punch')} className="px-3 py-2 rounded-md border border-orange-400/40 bg-orange-950/30 text-orange-100 font-mono text-[10px] font-bold disabled:opacity-40">PUNCH · +1 dB</button>
+          <button type="button" disabled={locked} onClick={() => applySubBassVoicing('flat')} className="px-3 py-2 rounded-md border border-slate-600 bg-slate-900 text-slate-200 font-mono text-[10px] font-bold disabled:opacity-40">LOW BANDS FLAT</button>
+          {!subBassReady && <span className="font-mono text-[9px] text-rose-300">Set the measured HPF/LPF band and enable the rail limiter first.</span>}
+          <span className="basis-full font-mono text-[9px] text-slate-500">EQ voicing does not synthesize infrasonic bass or protect speaker excursion. Follow the subwoofer’s rated range and verify with measurement.</span>
+        </div>
+      )}
+
       {/* 20-Band Interactive SVG Frequency Response Graph */}
       <div className="rounded-xl border border-emerald-500/30 bg-[#050C0D] p-2.5">
         <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 mb-1.5 px-1">
-          <span>20-BAND PRECISION CURVE (31 Hz — 20 kHz · ±18 dB · Click any node to fine-tune Q &amp; Freq)</span>
+          <span>FILTER RESPONSE · NATIVE EQ MODEL (20 Hz — 20 kHz · Click a band to edit)</span>
           <span className="text-emerald-300 font-bold">
             {engineRunning && rt && Number.isFinite(rt.rmsDb)
               ? `LIVE RAIL: ${rt.rmsDb.toFixed(1)} dBFS`
@@ -290,10 +409,13 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
           {/* 20 Clickable Band Control Nodes */}
           {bands.map((b, idx) => {
             const cx = freqToX(b.frequency, svgWidth);
-            const cy = gainToY(activeZone.eqEnabled && b.enabled ? b.gainDb : 0, svgHeight);
+            const nodeDb = bandUsesGain(b.type)
+              ? b.gainDb
+              : evaluateBandGainDb(b, b.frequency, sampleRate);
+            const cy = gainToY(activeZone.eqEnabled && b.enabled ? nodeDb : 0, svgHeight);
             const color = bandZoneColor(idx);
             const isSelected = idx === safeBandIdx;
-            const isModified = Math.abs(b.gainDb) >= 0.1;
+            const isModified = !bandUsesGain(b.type) || Math.abs(b.gainDb) >= 0.1;
             return (
               <g
                 key={b.id}
@@ -345,6 +467,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
             const isSelected = idx === safeBandIdx;
             const color = bandZoneColor(idx);
             const gain = Number.isFinite(band.gainDb) ? band.gainDb : 0;
+            const gainBearing = bandUsesGain(band.type);
             const pct = Math.max(2, Math.min(98, ((gain + 18) / 36) * 100));
             const isEdited = Math.abs(gain) >= 0.1;
 
@@ -372,7 +495,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
                         : 'text-slate-400'
                   }`}
                 >
-                  {gain > 0 ? `+${gain.toFixed(1)}` : gain.toFixed(1)}
+                  {gainBearing ? (gain > 0 ? `+${gain.toFixed(1)}` : gain.toFixed(1)) : band.type.toUpperCase()}
                 </span>
 
                 {/* Vertical Precision Fader Track */}
@@ -404,7 +527,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
                     min={-18}
                     max={18}
                     step={0.5}
-                    disabled={locked || !activeZone.eqEnabled || !band.enabled}
+                    disabled={locked || !activeZone.eqEnabled || !band.enabled || !gainBearing}
                     value={gain}
                     onChange={(e) => updateBand(idx, { gainDb: Number(e.target.value) })}
                     className="absolute inset-0 w-full h-full opacity-0 cursor-ns-resize"
@@ -459,6 +582,10 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
                 <option value="lowshelf">Low Shelf</option>
                 <option value="peaking">Parametric Bell</option>
                 <option value="highshelf">High Shelf</option>
+                <option value="highpass">High-Pass</option>
+                <option value="lowpass">Low-Pass</option>
+                <option value="notch">Notch</option>
+                <option value="allpass">All-Pass</option>
               </select>
               <ConsolePushButton
                 label={selectedBand.enabled ? 'BAND ON' : 'BAND OFF'}
@@ -483,7 +610,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
               onChange={(next) => updateBand(safeBandIdx, { frequency: next })}
             />
             <RotaryKnob
-              label="GAIN"
+              label={selectedBandUsesGain ? 'GAIN' : 'GAIN N/A'}
               value={selectedBand.gainDb}
               min={-18}
               max={18}
@@ -492,7 +619,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
               unit="dB"
               size={48}
               accent="emerald"
-              disabled={locked || !activeZone.eqEnabled || !selectedBand.enabled}
+              disabled={locked || !activeZone.eqEnabled || !selectedBand.enabled || !selectedBandUsesGain}
               onChange={(next) => updateBand(safeBandIdx, { gainDb: next })}
             />
             <RotaryKnob
@@ -517,6 +644,7 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
                   frequency: OUTPUT_EQ_20_FREQUENCIES[safeBandIdx] ?? 1000,
                   gainDb: 0,
                   q: safeBandIdx === 0 || safeBandIdx === 19 ? 0.71 : 2.2,
+                  type: createDefaultOutputEqBands(activeZone.id)[safeBandIdx]?.type ?? 'peaking',
                   enabled: true,
                 })
               }

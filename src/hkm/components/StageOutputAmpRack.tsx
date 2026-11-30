@@ -29,13 +29,13 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
 }) => {
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#060B14]">
-      {/* Stage 6 Header */}
+      {/* Output amplifier rack header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-violet-500/40 bg-[#130B24]">
         <div className="flex items-center gap-2.5">
           <Zap className="w-5 h-5 text-violet-400" />
           <div>
             <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-violet-300">
-              STAGE 5 OF 6 · INDEPENDENT POWER AMPLIFIERS PER OUTPUT
+              OUTPUT AMPLIFIERS · LIMITER · DELAY · POLARITY
             </div>
             <h2 className="font-mono text-base font-black text-white">
               Power Amp Rack — Output Drive, Peak Limiters, Delay Alignment & Polarity
@@ -48,7 +48,7 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
           onClick={onNextStage}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-mono text-[10.5px] font-bold cursor-pointer"
         >
-          Stage 6: Speakers &amp; Wiring
+          NEXT: PATCHBAY
           <ArrowRight className="w-3.5 h-3.5" />
         </button>
       </div>
@@ -266,7 +266,11 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
                       />
                     </div>
                     <div className="text-[9px] text-sky-300/90 truncate pt-0.5">
-                      ➔ {z.hardwareOutput || 'System Default Output'}
+                      {z.outputJackId || z.hardwareOutputId
+                        ? 'PATCHBAY ROUTE'
+                        : z.id === zones.find((zone) => zone.role === 'main-lr')?.id
+                          ? 'FOLLOWS MAIN PA'
+                          : 'UNPATCHED · METER ONLY'}
                     </div>
                   </div>
                 </div>

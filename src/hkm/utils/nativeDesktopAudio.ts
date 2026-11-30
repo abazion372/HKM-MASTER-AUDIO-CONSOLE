@@ -70,8 +70,12 @@ export interface DesktopJackDescription {
   jackIndex: number;
   /** 0x00RRGGBB, 0 when unknown. */
   colorRgb: number;
-  /** Channel position this jack feeds, -1 unknown. */
+  /** Interleaved channel ordinal derived from ChannelMapping, -1 if unknown. */
   channel: number;
+  /** Original Windows SPEAKER_* channel mask for this connector. */
+  channelMask: number;
+  /** Number of speaker positions in channelMask. */
+  channelCount: number;
   isConnected: boolean;
   /** e.g. 'eJackConnType3Point5mm'. */
   connectorType: string;

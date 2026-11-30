@@ -1,5 +1,5 @@
 //! Output rail — per-zone Stage 4 (20-band 64-bit SVF EQ) → Stage 5 (phase-coherent
-//! LR24/BW18/LR12 crossover) → Stage 6 (zero-off-by-one Delay → Per-Sample Amp Gain
+//! LR24/LR12 crossover) → Stage 6 (zero-off-by-one Delay → Per-Sample Amp Gain
 //! → Mastering 4× Oversampled True-Peak Limiter) + live decaying telemetry.
 //!
 //! Critical audio-quality invariants enforced here:
@@ -126,8 +126,18 @@ impl OutputRail {
             } else {
                 BiquadKind::Peaking
             };
-            let active =
-                eq_enabled && b.map(|bb| bb.enabled && bb.gain_db.abs() >= 0.01).unwrap_or(false);
+            let active = eq_enabled
+                && b.map(|bb| {
+                    bb.enabled
+                        && (matches!(
+                            bb.type_,
+                            super::params::EqFilterType::Highpass
+                                | super::params::EqFilterType::Lowpass
+                                | super::params::EqFilterType::Notch
+                                | super::params::EqFilterType::Allpass
+                        ) || bb.gain_db.abs() >= 0.01)
+                })
+                .unwrap_or(false);
             let gain = if active {
                 b.map(|bb| bb.gain_db.clamp(-18.0, 18.0) as f32).unwrap_or(0.0)
             } else {
@@ -146,6 +156,8 @@ impl OutputRail {
                     super::params::EqFilterType::Highshelf => BiquadKind::Highshelf,
                     super::params::EqFilterType::Highpass => BiquadKind::Highpass,
                     super::params::EqFilterType::Lowpass => BiquadKind::Lowpass,
+                    super::params::EqFilterType::Notch => BiquadKind::Notch,
+                    super::params::EqFilterType::Allpass => BiquadKind::Allpass,
                 })
                 .unwrap_or(default_kind);
             band.set_kind(kind, false);
@@ -154,8 +166,11 @@ impl OutputRail {
 
         // Stage 5 crossover (exact Butterworth Q = 0.70710678 for LR24; genuine bypass when OFF)
         let x = zone.crossover.clone().unwrap_or_default();
-        let hp_on = x.enabled && x.hpf_enabled && x.hpf_hz > 20.5;
-        let lp_on = x.enabled && x.lpf_enabled && x.lpf_hz < (nominal_fs() as f64 * 0.47);
+        let invalid_passband =
+            x.enabled && x.hpf_enabled && x.lpf_enabled && x.hpf_hz >= x.lpf_hz;
+        let passband_valid = !invalid_passband;
+        let hp_on = x.enabled && passband_valid && x.hpf_enabled && x.hpf_hz > 20.5;
+        let lp_on = x.enabled && passband_valid && x.lpf_enabled && x.lpf_hz < (nominal_fs() as f64 * 0.47);
         let hp_f = x.hpf_hz.clamp(20.0, 12000.0) as f32;
         let lp_f = x.lpf_hz.clamp(40.0, 20000.0) as f32;
         let bw = std::f32::consts::FRAC_1_SQRT_2;
@@ -169,13 +184,6 @@ impl OutputRail {
                     self.hpf_b.set_bypassed(false);
                     self.hpf_a.set(hp_f, bw, 0.0, GAIN_TAU);
                     self.hpf_b.set(hp_f, bw, 0.0, GAIN_TAU);
-                }
-                OutputCrossoverSlope::BW18 => {
-                    self.hpf_a.set_kind(BiquadKind::Highpass, false);
-                    self.hpf_b.set_kind(BiquadKind::Highpass, false);
-                    self.hpf_b.set_bypassed(false);
-                    self.hpf_a.set(hp_f, 1.0, 0.0, GAIN_TAU);
-                    self.hpf_b.set(hp_f, 0.5, 0.0, GAIN_TAU);
                 }
                 OutputCrossoverSlope::LR12 => {
                     self.hpf_a.set_kind(BiquadKind::Highpass, false);
@@ -197,13 +205,6 @@ impl OutputRail {
                     self.lpf_a.set(lp_f, bw, 0.0, GAIN_TAU);
                     self.lpf_b.set(lp_f, bw, 0.0, GAIN_TAU);
                 }
-                OutputCrossoverSlope::BW18 => {
-                    self.lpf_a.set_kind(BiquadKind::Lowpass, false);
-                    self.lpf_b.set_kind(BiquadKind::Lowpass, false);
-                    self.lpf_b.set_bypassed(false);
-                    self.lpf_a.set(lp_f, 1.0, 0.0, GAIN_TAU);
-                    self.lpf_b.set(lp_f, 0.5, 0.0, GAIN_TAU);
-                }
                 OutputCrossoverSlope::LR12 => {
                     self.lpf_a.set_kind(BiquadKind::Lowpass, false);
                     self.lpf_b.set_bypassed(true);
@@ -219,7 +220,10 @@ impl OutputRail {
 
         // Stage 6 amp (gain strictly BEFORE mastering TruePeakLimiter!)
         let amp = zone.amp.clone().unwrap_or_default();
-        let muted_or_standby = zone.mute || amp.standby;
+        // A malformed/collapsed crossover mutes this rail, even under global
+        // DSP bypass. Sending full-range signal to a sub or high-frequency
+        // driver is a worse failure mode than silence.
+        let muted_or_standby = zone.mute || amp.standby || invalid_passband;
         let g = if muted_or_standby {
             0.0
         } else {

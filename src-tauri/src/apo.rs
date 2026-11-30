@@ -279,18 +279,11 @@ fn enumerate_endpoints_and_dll() -> (Vec<RawOutputEndpointInfo>, Option<String>)
         let full_endpoint_id = format!("{{0.0.0.00000000}}.{}", key);
         let wasapi_channels = crate::win_audio::query_endpoint_mix_channels(&full_endpoint_id)
             .unwrap_or(2);
-        let channels = wasapi_channels.max(mask_channels).max(2);
-        let lower_name = name.to_lowercase();
-        let is_multichannel_capable = channels >= 6
-            || lower_name.contains("5.1")
-            || lower_name.contains("7.1")
-            || lower_name.contains("surround")
-            || ((lower_name.contains("realtek")
-                || lower_name.contains("sound blaster")
-                || lower_name.contains("xonar")
-                || lower_name.contains("pcie")
-                || lower_name.contains("high definition audio"))
-                && (lower_name.contains("speakers") || lower_name.contains("line out")));
+        // Stream channels come from the actual WASAPI mix format. The
+        // physical-speaker mask is separate metadata and cannot prove that a
+        // multichannel render format is currently available.
+        let channels = wasapi_channels.max(2);
+        let is_multichannel_capable = wasapi_channels >= 4 || mask_channels >= 4;
 
         let apo_registered = RegKey::predef(HKEY_LOCAL_MACHINE)
             .open_subkey_with_flags(

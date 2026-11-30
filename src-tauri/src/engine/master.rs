@@ -290,6 +290,8 @@ impl MasterChain {
                     EqFilterType::Highshelf => BiquadKind::Highshelf,
                     EqFilterType::Highpass => BiquadKind::Highpass,
                     EqFilterType::Lowpass => BiquadKind::Lowpass,
+                    EqFilterType::Notch => BiquadKind::Notch,
+                    EqFilterType::Allpass => BiquadKind::Allpass,
                 };
                 let f = b.frequency.clamp(20.0, nyq as f64) as f32;
                 let q = b.q.clamp(0.1, 24.0) as f32;
@@ -298,7 +300,13 @@ impl MasterChain {
                 } else {
                     0.0
                 };
-                let is_cut_filter = matches!(kind, BiquadKind::Highpass | BiquadKind::Lowpass);
+                let is_cut_filter = matches!(
+                    kind,
+                    BiquadKind::Highpass
+                        | BiquadKind::Lowpass
+                        | BiquadKind::Notch
+                        | BiquadKind::Allpass
+                );
                 band.set_bypassed(is_cut_filter && (!b.enabled || dsp.bypassed));
                 band.set_kind(kind, false);
                 band.set(f, q, g, GAIN_TAU);

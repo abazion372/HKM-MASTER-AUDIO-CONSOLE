@@ -1,7 +1,7 @@
 //! Embedded Next.js standalone server lifecycle.
 //!
 //! In development (`cargo tauri dev`), `beforeDevCommand` runs `npm run dev` on
-//! `http://localhost:3000` and Tauri points the webview at `devUrl` directly —
+//! `http://localhost:3900` and Tauri points the webview at `devUrl` directly —
 //! nothing here spawns.
 //!
 //! In production, the NSIS installer lays down:
@@ -26,7 +26,7 @@ use crate::chrono_local_timestamp;
 use tauri::{AppHandle, Manager};
 
 const DEFAULT_PORT: u16 = 37741;
-const DEV_URL: &str = "http://localhost:3000";
+const DEV_URL: &str = "http://localhost:3900";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_POLL: Duration = Duration::from_millis(200);
 
@@ -85,7 +85,7 @@ pub async fn ensure_server(app: &AppHandle) -> Result<String, String> {
             state.set_base_url(url.clone());
             return Ok(url);
         }
-        // If Next.js dev server is listening on port 3000, wait up to 12 seconds for
+        // If Next.js dev server is listening on port 3900, wait up to 12 seconds for
         // its cold Turbopack compile instead of timing out at 800 ms and falling back
         // to an older standalone bundle!
         if is_dev_server_ready(DEV_URL) {
@@ -509,14 +509,34 @@ fn pick_free_port(preferred: u16) -> u16 {
     preferred
 }
 
-/// Returns true if a local Next.js dev server is listening on port 3000 (IPv4 or IPv6)
-/// and responds to HTTP within 12 seconds (allowing cold Turbopack first-route compilation).
+/// Returns true if the configured loopback Next.js dev server is reachable and
+/// responds to HTTP within 12 seconds (allowing cold Turbopack compilation).
 fn is_dev_server_ready(url: &str) -> bool {
     use std::net::{SocketAddr, TcpStream};
-    let addrs: [SocketAddr; 2] = [
-        "127.0.0.1:3000".parse().unwrap(),
-        "[::1]:3000".parse().unwrap(),
-    ];
+    let Some(authority) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+    else {
+        return false;
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return false;
+    };
+    let addrs: Vec<SocketAddr> = match host {
+        "localhost" => ["127.0.0.1", "::1"]
+            .into_iter()
+            .filter_map(|ip| format!("{ip}:{port}").parse().ok())
+            .collect(),
+        "127.0.0.1" => format!("127.0.0.1:{port}")
+            .parse()
+            .ok()
+            .into_iter()
+            .collect(),
+        _ => return false,
+    };
     let port_open = addrs
         .iter()
         .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(250)).is_ok());
@@ -542,11 +562,11 @@ fn is_healthy_with_timeout(url: &str, read_timeout: Duration) -> bool {
     let mut targets: Vec<SocketAddr> = Vec::with_capacity(2);
     if let Ok(a) = parsed.parse::<SocketAddr>() {
         targets.push(a);
-    } else if parsed == "localhost:3000" {
-        if let Ok(v4) = "127.0.0.1:3000".parse() {
+    } else if let Some(port) = parsed.strip_prefix("localhost:") {
+        if let Ok(v4) = format!("127.0.0.1:{port}").parse() {
             targets.push(v4);
         }
-        if let Ok(v6) = "[::1]:3000".parse() {
+        if let Ok(v6) = format!("[::1]:{port}").parse() {
             targets.push(v6);
         }
     } else {

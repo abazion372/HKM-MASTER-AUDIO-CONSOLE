@@ -228,7 +228,7 @@ export const HELP_CATEGORIES: HelpCategory[] = [
             kind: 'list',
             items: [
               'Alignment math: delay a rear or balcony zone by its distance offset ÷ 343 m/s so wavefronts arrive together with the mains.',
-              'LR24 / BW18 matrix — the crossover slopes used by default (Linkwitz-Riley 24 dB/oct for crossovers, Butterworth 18 dB/oct for the sub low-pass).',
+              'Output rails provide LR12 and LR24 filters. Legacy BW18 settings migrate to LR24 because the previous 18 dB/octave filter was not a valid third-order Butterworth implementation.',
               'EMERGENCY MUTE stops all zones at once; the per-zone enable keys remain independent during a service.',
             ],
           },

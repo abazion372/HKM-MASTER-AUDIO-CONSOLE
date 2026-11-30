@@ -185,7 +185,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   onEnsureEngineStarted,
   monitorAudible = false,
   onToggleMonitor,
-  activeOutputLabel = 'System Speakers',
+  activeOutputLabel = 'OS default route',
   onUpdateChannel,
   onUpdateChannelFx,
   onAddChannel,
@@ -525,7 +525,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
           )}
         </div>
 
-        {/* Right Controls: Engine Start/Live, Capture Mode, Scan, Clear Solos, Stage 2 Next */}
+        {/* Right Controls: Engine, Capture Mode, Scan, Solo Clear and DSP */}
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] shrink-0">
           {onToggleEngine && (
             <button
@@ -593,7 +593,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
             onClick={onNextStage}
             className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
           >
-            Stage 2: DSP
+            DSP RACK
             <ArrowRight className="w-3 h-3" />
           </button>
         </div>

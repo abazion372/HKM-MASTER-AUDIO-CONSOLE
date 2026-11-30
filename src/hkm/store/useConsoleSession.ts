@@ -342,7 +342,7 @@ export function useConsoleSession({
                 : undefined;
               const cleanOutLabel =
                 !rawZone.hardwareOutput || /^(Out \d|Aux \d)/i.test(rawZone.hardwareOutput)
-                  ? 'System Default Output'
+                  ? 'Follows Main PA'
                   : rawZone.hardwareOutput;
 
               if (rawZone.id === 'zone-main-l' || rawZone.id === 'zone-main-r') {
@@ -1326,7 +1326,7 @@ export function useConsoleSession({
           eqBands: createDefaultOutputEqBands(newId),
           crossover: createDefaultOutputCrossover(role, 90, 'LR24'),
           amp: createDefaultOutputAmp(-1.0),
-          hardwareOutput: 'System Default Output',
+          hardwareOutput: 'Follows Main PA',
         });
         logAudit('Added Output Bus/Zone', created.name, 'operator');
         return [...prev, created];

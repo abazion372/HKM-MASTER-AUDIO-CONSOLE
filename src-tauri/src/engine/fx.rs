@@ -1,17 +1,16 @@
-//! Per-channel guitar FX rack — the 12-pedal stompbox canon, ported 1:1 from
-//! `fxEngines.ts` / `fx-worklets.js` (see docs/GUITAR-FX-RACK.md).
+//! Per-channel guitar FX rack — the 12-slot native Rust implementation.
+//! The retired Web Audio implementation is documented for historical
+//! comparison in `docs/GUITAR-FX-RACK.md`; it is not called by this engine.
 //!
 //! Chain order is fixed: gate → wah → octaver → comp → overdrive →
 //! distortion → phaser → chorus → flanger → tremolo → delay → reverb.
 //! Each pedal is a dry/wet shell with a 15 ms engage crossfade; engines are
-//! built lazily on first engage (zero idle cost, like the JS rack).
+//! built lazily on first engage to avoid idle processing cost.
 //!
 //! Deliberate fixes over the ported code (documented, not silent):
 //! - the phaser wet path is wired as designed (the JS build had a dead wet
 //!   chain — an engaged phaser was only an attenuated dry signal)
-//! - the noise-gate attack/release steps are corrected to per-sample timing
-//!   so the knob labels match reality (the worklet applied a per-block
-//!   increment per sample, 128× too fast)
+//! - the noise-gate attack/release steps use per-sample timing.
 
 use super::dsp::*;
 use super::params::{FxRackState, FxSlotState, FX_SLOT_IDS};
@@ -30,7 +29,7 @@ fn eq_power_mix(mix: f32) -> (f32, f32) {
 // Pedal engines
 // ---------------------------------------------------------------------------
 
-/// Boss NS-2 style gate (worklet port, corrected ballistics).
+/// Boss NS-2-style gate with per-sample envelope timing.
 struct FxGate {
     env: f32,
     gain: f32,

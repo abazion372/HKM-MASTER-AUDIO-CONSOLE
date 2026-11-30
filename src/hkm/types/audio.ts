@@ -181,7 +181,23 @@ export interface InputChannel {
   fxRack?: ChannelFxRackState;
 }
 
-export type EqFilterType = 'peaking' | 'lowshelf' | 'highshelf' | 'highpass' | 'lowpass';
+export type EqFilterType =
+  | 'peaking'
+  | 'lowshelf'
+  | 'highshelf'
+  | 'highpass'
+  | 'lowpass'
+  | 'notch'
+  | 'allpass';
+
+/** OS-enumerated playback endpoint with native WASAPI metadata when available. */
+export interface AudioOutputDevice extends MediaDeviceInfo {
+  /** Set only from the operating system's default-endpoint query. */
+  isDefault?: boolean;
+  /** Native mix-format channel count; never inferred from a friendly name. */
+  channelCount?: number;
+  nativeEndpoint?: boolean;
+}
 
 export interface EqBand {
   id: string;
@@ -361,7 +377,7 @@ export interface BroadcastDspConfig {
   avSyncOffsetMs: number;
 }
 
-export type CrossoverSlopeType = 'LR24' | 'BW18' | 'LR12';
+export type CrossoverSlopeType = 'LR24' | 'LR12';
 
 export interface OutputCrossoverConfig {
   enabled: boolean;
@@ -409,7 +425,7 @@ export interface SpeakerZone {
   mute: boolean;
   polarityInverted: boolean;
   crossoverHz: number;
-  crossoverSlope: 'LR24' | 'BW18' | 'None';
+  crossoverSlope: CrossoverSlopeType | 'BW18' | 'None';
   limiterDb: number;
   /** Stage 4: Per-output independent Parametric EQ */
   eqEnabled?: boolean;
@@ -420,12 +436,7 @@ export interface SpeakerZone {
   amp?: OutputAmpConfig;
   hardwareOutput: string;
   hardwareOutputId?: string;
-  /**
-   * Discrete jack-port routing on a 5.1/7.1 sound card: `${deviceId}::jack::${slot}`
-   * (see utils/jackTopology.ts). When set and the parent endpoint is the active
-   * engine sink, this zone is rendered exclusively onto that physical jack's
-   * channel pair — one zone per jack, enforced by the router interlock.
-   */
+  /** Verified Windows connector route: `${deviceId}::jack::${slot}`. */
   outputJackId?: string;
 }
 

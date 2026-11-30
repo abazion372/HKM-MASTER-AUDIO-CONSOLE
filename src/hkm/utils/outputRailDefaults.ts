@@ -45,8 +45,7 @@ export function createDefaultOutputCrossover(
   legacyHz?: number,
   legacySlope?: SpeakerZone['crossoverSlope']
 ): OutputCrossoverConfig {
-  const slope: CrossoverSlopeType =
-    legacySlope === 'BW18' ? 'BW18' : 'LR24';
+  const slope: CrossoverSlopeType = 'LR24';
 
   if (role === 'sub') {
     const lpf = typeof legacyHz === 'number' && legacyHz >= 45 && legacyHz <= 250 ? legacyHz : 90;
@@ -158,13 +157,13 @@ export function normalizeSpeakerZone(raw: SpeakerZone): SpeakerZone {
           typeof raw.crossover.hpfHz === 'number' && Number.isFinite(raw.crossover.hpfHz)
             ? raw.crossover.hpfHz
             : 90,
-        hpfSlope: raw.crossover.hpfSlope || 'LR24',
+        hpfSlope: raw.crossover.hpfSlope === 'LR12' ? 'LR12' : 'LR24',
         lpfEnabled: Boolean(raw.crossover.lpfEnabled),
         lpfHz:
           typeof raw.crossover.lpfHz === 'number' && Number.isFinite(raw.crossover.lpfHz)
             ? raw.crossover.lpfHz
             : 18000,
-        lpfSlope: raw.crossover.lpfSlope || 'LR24',
+        lpfSlope: raw.crossover.lpfSlope === 'LR12' ? 'LR12' : 'LR24',
       }
     : createDefaultOutputCrossover(raw.role, raw.crossoverHz, raw.crossoverSlope);
 
@@ -188,11 +187,7 @@ export function normalizeSpeakerZone(raw: SpeakerZone): SpeakerZone {
     delayMs: typeof raw.delayMs === 'number' && Number.isFinite(raw.delayMs) ? raw.delayMs : 0,
     limiterDb: amp.limiterCeilingDb,
     crossoverHz: raw.role === 'sub' ? crossover.lpfHz : crossover.hpfHz,
-    crossoverSlope: !crossover.enabled
-      ? 'None'
-      : crossover.hpfSlope === 'BW18'
-        ? 'BW18'
-        : 'LR24',
+    crossoverSlope: !crossover.enabled ? 'None' : crossover.hpfSlope,
     eqEnabled: raw.eqEnabled !== false,
     eqBands,
     crossover,

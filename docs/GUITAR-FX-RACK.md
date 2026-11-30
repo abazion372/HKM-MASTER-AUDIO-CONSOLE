@@ -1,10 +1,21 @@
-# Guitar FX Rack — Real-World Research & Implementation Reference
+# Guitar FX Rack — Research and Current Engine Reference
 
-How the HKM per-channel FX rack maps the pedals working guitarists (and worship
-musicians in particular) actually use onto a Web Audio pedalboard, and why the
-chain is ordered the way it is.
+How the HKM per-channel FX rack maps familiar guitar pedals to its signal
+chain. This document includes historical Web Audio design notes; the current
+production implementation is in the native Rust engine.
 
 Research sources are listed at the bottom.
+
+## Current implementation
+
+The Windows console runs the 12-slot rack in
+[`src-tauri/src/engine/fx.rs`](../src-tauri/src/engine/fx.rs), configured by
+[`src/hkm/audio/fx/fxDefinition.ts`](../src/hkm/audio/fx/fxDefinition.ts) and
+the shared input-channel state. The Rust engine applies the fixed pedal order
+below, creates pedal processing lazily, and crossfades engage/bypass changes.
+The production audio path does not instantiate Web Audio nodes or
+AudioWorklets. The Web Audio recipes in sections 3–4 describe the retired
+browser implementation and are retained only as design history.
 
 ---
 
@@ -56,7 +67,7 @@ Worship-grounded numbers come from real rig documentation: dotted-eighth delay
 feedback 30–40% (ambient swells 62–74% @ 800–1200 ms), reverb low-cut 140 Hz /
 high-cut 8 kHz / mix 35%, hall decay 1.8–4 s (swell patches up to 7.5).
 
-## 3. Web Audio implementation recipes
+## 3. Historical Web Audio implementation recipes (not the active engine)
 
 - **Overdrive** — pre-gain (drive → up to +24 dB) → highpass (low-cut) → peaking
   +midHump @ 720 Hz (the TS mid hump) → `WaveShaperNode` with an **asymmetric
@@ -90,7 +101,7 @@ high-cut 8 kHz / mix 35%, hall decay 1.8–4 s (swell patches up to 7.5).
   parameter writes (no zipper noise), trails ring-out before node-graph
   disposal, lazy build on first stomp → **zero idle audio-thread cost**.
 
-## 4. Web Audio pitfalls honored
+## 4. Historical Web Audio pitfalls (not the active engine)
 
 1. `delayTime` is **seconds** and a-rate — LFO depth gains are scaled in
    seconds, never `.value` writes per frame.
@@ -109,6 +120,5 @@ high-cut 8 kHz / mix 35%, hall decay 1.8–4 s (swell patches up to 7.5).
 - Boss product pages (SD-1, BD-2, CS-3, CH-1, PH-3, TR-2, BF-3, DD-8, RV-6, NS-2): <https://www.boss.info/>
 - EHX Soul Food (Klon-derived) / POG2: <https://www.ehx.com/>
 - MXR Phase 90 / Ten Band EQ: <https://www.jimdunlop.com/>
-- W3C Web Audio API spec: <https://webaudio.github.io/web-audio-api/>
-- MDN WaveShaperNode / DelayNode / AudioParam best practices: <https://developer.mozilla.org/>
-- Google Audio-Input-Effects reference implementation: <https://github.com/cwilso/Audio-Input-Effects>
+- Current native implementation: `src-tauri/src/engine/fx.rs` and `src-tauri/src/engine/strip.rs`.
+- Shared pedal parameters and defaults: `src/hkm/audio/fx/fxDefinition.ts`.

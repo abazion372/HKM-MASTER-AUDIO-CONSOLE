@@ -1,53 +1,15 @@
-//! WASAPI desktop audio engine for the HKM console.
+//! Windows-specific audio integration for the HKM native engine.
 //!
-//! Implements the native audio contract expected by the web console
-//! (`src/hkm/utils/nativeDesktopAudio.ts` + worklets):
+//! The primary capture, DSP, and WASAPI render pipeline lives in
+//! `src-tauri/src/engine/`. This module supplies Windows APIs used for process
+//! audio helpers, raw/standalone output control, APO management, system-awake
+//! state, and `IKsJackDescription` connector metadata. The primary audio graph
+//! does not pass through Web Audio or Tauri IPC.
 //!
-//! - **Capture**: Windows *process loopback* (Win10 2004+ / Win11). The global
-//!   `native-desktop-audio` stream captures every app EXCEPT the console itself
-//!   (process-exclusion — zero feedback loop, no virtual cable needed). Per-app
-//!   streams (`native-app-audio:<pid>`) capture exactly one process.
-//!   Audio is normalized to the console wire format — 48 kHz interleaved Float32
-//!   stereo — and streamed to the frontend over a Tauri IPC `Channel` as raw bytes.
-//!
-//! - **Raw output**: post-DSP console output rendered through a dedicated shared-mode
-//!   WASAPI stream (AUTOCONVERTPCM) fed with 10 ms / 480-frame f32 blocks pushed from
-//!   the web AudioWorklet tap (`raw-output-tap-worklet.js`).
-//!
-//! The process-loopback activation path (`ActivateAudioInterfaceAsync` with a
-//! `VT_BLOB PROPVARIANT` of `AudioClientActivationParams`) deliberately uses raw
-//! COM (manual vtables + runtime `GetProcAddress` loading) so the exotic parts do
-//! not depend on windows-rs codegen; everything else uses windows-rs.
-//!
-//! # End-to-end latency ledger (final audit, v1.1.3)
-//!
-//! Every stage between "sound exists digitally" and "sound leaves the DAC",
-//! with its floor and why it cannot go lower on Windows:
-//!
-//! | Stage | Floor | Why it is the floor |
-//! |---|---|---|
-//! | Source app output | 0–30 ms+ | The OTHER app's own buffer (browser/video player) — outside our control. |
-//! | Loopback capture cushion | 4–10 ms (adaptive) | Windows delivers loopback packets on the ~10 ms render cadence, so playback starts at a 10 ms cushion; once the feed proves healthy it decays toward a 4 ms floor and regrows on starvation (15 ms ceiling). The start value is cadence-matched — starting lower starves between packets (rhythmic stutter — measured). |
-//! | Web Audio worklet quantum | 2.7 ms (128 f) | The AudioWorklet spec fixes the render quantum at 128 frames. |
-//! | IPC handoff (Channel) | ~0.1–0.5 ms | Tauri IPC raw-byte channel; negligible. |
-//! | Console DSP (worklets) | one quantum | In-place processing inside the same 128-frame callback. |
-//! | Output tap → Rust queue | 0 ms | mpsc is pull-based; no added sleep. |
-//! | Shared-mode writer target | 5 ms (240 f) | Adaptive cushion: tolerates ~5 ms of producer stall (browser jank/IPC). The write-to-target discipline makes playback time = handoff + target regardless of poll interval, so this cushion IS the shared-mode floor. Grows +5 ms only on a proven underrun, then stays. |
-//! | Windows shared engine | ~10 ms | The shared-mode mixer engine's own scheduling quantum — bypassed only by exclusive mode. |
-//! | Exclusive-mode period | 5 ms (pro DACs) / 10 ms (default) | One period is always queued in the endpoint. Ladder tries 5 ms first, falls back 10 → 20 ms; PCM16 fallbacks for integer-only endpoints. |
-//! | DAC/analogue | ~1 ms | Hardware group delay. |
-//!
-//! **Totals**: desktop-audio → speakers ≈ 18 ms shared (5 target + ~10 engine +
-//! worklet cadence), ≈ 8–13 ms exclusive on a 5 ms-capable DAC. Mic/line →
-//! speakers ≈ 8 ms shared / ≈ 1–6 ms exclusive beyond the browser's own input
-//! buffer (Chrome-governed, ~10–20 ms, not app-controllable). Anything below
-//! these figures on Windows requires kernel-mode audio (ASIO-class drivers),
-//! which is outside a WASAPI application's reach.
-//!
-//! NOTE for maintainers: windows-rs occasionally moves WAVEFORMATEX-family types
-//! between `Win32::Media::Audio` and `Win32::Media::Multimedia` across versions.
-//! If a `use` path fails to resolve on your windows crate version, adjust the
-//! imports at the top of `windows_impl` — nothing else needs to change.
+//! The Windows process-loopback activation path uses low-level COM interfaces
+//! for `ActivateAudioInterfaceAsync` and `AudioClientActivationParams`; other
+//! audio APIs use windows-rs. WAVEFORMATEX imports may move between windows-rs
+//! audio modules across versions.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -146,19 +108,12 @@ impl CaptureRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// Raw output engine (post-DSP render tap)
+// Legacy raw output engine (not the active DSP render path)
 //
-// v1.1: honours the console-selected render endpoint (falls back to the default
-// device on hot-unplug) and supports N-channel WAVEFORMATEXTENSIBLE streams so
-// a 5.1/7.1/pro card can be addressed per discrete jack pair (see
-// docs/DISCRETE-JACK-ROUTING.md). The bundled web worklet pushes stereo or
-// N-channel blocks matching the armed channel count.
-//
-// v2 (exclusive WASAPI per-jack path): `exclusive = true` opens the endpoint
-// in AUDCLNT_SHAREMODE_EXCLUSIVE with an event-driven stream — bit-perfect
-// per-jack delivery, no shared-mixer/APO interference, pro-grade latency.
-// Endpoints without float support in exclusive mode fall back to 16-bit PCM
-// (converted from the f32 worklet wire format).
+// Retained as a v1.4 reference. The production engine is implemented by
+// `engine::io` and `engine::graph`; this IPC queue is not connected to a web
+// worklet or the active console signal graph. Historical notes below describe
+// the former protocol and must not be treated as current routing guarantees.
 // ---------------------------------------------------------------------------
 
 struct RawOutputWorker {
@@ -890,13 +845,16 @@ mod windows_impl {
             .unwrap_or_else(|| "Audio Endpoint".to_string())
     }
 
-    /// First WAVEFORMATEXTENSIBLE channel position carried by the jack (lowest
-    /// set SPEAKER_* bit); -1 when the driver reports no channel mapping.
-    fn first_speaker_bit(mask: u32) -> i32 {
+    /// First interleaved channel ordinal carried by the jack; -1 when the
+    /// driver reports no channel mapping. Channel order is the ascending
+    /// SPEAKER_* bit order in WAVEFORMATEXTENSIBLE.
+    fn first_channel_ordinal(mask: u32) -> i32 {
         if mask == 0 {
             -1
         } else {
-            mask.trailing_zeros() as i32
+            let first_bit = mask.trailing_zeros();
+            let lower_bits = 1u32.checked_shl(first_bit).unwrap_or(0).wrapping_sub(1);
+            (mask & lower_bits).count_ones() as i32
         }
     }
 
@@ -1024,7 +982,9 @@ mod windows_impl {
                         friendly_name: friendly_name.clone(),
                         jack_index: j,
                         color_rgb: desc.Color & 0x00FF_FFFF,
-                        channel: first_speaker_bit(desc.ChannelMapping),
+                        channel: first_channel_ordinal(desc.ChannelMapping),
+                        channel_mask: desc.ChannelMapping,
+                        channel_count: desc.ChannelMapping.count_ones(),
                         is_connected: desc.IsConnected.as_bool(),
                         connector_type: connector_type_name(desc.ConnectionType.0),
                         location: geo_location_name(desc.GeoLocation.0),
@@ -1564,10 +1524,9 @@ fn initialize_exclusive_stream(
     }
 }
 
-/// v2 exclusive per-jack path: bit-perfect event-driven WASAPI stream. The
-/// per-jack routing itself happens in the web worklet merger (channel
-/// positions); exclusive mode guarantees those channels hit the DAC 1:1 with
-/// no shared-mixer/APO interference.
+/// Legacy exclusive event-driven WASAPI pump. This is retained reference code;
+/// the current DSP graph routes channels in `engine::graph` and renders through
+/// `engine::io`.
 #[cfg(windows)]
 fn raw_output_pump_exclusive(
     stop: &AtomicBool,
@@ -1633,8 +1592,7 @@ fn raw_output_pump_exclusive(
     let render_client: sys::RenderClientT = unsafe { audio_client.GetService() }
         .map_err(|e| format!("GetService(IAudioRenderClient) failed: {}", e))?;
 
-    // Prime the endpoint with one full silent period so the first event finds
-    // the DAC fed (the worklet queue needs one period to arrive).
+    // Prime the endpoint with one full silent period before the first pump.
     if let Ok(ptr) = unsafe { render_client.GetBuffer(buffer_frames) } {
         if !ptr.is_null() {
             unsafe {
@@ -1767,9 +1725,8 @@ fn raw_output_pump_shared(
 
         let audio_client: sys::AudioClientT = sys::activate_render_client(endpoint_id.as_deref())?;
 
-        // Stereo keeps the plain float format (the classic worklet contract);
-        // 3..=32 channels request a WAVEFORMATEXTENSIBLE stream with the
-        // standard speaker mask so discrete jack pairs are addressed 1:1.
+        // Legacy IPC format negotiation. This does not describe or configure
+        // the active native engine's stream format.
         let stereo_format = sys::target_wave_format();
         let multi_format = sys::target_wave_format_channels(channels);
         let format_ptr: *const WAVEFORMATEX = if channels > 2 {
@@ -1840,8 +1797,8 @@ fn raw_output_pump_shared(
                 pending.extend_from_slice(&block);
             }
 
-            // Backlog anchor: producer (Web Audio) and consumer (WASAPI) clocks
-            // are independent; cap the queued surplus at ≈20 ms and trim back
+            // Legacy queue backlog anchor: producer and consumer clocks are
+            // independent; cap the queued surplus at ≈20 ms and trim back
             // to a ≈2 ms watermark so a backlog can never persist as constant
             // added latency.
             let max_backlog = 960 * frame_bytes; // ≈20 ms @ 48 kHz

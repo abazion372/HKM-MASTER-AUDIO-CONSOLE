@@ -5,7 +5,7 @@ fn main() {
 
     // Register every custom app command in Tauri 2's AppManifest so the ACL
     // compiler generates `allow-*` permissions that grant our local loopback
-    // Next.js console server (`http://127.0.0.1:37741..37750` & `localhost:3000`)
+    // Next.js console server (`http://127.0.0.1:37741..37750` & `localhost:3900`)
     // full access to the native Rust audio engine and desktop APIs!
     let app_manifest = tauri_build::AppManifest::new().commands(&[
         "desktop_api_request",

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AudioOutputDevice,
   AuditAuthority,
   DetectedHardwareEndpoint,
   DriverBackend,
@@ -7,10 +8,8 @@ import type {
   PlatformTarget,
 } from '../types/audio.ts';
 import {
-  buildJackEndpoints,
-  nativeColorToHda,
-  SIM_PIE_8OUT_DEVICE_ID,
-  SIM_PIE_8OUT_LABEL,
+  buildVerifiedJackEndpoints,
+  nativeColorToCss,
   type OutputJackEndpoint,
 } from '../utils/jackTopology.ts';
 import {
@@ -103,48 +102,14 @@ export function useHardwareManager({
   const [scanningHardware, setScanningHardware] = useState(false);
   const [hotPlugEndpoint, setHotPlugEndpoint] = useState<DetectedHardwareEndpoint | null>(null);
   const [inputDevices, setInputDevices] = useState<MediaDeviceInfo[]>([]);
-  const [rawOutputDevices, setRawOutputDevices] = useState<MediaDeviceInfo[]>([]);
+  const [rawOutputDevices, setRawOutputDevices] = useState<AudioOutputDevice[]>([]);
 
-  // ---- Discrete jack router (5.1/7.1 per-jack outputs) ----
-  // Synchronous lazy init from localStorage — MUST be settled before the
-  // "sim card disabled while it is the Master PA sink" guard effect runs,
-  // otherwise that guard would clear a valid sink on every mount.
-  const [simulatedSurroundCard, setSimulatedSurroundCard] = useState(() => {
-    try {
-      return window.localStorage.getItem('church_audio_sim_71_card') === '1';
-    } catch {
-      return false;
-    }
-  });
+  // Jack targets require exact native endpoint and Windows topology metadata.
+  // Channel counts alone never create connectors or physical speaker claims.
   const [probedOutputJackEndpoints, setProbedOutputJackEndpoints] = useState<OutputJackEndpoint[]>([]);
   const [jackProbeBusy, setJackProbeBusy] = useState(false);
-
-  const SIM_PIE_8OUT_DEVICE = useMemo(
-    () =>
-      ({
-        deviceId: SIM_PIE_8OUT_DEVICE_ID,
-        groupId: 'hkm-sim-pcie-jack-card',
-        kind: 'audiooutput' as MediaDeviceKind,
-        label: SIM_PIE_8OUT_LABEL,
-        toJSON: () => ({}),
-      }) as MediaDeviceInfo,
-    []
-  );
-
-  /** Real outputs + optional training card (composed list used by all UI selects). */
-  const outputDevices = useMemo(
-    () => (simulatedSurroundCard ? [SIM_PIE_8OUT_DEVICE, ...rawOutputDevices] : rawOutputDevices),
-    [rawOutputDevices, simulatedSurroundCard, SIM_PIE_8OUT_DEVICE]
-  );
-
-  /** Discrete jack endpoints: probed real 5.1/7.1 cards + the simulated card. */
-  const outputJackEndpoints = useMemo(() => {
-    if (!simulatedSurroundCard) return probedOutputJackEndpoints;
-    return [
-      ...buildJackEndpoints({ deviceId: SIM_PIE_8OUT_DEVICE_ID, label: SIM_PIE_8OUT_LABEL }, 8, true),
-      ...probedOutputJackEndpoints,
-    ];
-  }, [probedOutputJackEndpoints, simulatedSurroundCard]);
+  const outputDevices = rawOutputDevices;
+  const outputJackEndpoints = probedOutputJackEndpoints;
   const [specializedDesktopInputs, setSpecializedDesktopInputs] = useState<SpecializedDesktopInterface[]>([]);
   const [outputRouteError, setOutputRouteError] = useState<string | null>(null);
 
@@ -275,190 +240,66 @@ export function useHardwareManager({
     [logAudit]
   );
 
-  // =========================================================================
-  //   DISCRETE JACK ROUTER — 5.1/7.1/N-channel output channel layout probing
-  //   (Realtek/ASUS/Creative/SB PCIe + onboard surround cards expose ONE
-  //   endpoint whose stream carries 6/8 channels; each physical jack pair is
-  //   a fixed channel position inside that stream. Pro cards (RME, M-Audio
-  //   Delta 1010, Dante virtual soundcards) expose 10-32 channels and gain
-  //   generated AUX pairs beyond channel 7. See utils/jackTopology.ts.)
-  // =========================================================================
-
-  const JACK_LAYOUT_CACHE_KEY = 'church_audio_jack_layout_cache';
-  const JACK_LAYOUT_CACHE_TTL_MS = 30 * 24 * 3600 * 1000;
-
-  const loadJackLayoutCache = (): Record<string, { label: string; count: number; ts: number }> => {
-    try {
-      return JSON.parse(window.localStorage.getItem(JACK_LAYOUT_CACHE_KEY) || '{}');
-    } catch {
-      return {};
-    }
-  };
-
-  const saveJackLayoutCache = (cache: Record<string, { label: string; count: number; ts: number }>) => {
-    try {
-      window.localStorage.setItem(JACK_LAYOUT_CACHE_KEY, JSON.stringify(cache));
-    } catch {
-      // ignore storage error
-    }
-  };
-
-  /** Query endpoint channel count natively on desktop (zero throwaway AudioContext!). */
-  const probeDeviceChannelCount = async (device: MediaDeviceInfo): Promise<number> => {
-    if (isDesktopApp()) {
-      try {
-        const nativeDevs = await listEngineDevices();
-        const found = nativeDevs.find(
-          (d) => d.direction === 'render' && (d.id === device.deviceId || d.label === device.label)
-        );
-        if (found?.channels) {
-          return Math.max(2, Math.min(found.channels, 32));
-        }
-      } catch {
-        // fallback cleanly to 2ch
-      }
-      return 2;
-    }
-    return 2;
-  };
-
-  /**
-   * Probe every enumerated output device for a multichannel (5.1/7.1) layout
-   * and explode those devices into discrete jack endpoints. Cached per device
-   * (label-matched, 30-day TTL); `explicit` forces a fresh probe + busy flag.
-   */
+  /** Physical jack routes require both an exact WASAPI endpoint ID and a
+   * Windows Device Topology jack/channel-map descriptor. Channel counts and
+   * friendly names alone never create a connector. */
   const probeOutputChannelLayouts = useCallback(
     async (devices: MediaDeviceInfo[], explicit = false) => {
-      const candidates = devices.filter(
-        (d) =>
-          d.deviceId &&
-          d.deviceId !== 'default' &&
-          d.deviceId !== 'communications' &&
-          d.deviceId !== SIM_PIE_8OUT_DEVICE_ID &&
-          !/\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(d.label || '')
-      );
-      if (candidates.length === 0) {
+      if (!isDesktopApp() || devices.length === 0) {
         setProbedOutputJackEndpoints([]);
+        liveAudioEngine.setKnownDeviceChannelCounts({});
+        liveAudioEngine.setVerifiedOutputJackIds([]);
         return;
       }
       if (explicit) setJackProbeBusy(true);
       try {
-        const cache = loadJackLayoutCache();
+        const [nativeDevices, nativeJacks] = await Promise.all([
+          listEngineDevices(),
+          listDesktopJackDescriptions(),
+        ]);
         const endpoints: OutputJackEndpoint[] = [];
         const deviceCounts: Record<string, number> = {};
+        const candidates = devices.filter(
+          (device) => device.deviceId && device.deviceId !== 'default' && device.deviceId !== 'communications'
+        );
 
-        // On Windows Desktop, also query native WASAPI endpoint channel counts & PCIe capability
-        let nativeEndpoints = apoStatus?.endpoints ?? [];
-        if (isDesktopApp() && (explicit || nativeEndpoints.length === 0)) {
-          const freshApo = await getApoStatus();
-          if (freshApo) {
-            setApoStatus(freshApo);
-            nativeEndpoints = freshApo.endpoints;
-          }
+        for (const device of candidates) {
+          const native = nativeDevices.find(
+            (candidate) => candidate.direction === 'render' && candidate.id === device.deviceId
+          );
+          if (!native) continue;
+          const channelCount = Math.max(1, Math.min(native.channels, 32));
+          deviceCounts[device.deviceId] = channelCount;
+          endpoints.push(
+            ...buildVerifiedJackEndpoints(
+              { deviceId: device.deviceId, label: device.label || native.label, channelCount },
+              nativeJacks,
+              nativeColorToCss
+            )
+          );
         }
 
-        for (const dev of candidates) {
-          let count = 2;
-          const hit = cache[dev.deviceId];
-          if (!explicit && hit && hit.label === dev.label && Date.now() - hit.ts < JACK_LAYOUT_CACHE_TTL_MS) {
-            count = hit.count;
-          } else {
-            count = await probeDeviceChannelCount(dev);
-          }
-
-          // Cross-match with native Windows WASAPI endpoint metadata by label
-          const devLabelLower = (dev.label || '').toLowerCase();
-          const matchedNative = nativeEndpoints.find((ne) => {
-            const neLower = (ne.name || '').toLowerCase();
-            return (
-              (devLabelLower && neLower && (devLabelLower.includes(neLower) || neLower.includes(devLabelLower))) ||
-              (ne.isDefault && candidates.indexOf(dev) === 0)
-            );
-          });
-
-          if (matchedNative?.channels && matchedNative.channels > count) {
-            count = matchedNative.channels;
-          }
-
-          // Recognize PCIe / Onboard 5.1 & 7.1 analog speaker cards so their Rear/Center/Front jacks
-          // are always available as discrete separated channels rather than a single mixed output
-          const isPcieMultiJackCard =
-            Boolean(matchedNative?.isMultichannelCapable) ||
-            /5\.1|7\.1|surround|xonar|sound blaster|audigy|pci-?e|multi-?channel/i.test(dev.label || '') ||
-            (/realtek|high definition audio|hd audio/i.test(dev.label || '') &&
-              /speaker|line out|analog|rear/i.test(dev.label || '') &&
-              !/headphone|earphone|digital|spdif|optical|hdmi|displayport|nvidia|amd/i.test(dev.label || ''));
-
-          if (count < 6 && isPcieMultiJackCard) {
-            count = /7\.1|8-?ch/i.test(dev.label || '') ? 8 : 6;
-          }
-
-          cache[dev.deviceId] = { label: dev.label || '', count, ts: Date.now() };
-          deviceCounts[dev.deviceId] = count;
-
-          if (count >= 4) {
-            endpoints.push(
-              ...buildJackEndpoints(
-                { deviceId: dev.deviceId, label: dev.label || `Audio Output (${dev.deviceId.slice(0, 6)})` },
-                count
-              )
-            );
-          }
-        }
-        saveJackLayoutCache(cache);
         liveAudioEngine.setKnownDeviceChannelCounts(deviceCounts);
-
-        // Desktop app: refine jack colours with real IKsJackDescription
-        // metadata from the Rust shell (list_jack_descriptions) so the bay
-        // honours the card's actual silkscreen colours. Best-effort — the
-        // browser deviceId may differ from the native endpointId, so match
-        // on exact endpointId first, then a case-insensitive friendly-name /
-        // label substring fallback; any mismatch keeps the probed values.
-        if (isDesktopApp() && endpoints.length > 0) {
-          try {
-            const nativeJacks = await listDesktopJackDescriptions();
-            for (const jack of endpoints) {
-              const deviceJacks = nativeJacks.filter((nj) => {
-                if (nj.endpointId === jack.parentDeviceId) return true;
-                const nativeName = nj.friendlyName.toLowerCase();
-                const label = jack.parentDeviceLabel.toLowerCase();
-                return Boolean(
-                  nativeName && label && (nativeName.includes(label) || label.includes(nativeName))
-                );
-              });
-              const pairJack = deviceJacks.find((nj) => nj.channel === jack.channelIndices[0]);
-              if (pairJack && pairJack.colorRgb !== 0) {
-                const hda = nativeColorToHda(pairJack.colorRgb);
-                jack.jackColorName = hda.colorName;
-                jack.jackColorHex = hda.colorHex;
-              }
-            }
-          } catch {
-            // Native jack hints unavailable — keep the probed colours.
-          }
-        }
-
+        liveAudioEngine.setVerifiedOutputJackIds(endpoints.map((jack) => jack.jackId));
         setProbedOutputJackEndpoints(endpoints);
         if (explicit) {
-          // Count multi-channel CARDS, not jack endpoints: group the exploded
-          // jacks by parent device (a 7.1 card yields 4 jacks, a 16-CH pro
-          // card yields 8 — endpoint counts are not card counts).
-          const cardsByDevice = new Map<string, OutputJackEndpoint[]>();
-          for (const ep of endpoints) {
-            const list = cardsByDevice.get(ep.parentDeviceId) ?? [];
-            list.push(ep);
-            cardsByDevice.set(ep.parentDeviceId, list);
-          }
-          let multiChannelCards = 0;
-          for (const group of cardsByDevice.values()) {
-            if (group.length > 0 && group[0].channelCount >= 4) multiChannelCards += 1;
-          }
           const multi = endpoints.length > 0;
           logAudit(
             'Discrete Jack Probe',
             multi
-              ? `Probed ${candidates.length} outputs — ${multiChannelCards} multi-channel card(s) with discrete jack topology found`
-              : `Probed ${candidates.length} outputs — no 5.1/7.1 jack topology detected (stereo endpoints only)`,
+              ? `Read ${endpoints.length} physical connector/channel map(s) from exact Windows endpoint IDs`
+              : `Read ${candidates.length} Windows playback endpoint(s); no physical jack/channel maps were reported`,
+            'operator'
+          );
+        }
+      } catch {
+        setProbedOutputJackEndpoints([]);
+        liveAudioEngine.setKnownDeviceChannelCounts({});
+        liveAudioEngine.setVerifiedOutputJackIds([]);
+        if (explicit) {
+          logAudit(
+            'Physical Jack Probe Unavailable',
+            'Windows endpoint or jack metadata could not be read; no jack routes were inferred.',
             'operator'
           );
         }
@@ -468,39 +309,6 @@ export function useHardwareManager({
     },
     [logAudit]
   );
-
-  /** Training-mode simulated 7.1 PCIe jack card (demo without hardware). */
-  const toggleSimulatedSurroundCard = useCallback(() => {
-    setSimulatedSurroundCard((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem('church_audio_sim_71_card', next ? '1' : '0');
-      } catch {
-        // ignore storage error
-      }
-      liveAudioEngine.setSimulatedJackDeviceId(next ? SIM_PIE_8OUT_DEVICE_ID : null);
-      logAudit(
-        'Simulated 7.1 Jack Card',
-        next
-          ? 'Training card enabled — discrete jack routing armed (front/rear/center-sub/side pairs)'
-          : 'Training card disabled — standalone stereo outputs restored',
-        'operator'
-      );
-      return next;
-    });
-  }, [logAudit]);
-
-  // Keep the engine's simulated-card flag in sync (mount + toggles).
-  useEffect(() => {
-    liveAudioEngine.setSimulatedJackDeviceId(simulatedSurroundCard ? SIM_PIE_8OUT_DEVICE_ID : null);
-  }, [simulatedSurroundCard]);
-
-  // If the training card is disabled while it is the Master PA sink, clear it.
-  useEffect(() => {
-    if (!simulatedSurroundCard && preferredOutputDeviceId === SIM_PIE_8OUT_DEVICE_ID) {
-      void handleSelectOutputDevice('');
-    }
-  }, [simulatedSurroundCard, preferredOutputDeviceId, handleSelectOutputDevice]);
 
   const refreshDesktopAudioInfo = useCallback(async () => {
     if (!isDesktopApp()) return null;
@@ -708,10 +516,9 @@ export function useHardwareManager({
       setInputDevices(inputs);
       setRawOutputDevices(outputs);
 
-      // Guard against Master PA output pointing to a virtual cable (e.g. VB-Audio CABLE Input /
-      // CABLE In 16ch), a disappeared device, or an OS default that may be a virtual cable while
-      // real physical speakers exist — routing PA into a virtual cable produces silence on real
-      // speakers (or loopback if CABLE Output is also an active input).
+      // Keep a persisted route only while that exact OS endpoint is present.
+      // Never pick the first endpoint by name: endpoint order and friendly
+      // names do not prove which physical speakers are connected.
       const isVirtualCableLabel = (label?: string) =>
         Boolean(label && /\b(vb-?audio|cable\s*in|virtual\s*cable|voicemeeter)\b/i.test(label));
       let persistedOutId = liveAudioEngine.getPreferredOutputDeviceId();
@@ -722,29 +529,16 @@ export function useHardwareManager({
           persistedOutId = '';
         }
       }
-      const realPhysicalSpeaker = outputs.find(
-        (o) =>
-          o.deviceId &&
-          o.deviceId !== 'default' &&
-          o.deviceId !== 'communications' &&
-          !isVirtualCableLabel(o.label)
-      );
-      if (persistedOutId !== SIM_PIE_8OUT_DEVICE_ID && realPhysicalSpeaker) {
-        const matchedOut = persistedOutId
-          ? outputs.find((o) => o.deviceId === persistedOutId)
-          : undefined;
-        const hasVirtualCableOutput = outputs.some((o) => isVirtualCableLabel(o.label));
-        const shouldPinPhysicalSpeaker =
-          (!persistedOutId && hasVirtualCableOutput) ||
-          (Boolean(persistedOutId) && (!matchedOut || isVirtualCableLabel(matchedOut.label)));
-        if (shouldPinPhysicalSpeaker) {
-          setPreferredOutputDeviceId(realPhysicalSpeaker.deviceId);
+      if (persistedOutId) {
+        const matchedOut = outputs.find((o) => o.deviceId === persistedOutId);
+        if (!matchedOut || isVirtualCableLabel(matchedOut.label)) {
+          setPreferredOutputDeviceId('');
           try {
-            window.localStorage.setItem('church_audio_output_device_id', realPhysicalSpeaker.deviceId);
+            window.localStorage.removeItem('church_audio_output_device_id');
           } catch {
             // ignore storage errors
           }
-          void liveAudioEngine.setOutputDevice(realPhysicalSpeaker.deviceId);
+          void liveAudioEngine.setOutputDevice('');
         }
       }
 
@@ -1008,9 +802,7 @@ export function useHardwareManager({
     outputDevices,
     outputJackEndpoints,
     jackProbeBusy,
-    simulatedSurroundCard,
     probeOutputChannelLayouts,
-    toggleSimulatedSurroundCard,
     specializedDesktopInputs,
     outputRouteError,
     preferredOutputDeviceId,

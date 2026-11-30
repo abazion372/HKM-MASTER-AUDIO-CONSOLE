@@ -117,6 +117,8 @@ pub enum EqFilterType {
     Highshelf,
     Highpass,
     Lowpass,
+    Notch,
+    Allpass,
 }
 
 impl<'de> serde::Deserialize<'de> for EqFilterType {
@@ -130,6 +132,8 @@ impl<'de> serde::Deserialize<'de> for EqFilterType {
             "highshelf" | "high-shelf" => EqFilterType::Highshelf,
             "highpass" | "high-pass" | "hpf" => EqFilterType::Highpass,
             "lowpass" | "low-pass" | "lpf" => EqFilterType::Lowpass,
+            "notch" | "bandstop" | "band-stop" => EqFilterType::Notch,
+            "allpass" | "all-pass" => EqFilterType::Allpass,
             _ => EqFilterType::Peaking,
         })
     }
@@ -500,7 +504,6 @@ impl Default for DspConfig {
 pub enum OutputCrossoverSlope {
     #[default]
     LR24,
-    BW18,
     LR12,
 }
 
@@ -511,7 +514,10 @@ impl<'de> serde::Deserialize<'de> for OutputCrossoverSlope {
     {
         let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
         Ok(match raw.trim().to_ascii_uppercase().as_str() {
-            "BW18" | "18" => OutputCrossoverSlope::BW18,
+            // Legacy sessions advertised a non-standard 18 dB/octave
+            // implementation. Migrate to the nearest supported acoustic
+            // target instead of preserving a false filter label.
+            "BW18" | "18" => OutputCrossoverSlope::LR24,
             "LR12" | "12" => OutputCrossoverSlope::LR12,
             _ => OutputCrossoverSlope::LR24,
         })
@@ -645,6 +651,9 @@ pub struct EngineConfig {
     pub channels: Vec<InputChannel>,
     pub dsp: DspConfig,
     pub zones: Vec<SpeakerZone>,
+    /// Connector IDs currently confirmed by the Windows Device Topology API.
+    /// A channel-count or persisted jack ID alone is not proof of a physical output.
+    pub verified_output_jack_ids: Vec<String>,
     pub monitor: MonitorParams,
 }
 
@@ -656,6 +665,7 @@ impl Default for EngineConfig {
             channels: Vec::new(),
             dsp: DspConfig::default(),
             zones: Vec::new(),
+            verified_output_jack_ids: Vec::new(),
             monitor: MonitorParams::default(),
         }
     }

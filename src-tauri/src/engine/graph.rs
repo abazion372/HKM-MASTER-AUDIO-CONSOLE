@@ -260,56 +260,51 @@ impl EngineGraph {
 
         for (i, zone) in zone_slice.iter().enumerate() {
             let route = if let Some(jack) = zone.output_jack_id.as_deref() {
-                if jack_belongs_to(jack, active_sink) && ch_n >= 4 {
+                let duplicate_jack = zone_slice[..i]
+                    .iter()
+                    .any(|prior| prior.output_jack_id.as_deref() == Some(jack));
+                let jack_is_verified = cfg.verified_output_jack_ids.iter().any(|id| id == jack);
+                if !duplicate_jack && jack_is_verified && jack_belongs_to(jack, active_sink) {
                     match jack_slot_name(jack) {
-                        "front-lr" => {
+                        "front-lr" if ch_n >= 2 => {
                             if self.primary_rail_idx.is_none() {
                                 self.primary_rail_idx = Some(i);
                             }
                             ZoneRoute::Jack { start_ch: 0 }
                         }
-                        "center-lfe" => ZoneRoute::JackCenterLfe {
+                        "center-lfe" if ch_n >= 4 => ZoneRoute::JackCenterLfe {
                             is_sub: zone.role == "sub",
                         },
-                        "rear-lr" => ZoneRoute::Jack { start_ch: 4 },
-                        "side-lr" => ZoneRoute::Jack { start_ch: 6 },
+                        "rear-lr" if ch_n >= 6 => ZoneRoute::Jack { start_ch: 4 },
+                        "side-lr" if ch_n >= 8 => ZoneRoute::Jack { start_ch: 6 },
                         s if s.starts_with("aux-") => {
-                            let n: usize = s[4..].parse().unwrap_or(0);
-                            ZoneRoute::Jack {
-                                start_ch: (2 * n + 6).min(ch_n.saturating_sub(2)),
+                            let n = s[4..].parse::<usize>().ok();
+                            match n
+                                .and_then(|n| n.checked_mul(2).and_then(|v| v.checked_add(6)))
+                            {
+                                Some(start_ch) if start_ch + 1 < ch_n => ZoneRoute::Jack { start_ch },
+                                _ => ZoneRoute::Virtual,
                             }
                         }
-                        _ => {
-                            if self.primary_rail_idx.is_none() {
-                                self.primary_rail_idx = Some(i);
+                        s if channel_pair_start(s).is_some() => {
+                            let start_ch = channel_pair_start(s).unwrap_or(usize::MAX);
+                            if start_ch + 1 < ch_n {
+                                ZoneRoute::Jack { start_ch }
+                            } else {
+                                ZoneRoute::Virtual
                             }
-                            ZoneRoute::PrimaryStereo
                         }
+                        _ => ZoneRoute::Virtual,
                     }
                 } else {
                     ZoneRoute::Virtual
                 }
-            } else if i == main_zone_idx && ch_n < 4 {
-                self.primary_rail_idx = Some(i);
-                ZoneRoute::PrimaryStereo
             } else if let Some(sink) = zone_sink(zone) {
                 if active_sink == Some(sink) {
-                    if ch_n >= 4 {
-                        match zone.role.as_str() {
-                            "main-lr" => {
-                                if self.primary_rail_idx.is_none() {
-                                    self.primary_rail_idx = Some(i);
-                                }
-                                ZoneRoute::Jack { start_ch: 0 }
-                            }
-                            "sub" | "center" => ZoneRoute::JackCenterLfe {
-                                is_sub: zone.role == "sub",
-                            },
-                            "rear-fill" | "overflow" => ZoneRoute::Jack { start_ch: 4 },
-                            "stage-monitor" if ch_n >= 8 => ZoneRoute::Jack { start_ch: 6 },
-                            _ => ZoneRoute::Virtual,
-                        }
-                    } else if i == main_zone_idx {
+                    // The primary Main PA rail defaults to the first stereo
+                    // pair. Other zones need a verified jack ID for discrete
+                    // channel routing; role names never imply connector maps.
+                    if i == main_zone_idx && ch_n >= 1 {
                         self.primary_rail_idx = Some(i);
                         ZoneRoute::PrimaryStereo
                     } else {
@@ -324,12 +319,17 @@ impl EngineGraph {
                     if is_virtual_cable_label(label) || zone.mute {
                         ZoneRoute::Virtual
                     } else {
-                        let aux_idx = if let Some(pos) = self.aux_endpoints
+                        let aux_idx = if self.aux_endpoints
                             [..self.aux_endpoint_count]
                             .iter()
                             .position(|e| e == sink)
+                            .is_some()
                         {
-                            pos
+                            // One stereo zone per physical endpoint. Multiple
+                            // rails must not be concatenated into an invalid
+                            // oversized WASAPI block or silently sum post-limiter.
+                            self.routes.push(ZoneRoute::Virtual);
+                            continue;
                         } else if self.aux_endpoint_count < self.aux_endpoints.len() {
                             let idx = self.aux_endpoint_count;
                             self.aux_endpoints[idx].clear();
@@ -344,6 +344,12 @@ impl EngineGraph {
                 } else {
                     ZoneRoute::Virtual
                 }
+            } else if i == main_zone_idx && ch_n >= 1 {
+                // The Main PA follows the selected endpoint or OS default.
+                // On multichannel endpoints it still occupies channels 0/1;
+                // no additional connector pair is inferred for other zones.
+                self.primary_rail_idx = Some(i);
+                ZoneRoute::PrimaryStereo
             } else {
                 ZoneRoute::Virtual
             };
@@ -517,8 +523,11 @@ impl EngineGraph {
                     }
                 }
                 ZoneRoute::Jack { start_ch } => {
+                    let ch = out.primary_channels.max(1);
+                    if start_ch + 1 >= ch {
+                        continue;
+                    }
                     wrote_primary = true;
-                    let ch = out.primary_channels.max(start_ch + 2);
                     for (i, s) in self.rail_scratch.iter().enumerate() {
                         let base = (offset + i) * ch;
                         if base + start_ch + 1 < out.primary.len() {
@@ -528,8 +537,11 @@ impl EngineGraph {
                     }
                 }
                 ZoneRoute::JackCenterLfe { is_sub } => {
+                    let ch = out.primary_channels;
+                    if ch < 4 {
+                        continue;
+                    }
                     wrote_primary = true;
-                    let ch = out.primary_channels.max(4);
                     for (i, s) in self.rail_scratch.iter().enumerate() {
                         let base = (offset + i) * ch;
                         if base + 3 < out.primary.len() {
@@ -555,7 +567,7 @@ impl EngineGraph {
         }
 
         // Fallback if no zone was configured yet: feed monitor_feed directly to primary output
-        if !wrote_primary {
+        if !wrote_primary && cfg.zones.is_empty() {
             let ch = out.primary_channels.max(1);
             if ch == 1 {
                 for (i, s) in self.monitor_feed.iter().enumerate() {
@@ -983,4 +995,12 @@ fn jack_slot_name(jack_id: &str) -> &str {
         .split_once("::jack::")
         .map(|(_, slot)| slot)
         .unwrap_or("")
+}
+
+fn channel_pair_start(slot: &str) -> Option<usize> {
+    let pair = slot.strip_prefix("channels-")?;
+    let (start, end) = pair.split_once('-')?;
+    let start = start.parse::<usize>().ok()?;
+    let end = end.parse::<usize>().ok()?;
+    (start.checked_add(1) == Some(end) && end < 32).then_some(start)
 }

@@ -64,6 +64,10 @@ pub struct DesktopJackDescription {
     pub color_rgb: u32,
     /// First WAVEFORMATEXTENSIBLE channel position this jack feeds (-1 unknown).
     pub channel: i32,
+    /// Original KSJACK_DESCRIPTION ChannelMapping speaker-position bitmask.
+    pub channel_mask: u32,
+    /// Number of channel positions in channel_mask.
+    pub channel_count: u32,
     /// Whether a plug is physically detected in the jack.
     pub is_connected: bool,
     /// Connector type hint (e.g. "analog-jack-3.5mm", "optical", "hdmi").

@@ -549,10 +549,10 @@ export default function App() {
   }, [activeModule, hardware.refreshDesktopAudioInfo]);
 
   const activeOutputLabel = useMemo(() => {
-    const matched =
-      hardware.outputDevices.find((d) => d.deviceId === hardware.preferredOutputDeviceId) ??
-      hardware.outputDevices[0];
-    return matched?.label || 'System Default Speakers';
+    const matched = hardware.preferredOutputDeviceId
+      ? hardware.outputDevices.find((d) => d.deviceId === hardware.preferredOutputDeviceId)
+      : hardware.outputDevices.find((d) => d.isDefault);
+    return matched?.label || (hardware.preferredOutputDeviceId ? 'Unavailable endpoint' : 'OS default route');
   }, [hardware.outputDevices, hardware.preferredOutputDeviceId]);
 
   const outputIsHeadphonesOrVirtual =
@@ -602,42 +602,14 @@ export default function App() {
   }, [consoleLocked, logAudit, setChannels]);
 
   const {
-    outputDevices,
-    preferredOutputDeviceId,
-    handleSelectOutputDevice,
-  } = hardware;
-
-  const {
     setMonitorAudibleState,
     ensureEngineStarted,
   } = audio;
 
-  const secondaryMonitorCandidate = useMemo(() => {
-    const nonDefaultOutputs = outputDevices.filter(
-      (d) =>
-        d.deviceId &&
-        d.deviceId !== 'default' &&
-        d.deviceId !== 'communications' &&
-        d.deviceId !== preferredOutputDeviceId
-    );
-    return (
-      nonDefaultOutputs.find((d) => /headphone|usb|interface|focusrite|scarlett|behringer|motu|rme/i.test(d.label || '')) ??
-      nonDefaultOutputs.find((d) => !/cable|virtual|voicemeeter|obs/i.test(d.label || '')) ??
-      null
-    );
-  }, [outputDevices, preferredOutputDeviceId]);
-
-  const handleRouteMonitorToSecondaryOutput = useCallback(async () => {
-    if (consoleLocked || !secondaryMonitorCandidate?.deviceId) return;
-    const ok = await handleSelectOutputDevice(secondaryMonitorCandidate.deviceId);
-    if (!ok) return;
-    setMonitorAudibleState(true);
-    logAudit(
-      'Routed MON to Secondary Output',
-      `Isolated Desktop Audio monitor bus onto ${secondaryMonitorCandidate.label || 'Secondary Audio Output'} to break loopback.`,
-      'operator'
-    );
-  }, [consoleLocked, handleSelectOutputDevice, logAudit, secondaryMonitorCandidate, setMonitorAudibleState]);
+  const handleChooseOutputForMonitor = useCallback(() => {
+    if (consoleLocked) return;
+    setActiveModule('speakers');
+  }, [consoleLocked]);
 
   const handleEnableObsProcessedOutput = useCallback(async () => {
     if (consoleLocked) return;
@@ -666,13 +638,8 @@ export default function App() {
         });
       }
     }
-    const builtInSpeaker =
-      outputDevices.find((d) => !/cable|virtual|voicemeeter|obs/i.test(d.label || '')) ??
-      outputDevices[0];
-    if (builtInSpeaker?.deviceId) {
-      const outputApplied = await handleSelectOutputDevice(builtInSpeaker.deviceId);
-      if (!outputApplied) return;
-    }
+    // Keep the operator's selected endpoint (or the OS default route). Never
+    // infer a speaker from endpoint order or friendly-name substrings here.
 
     let hasDesktopCh = false;
     let nextChannels = session.channels.map((ch) => {
@@ -749,15 +716,14 @@ export default function App() {
     setMonitorAudibleState(true);
     logAudit(
       'Enabled Browser → DSP → Speakers',
-      `Locked Master PA to ${builtInSpeaker?.label || 'Built-in Speakers'}, muted physical mics, and enabled MON on Desktop Audio.`,
+      `Used the selected playback route (${activeOutputLabel}), muted physical mics, and enabled MON on Desktop Audio.`,
       'operator'
     );
   }, [
     consoleLocked,
+    activeOutputLabel,
     ensureEngineStarted,
-    handleSelectOutputDevice,
     logAudit,
-    outputDevices,
     session.channels,
     setChannels,
     setMonitorAudibleState,
@@ -885,8 +851,6 @@ export default function App() {
         specializedDesktopInputs={hardware.specializedDesktopInputs}
         onSelectDesktopCaptureMethod={audio.setDesktopCaptureMethod}
         onSelectSpecializedDesktopDevice={audio.setSpecializedDesktopDevice}
-        simulatedSurroundCard={hardware.simulatedSurroundCard}
-        onToggleSimulatedSurroundCard={hardware.toggleSimulatedSurroundCard}
       />
 
       {/* One-time orientation for fresh installs — clarifies the sample setup
@@ -994,14 +958,15 @@ export default function App() {
               : `SYSTEM AUDIO BRIDGE ISOLATED: ${audio.desktopBridgeState.safetyReason}`}
           </span>
           <div className="flex items-center gap-2">
-            {audio.desktopBridgeState.selfLoopbackBlocked && secondaryMonitorCandidate && (
+            {audio.desktopBridgeState.selfLoopbackBlocked && (
               <button
                 type="button"
                 disabled={consoleLocked}
-                onClick={() => void handleRouteMonitorToSecondaryOutput()}
+                onClick={handleChooseOutputForMonitor}
                 className="px-2.5 py-0.5 rounded border border-teal-300/60 bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-[10px] cursor-pointer disabled:opacity-45"
+                title="Choose a detected playback endpoint in the output patchbay"
               >
-                ROUTE MON TO {secondaryMonitorCandidate.label?.slice(0, 22) || 'HEADPHONES'}
+                CHOOSE OUTPUT
               </button>
             )}
             <button
@@ -1079,6 +1044,7 @@ export default function App() {
             />
           ) : activeModule === 'eq' ? (
             <StageOutputEqRack
+              sampleRate={session.sampleRate}
               zones={session.zones}
               selectedZoneId={selectedOutputZoneId}
               onSelectZone={setSelectedOutputZoneId}
@@ -1119,10 +1085,10 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl border border-sky-500/40 bg-[#081524]">
                 <div>
                   <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-sky-300">
-                    STAGE 6 OF 6 · PHYSICAL SPEAKERS &amp; TRACEABLE HARDWARE PATCHBAY
+                    OUTPUT PATCHBAY · DETECTED PLAYBACK ENDPOINTS
                   </div>
                   <h2 className="font-mono text-base font-black text-white">
-                    Wire Each Independent Output Rail Directly to Physical Speakers & PCIe Jacks
+                    Speaker Routing Matrix
                   </h2>
                 </div>
                 <button
@@ -1130,7 +1096,7 @@ export default function App() {
                   onClick={() => setActiveModule('mixing')}
                   className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-mono text-[10.5px] font-bold cursor-pointer"
                 >
-                  ← Back to Mixing Console
+                  ← Return to Mixer
                 </button>
               </div>
               <TraceableOutputPatchbay
@@ -1365,7 +1331,7 @@ export default function App() {
         </main>
       </div>
 
-      {/* PERSISTENT 7-STAGE REAL-WORLD AUDIO SIGNAL FLOW CHEVRON SPINE */}
+      {/* Persistent console module dock */}
       <SignalFlowPipelineBar
         activeModule={activeModule}
         onSelectModule={setActiveModule}
