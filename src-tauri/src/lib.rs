@@ -125,34 +125,70 @@ fn desktop_audio_status(state: tauri::State<'_, DesktopState>) -> DesktopAudioSt
 
 // ---------------------------------------------------------------------------
 // Native engine commands (pure control plane — no audio bytes over IPC)
+// All hardware/COM commands run on `spawn_blocking` + `catch_unwind` so they
+// NEVER freeze the WebView2 GUI thread, NEVER poison the GUI STA apartment,
+// and NEVER crash the desktop process!
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn engine_list_devices() -> Vec<engine::params::EngineDeviceInfo> {
-    engine::io::enumerate_devices()
+async fn engine_list_devices() -> Vec<engine::params::EngineDeviceInfo> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(engine::io::enumerate_devices))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-fn engine_start(
+async fn engine_start(
     state: tauri::State<'_, DesktopState>,
     config: EngineConfig,
 ) -> Result<engine::params::EngineStatus, String> {
-    // Sync command → Tauri runs it on the blocking thread pool (WASAPI open
-    // calls must never run on the async runtime).
-    state.engine.start(config)
+    let eng = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.start(config))) {
+            Ok(res) => res,
+            Err(_) => Err("Internal audio engine fault recovered cleanly; please retry.".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Audio worker join error: {e}"))?
 }
 
 #[tauri::command]
-fn engine_stop(state: tauri::State<'_, DesktopState>) -> engine::params::EngineStatus {
-    state.engine.stop()
+async fn engine_stop(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<engine::params::EngineStatus, String> {
+    let eng = state.engine.clone();
+    let fallback = eng.status();
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.stop())).unwrap_or(fallback)
+    })
+    .await
+    .unwrap_or_default();
+    Ok(st)
 }
 
 #[tauri::command]
-fn engine_apply_config(
+async fn engine_apply_config(
     state: tauri::State<'_, DesktopState>,
     config: EngineConfig,
-) -> engine::params::EngineStatus {
-    state.engine.apply_config(config)
+) -> Result<engine::params::EngineStatus, String> {
+    let eng = state.engine.clone();
+    let fallback = eng.status();
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.apply_config(config)))
+            .unwrap_or_else(|_| {
+                let mut st = fallback;
+                st.last_error =
+                    Some("Recovered from transient audio route fault during config update.".into());
+                st
+            })
+    })
+    .await
+    .unwrap_or_default();
+    Ok(st)
 }
 
 #[tauri::command]
@@ -191,20 +227,52 @@ fn engine_get_spectrum(state: tauri::State<'_, DesktopState>) -> SpectrumPayload
 }
 
 #[tauri::command]
-fn engine_restart(state: tauri::State<'_, DesktopState>) -> Result<engine::params::EngineStatus, String> {
-    state.engine.restart()
+async fn engine_restart(
+    state: tauri::State<'_, DesktopState>,
+) -> Result<engine::params::EngineStatus, String> {
+    let eng = state.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eng.restart())) {
+            Ok(res) => res,
+            Err(_) => Err("Recovered from internal fault during audio engine restart.".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Audio restart worker join error: {e}"))?
 }
 
 #[tauri::command]
-fn list_desktop_audio_sessions() -> Vec<win_sessions::DesktopAudioSession> {
-    win_sessions::list_sessions()
+async fn list_desktop_audio_sessions() -> Vec<win_sessions::DesktopAudioSession> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(win_sessions::list_sessions))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
-fn set_desktop_audio_source_isolation(
+async fn set_desktop_audio_source_isolation(
     enabled: bool,
 ) -> win_sessions::DesktopSourceIsolationStatus {
-    win_sessions::isolation_singleton().set_isolation(enabled)
+    tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            win_sessions::isolation_singleton().set_isolation(enabled)
+        }))
+        .unwrap_or(win_sessions::DesktopSourceIsolationStatus {
+            enabled: false,
+            muted_sessions: 0,
+            skipped_sessions: 0,
+            message: Some("Recovered from transient audio session fault.".into()),
+        })
+    })
+    .await
+    .unwrap_or(win_sessions::DesktopSourceIsolationStatus {
+        enabled: false,
+        muted_sessions: 0,
+        skipped_sessions: 0,
+        message: Some("Audio session worker interrupted.".into()),
+    })
 }
 
 #[tauri::command]
@@ -228,8 +296,15 @@ fn uninstall_system_apo(endpoint_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn list_jack_descriptions() -> Vec<DesktopJackDescription> {
-    win_audio::list_jack_descriptions()
+async fn list_jack_descriptions() -> Vec<DesktopJackDescription> {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            win_audio::list_jack_descriptions,
+        ))
+        .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -333,7 +408,70 @@ fn crash_log_path() -> std::path::PathBuf {
     std::env::temp_dir().join("hkm-audio-system-crash.log")
 }
 
+#[cfg(windows)]
+fn install_native_seh_logger() {
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *const ExceptionRecord,
+        exception_address: *const std::ffi::c_void,
+        number_parameters: u32,
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *const ExceptionRecord,
+        context_record: *const std::ffi::c_void,
+    }
+
+    type FilterFn = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+
+    extern "system" {
+        fn SetUnhandledExceptionFilter(filter: FilterFn) -> *const std::ffi::c_void;
+    }
+
+    unsafe extern "system" fn seh_handler(ptrs: *const ExceptionPointers) -> i32 {
+        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+        let (code, addr) = if !ptrs.is_null() {
+            let rec = (*ptrs).exception_record;
+            if !rec.is_null() {
+                ((*rec).exception_code, (*rec).exception_address as usize)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        let report = format!(
+            "---- native SEH exception {} ----\ncode: 0x{:08X}\naddress: 0x{:016X}\n\n",
+            chrono_local_timestamp(),
+            code,
+            addr
+        );
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crash_log_path())
+        {
+            use std::io::Write;
+            let _ = file.write_all(report.as_bytes());
+            let _ = file.flush();
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    // SAFETY: `seh_handler` has exact Win32 `LPTOP_LEVEL_EXCEPTION_FILTER` ABI,
+    // validates all pointers for null, and only writes diagnostic crash evidence.
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(seh_handler);
+    }
+}
+
 fn install_crash_hook() {
+    #[cfg(windows)]
+    install_native_seh_logger();
+
     std::panic::set_hook(Box::new(|info| {
         let timestamp = chrono_local_timestamp();
         eprintln!("[hkm-audio] panic: {}", info);

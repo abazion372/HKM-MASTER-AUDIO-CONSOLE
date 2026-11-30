@@ -183,7 +183,6 @@ class NativeEngineAdapter {
     rawOutput: { enabled: false, endpointId: null, channels: null, exclusive: false },
   };
   private knownDeviceChannelCounts: Record<string, number> = {};
-  private simJackDeviceId: string | null = null;
   private desktopMethod: SystemAudioCaptureMethod = isDesktopApp() ? 'native-wasapi' : 'display-media';
   private specializedDevice: { deviceId: string | null; label?: string | null } | null = null;
   private isolationActive = false;
@@ -204,10 +203,16 @@ class NativeEngineAdapter {
   private onInputsUnlocked: (() => void) | null = null;
   private onOutputFallback: ((staleId: string, reason: string) => void) | null = null;
 
-  /** Serialized config pushes (Tauri sync commands run on a thread pool —
-   * ordering is not guaranteed, so we chain applies ourselves). */
-  private configChain: Promise<unknown> = Promise.resolve();
-  private lastAppliedSig: string | null = null;
+  /** Single-flight coalescing config dispatcher:
+   *  At most ONE `engine_apply_config` IPC is ever in flight at a time. Rapid
+   *  fader/EQ/knob drags coalesce in memory so Tauri's thread pool can NEVER
+   *  apply stale snapshots out of order or build up an IPC backlog. */
+  private configInFlight = false;
+  private pendingConfig: EngineConfigPayload | null = null;
+  private pollInFlight = false;
+  private autoRecoverInFlight = false;
+  private spectrumDemandUntil = 0;
+  private lastReportedError: string | null = null;
 
   private invoke<T>(command: string, args?: unknown): Promise<T> | null {
     const core = getTauriCore();
@@ -223,59 +228,109 @@ class NativeEngineAdapter {
         this.lastDsp ?? {
           bypassed: false,
           inputTrimDb: 0,
-          hpfEnabled: true,
-          hpfHz: 95,
+          hpfEnabled: false,
+          hpfHz: 20,
           lpfEnabled: false,
-          lpfHz: 18500,
+          lpfHz: 20000,
           eqBands: [],
-          compressor: { enabled: true, thresholdDb: -18, ratio: 3.2, attackMs: 12, releaseMs: 140, makeupDb: 2.5 },
-          limiter: { enabled: true, ceilingDb: -1, releaseMs: 50 },
+          compressor: { enabled: false, thresholdDb: -18, ratio: 2.5, attackMs: 12, releaseMs: 140, makeupDb: 0 },
+          limiter: { enabled: true, ceilingDb: -1, releaseMs: 80 },
           gate: { enabled: false, thresholdDb: -48, rangeDb: -24 },
-          deEsser: { enabled: true, frequencyHz: 6200, thresholdDb: -22 },
+          deEsser: { enabled: false, frequencyHz: 6200, thresholdDb: -22 },
           polarityInverted: false,
           stereoWidth: 1,
           masterDelayMs: 0,
           masterOutputGainDb: 0,
+          clarity: {
+            enabled: true,
+            profile: 'studio-clarity',
+            deMudPct: 45,
+            focusPct: 38,
+            airSilkPct: 35,
+            deepBassPct: 30,
+            gluePct: 35,
+            spacePct: 35,
+            smallSpeakerGuard: false,
+            autoLoudnessMatch: true,
+          },
         },
       zones: this.lastZones,
-      monitor: this.monitor,
+      monitor: {
+        ...this.monitor,
+        rawOutput: { ...this.monitor.rawOutput },
+      },
     };
   }
 
-  private configSignature(cfg: EngineConfigPayload): string {
-    try {
-      return JSON.stringify(cfg);
-    } catch {
-      return `${Date.now()}`;
+  private handleStatusUpdate(status: EngineStatus): void {
+    this.statusCache = status;
+    const recoveries = status.recoveries ?? 0;
+    if (recoveries > this.recoveryCount) {
+      this.recoveryCount = recoveries;
+      const evt: AudioRecoveryEvent = {
+        reason: status.lastError ? `Native stream rebuild: ${status.lastError}` : 'Native stream auto-recovered',
+        recoveryCount: recoveries,
+        timestamp: Date.now(),
+      };
+      this.recoverySubs.forEach((cb) => cb(evt));
+    }
+    if (status.lastError && status.lastError !== this.lastReportedError) {
+      this.lastReportedError = status.lastError;
+      this.recoverySubs.forEach((cb) =>
+        cb({
+          reason: status.lastError ?? 'Native audio warning',
+          recoveryCount: this.recoveryCount,
+          timestamp: Date.now(),
+        })
+      );
+    } else if (!status.lastError) {
+      this.lastReportedError = null;
     }
   }
 
-  /** Push the current config to the Rust engine (ordered, deduplicated). */
+  /** Push the latest config snapshot using strict single-flight coalescing. */
   private pushConfig(): void {
-    const cfg = this.buildConfig();
-    const sig = this.configSignature(cfg);
-    if (sig === this.lastAppliedSig) return;
-    this.lastAppliedSig = sig;
-    const call = this.invoke<EngineStatus>('engine_apply_config', { config: cfg });
-    if (!call) return;
-    this.configChain = this.configChain
-      .then(() => call)
-      .then((status) => {
-        this.statusCache = status;
-        const recoveries = status.recoveries ?? 0;
-        if (recoveries > this.recoveryCount) {
-          this.recoveryCount = recoveries;
-          const evt: AudioRecoveryEvent = {
-            reason: status.lastError ? `Native stream rebuild: ${status.lastError}` : 'Native stream rebuilt',
-            recoveryCount: recoveries,
-            timestamp: Date.now(),
-          };
-          this.recoverySubs.forEach((cb) => cb(evt));
+    if (!getTauriCore()?.invoke) return;
+    this.pendingConfig = this.buildConfig();
+    if (this.configInFlight) return;
+    void this.drainPendingConfig();
+  }
+
+  private async drainPendingConfig(): Promise<void> {
+    if (this.configInFlight) return;
+    this.configInFlight = true;
+    try {
+      while (this.pendingConfig !== null) {
+        const nextCfg = this.pendingConfig;
+        this.pendingConfig = null;
+        if (!this.running) break;
+        const call = this.invoke<EngineStatus>('engine_apply_config', { config: nextCfg });
+        if (!call) break;
+        try {
+          const status = await call;
+          if (status) {
+            this.handleStatusUpdate(status);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg && msg !== this.lastReportedError) {
+            this.lastReportedError = msg;
+            this.recoverySubs.forEach((cb) =>
+              cb({
+                reason: `Config sync warning: ${msg}`,
+                recoveryCount: this.recoveryCount,
+                timestamp: Date.now(),
+              })
+            );
+          }
         }
-      })
-      .catch(() => {
-        /* engine apply failures surface through status polling */
-      });
+      }
+    } finally {
+      this.configInFlight = false;
+      if (this.pendingConfig !== null && this.running) {
+        void this.drainPendingConfig();
+      }
+    }
   }
 
   // -----------------------------------------------------------------
@@ -302,7 +357,8 @@ class NativeEngineAdapter {
     const status = await call;
     this.statusCache = status;
     this.running = status.running;
-    this.lastAppliedSig = this.configSignature(this.buildConfig());
+    this.pendingConfig = null;
+    this.lastReportedError = null;
     if (this.running) {
       this.startPolling();
       this.updateBridgeState({
@@ -331,16 +387,18 @@ class NativeEngineAdapter {
     this.updateBridgeState({ active: false, sampleRate: null });
   }
 
-  async recoverAudioGraph(_reason?: string): Promise<void> {
-    if (!this.running) return;
+  async recoverAudioGraph(_reason?: string, force = false): Promise<boolean> {
+    if (!force && !this.running) return false;
     try {
       const status = await this.invoke<EngineStatus>('engine_restart');
       if (status) {
         this.statusCache = status;
+        return Boolean(status.running);
       }
     } catch {
       /* keep old state; status polling reports errors */
     }
+    return false;
   }
 
   getIsRunning(): boolean {
@@ -426,6 +484,11 @@ class NativeEngineAdapter {
         return false;
       }
     }
+    // Deduplicate identical endpoint selections so we NEVER trigger a redundant
+    // stream teardown/rebuild while the same output is already active!
+    if (this.monitor.outputEndpointId === id && this.running && !this.statusCache?.lastError) {
+      return true;
+    }
     this.monitor.outputEndpointId = id;
     if (this.running) this.pushConfig();
     return true;
@@ -485,10 +548,6 @@ class NativeEngineAdapter {
     this.knownDeviceChannelCounts = counts;
   }
 
-  setSimulatedJackDeviceId(id: string | null): void {
-    this.simJackDeviceId = id;
-  }
-
   setDesktopCaptureMethod(method: SystemAudioCaptureMethod): void {
     this.desktopMethod = method;
     this.updateBridgeState({ method });
@@ -531,7 +590,8 @@ class NativeEngineAdapter {
     const tick = () => {
       if (!this.running) return;
       void this.pollOnce();
-      this.pollTimer = window.setTimeout(tick, 50);
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      this.pollTimer = window.setTimeout(tick, hidden ? 400 : 80);
     };
     this.pollTimer = window.setTimeout(tick, 0);
   }
@@ -541,12 +601,15 @@ class NativeEngineAdapter {
       window.clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    this.pollInFlight = false;
   }
 
   private async pollOnce(): Promise<void> {
+    if (this.pollInFlight || !this.running) return;
+    this.pollInFlight = true;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-      if (now - this.lastMetersPoll >= 50) {
+      if (now - this.lastMetersPoll >= 75) {
         this.lastMetersPoll = now;
         const meters = await this.invoke<NativeFastMeters>('engine_get_meters');
         if (meters) this.metersCache = meters;
@@ -555,49 +618,66 @@ class NativeEngineAdapter {
         this.lastTelemetryPoll = now;
         const telemetry = await this.invoke<SignalTelemetry>('engine_get_telemetry');
         if (telemetry) this.telemetryCache = telemetry;
-        const spectrum = await this.invoke<NativeSpectrum>('engine_get_spectrum');
-        if (spectrum && spectrum.frequencies?.length) {
-          this.spectrumCache = {
-            frequencies: new Float32Array(spectrum.frequencies),
-            preDb: new Float32Array(spectrum.preDb),
-            postDb: new Float32Array(spectrum.postDb),
-          };
+        // Only transfer 2048-bin spectrum JSON when an RTA/spectrum view actually requested it!
+        if (now <= this.spectrumDemandUntil) {
+          const spectrum = await this.invoke<NativeSpectrum>('engine_get_spectrum');
+          if (spectrum && spectrum.frequencies?.length) {
+            this.spectrumCache = {
+              frequencies: new Float32Array(spectrum.frequencies),
+              preDb: new Float32Array(spectrum.preDb),
+              postDb: new Float32Array(spectrum.postDb),
+            };
+          }
         }
         const status = await this.invoke<EngineStatus>('engine_get_status');
         if (status) {
-          this.statusCache = status;
-          if (!status.running && this.running) {
-            // engine dropped (device loss) — attempt one automatic rebuild
-            this.running = false;
+          this.handleStatusUpdate(status);
+          // Never falsely trigger recovery while an intentional output swap
+          // (`configInFlight`) is still transitioning streams!
+          if (!status.running && this.running && !this.configInFlight && !this.autoRecoverInFlight) {
             void this.autoRecover();
           }
         }
       }
     } catch {
       /* transient invoke failures are non-fatal */
+    } finally {
+      this.pollInFlight = false;
     }
   }
 
   private async autoRecover(): Promise<void> {
+    if (this.autoRecoverInFlight) return;
+    this.autoRecoverInFlight = true;
+    const retryDelaysMs = [200, 600, 1400];
     try {
-      await this.recoverAudioGraph();
-      this.running = this.statusCache?.running ?? false;
-      if (this.running) {
-        this.recoveryCount += 1;
-        this.recoverySubs.forEach((cb) =>
-          cb({
-            reason: 'Native render stream re-opened after device loss',
-            recoveryCount: this.recoveryCount,
-            timestamp: Date.now(),
-          })
-        );
-        this.startPolling();
-      } else {
-        this.updateBridgeState({ active: false });
-        this.onSourceEnded?.();
+      for (const delay of retryDelaysMs) {
+        if (!this.running) return;
+        const ok = await this.recoverAudioGraph('auto-recover', true);
+        if (ok) {
+          this.running = true;
+          this.recoveryCount += 1;
+          this.recoverySubs.forEach((cb) =>
+            cb({
+              reason: 'Native render stream self-healed automatically',
+              recoveryCount: this.recoveryCount,
+              timestamp: Date.now(),
+            })
+          );
+          this.startPolling();
+          return;
+        }
+        await new Promise((r) => window.setTimeout(r, delay));
       }
-    } catch {
+      // All retries exhausted — only now mark stopped cleanly
+      this.running = false;
+      this.updateBridgeState({ active: false });
       this.onSourceEnded?.();
+    } catch {
+      this.running = false;
+      this.onSourceEnded?.();
+    } finally {
+      this.autoRecoverInFlight = false;
     }
   }
 
@@ -640,6 +720,10 @@ class NativeEngineAdapter {
   sampleTelemetry(params?: {
     includeSpectrum?: boolean;
   }): { telemetry: SignalTelemetry; spectrum: SpectrumSnapshot } {
+    if (params?.includeSpectrum) {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.spectrumDemandUntil = now + 1500;
+    }
     const telemetry = this.running
       ? this.telemetryCache
       : idleTelemetry(this.sourceMode, this.getSampleRate());
@@ -672,7 +756,6 @@ class NativeEngineAdapter {
       active: s?.running ?? false,
       renderChannels: s?.renderChannels ?? 2,
       endpoint: s?.renderEndpoint ?? null,
-      simulated: this.simJackDeviceId !== null,
     };
   }
 

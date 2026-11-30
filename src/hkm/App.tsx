@@ -203,6 +203,7 @@ export default function App() {
     handleAddChannel,
     handleAddEqBand,
     handleResetDsp,
+    handleResetConsoleClean,
     handleClearAllSolos,
     setChannels,
     logAudit,
@@ -494,9 +495,9 @@ export default function App() {
 
   const handleResetAll = useCallback(() => {
     if (consoleLocked) return;
-    handleResetDsp();
+    handleResetConsoleClean();
     handleClearAllSolos();
-  }, [consoleLocked, handleResetDsp, handleClearAllSolos]);
+  }, [consoleLocked, handleResetConsoleClean, handleClearAllSolos]);
 
   const handleUpdateObs = useCallback(
     (patch: Partial<typeof session.obsStatus>) => {
@@ -1072,6 +1073,7 @@ export default function App() {
               engineRunning={audio.engineRunning}
               locked={consoleLocked}
               onUpdateDsp={(updater) => guardedUpdateDsp(updater(session.dsp))}
+              onResetCleanUnity={handleResetAll}
               onOpenFeedbackAnalyzer={() => setActiveModule('feedback')}
               onNextStage={() => setActiveModule('eq')}
             />

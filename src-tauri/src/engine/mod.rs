@@ -1,19 +1,21 @@
 //! HKM native audio engine — orchestration module.
 //!
-//! The engine owns the whole audio path in Rust: WASAPI capture threads →
-//! rtrb rings → the DSP graph running on the primary render thread → WASAPI
-//! render (primary + aux zone sinks + OBS stream bus). The webview is a pure
-//! control surface: it swaps config snapshots in and polls meters out. No
-//! audio byte ever crosses the IPC boundary.
+//! Owns the complete native audio path in Rust:
+//!   WASAPI capture threads → lock-free `rtrb` rings → 64-bit DSP graph on the
+//!   primary MMCSS "Pro Audio" render thread → WASAPI render (primary + aux
+//!   zone sinks + OBS stream bus).
 //!
-//! Reconciliation model: applying a new config only swaps the atomic
-//! snapshot (faders/EQ/FX knobs take effect at the next 128-frame chunk).
-//! When the *hardware patch* changes (different capture devices, primary
-//! endpoint, aux zone sinks, or the raw/exclusive override), the stream set
-//! is rebuilt — the same full-snapshot-and-rebuild pattern the web engine's
-//! self-healing watchdog used, now with native streams.
+//! Hardening guarantees:
+//! - Parameter adjustments (faders, EQ, pan, FX, DSP, zones, monitor) ONLY
+//!   swap an `ArcSwap<EngineConfig>` snapshot (zero locks, zero rebuilds!).
+//! - Hardware patch rebuilds serialize strictly, close old streams BEFORE
+//!   opening new ones (preventing `AUDCLNT_E_DEVICE_IN_USE`), and cleanly stop
+//!   and join the per-session watchdog thread (zero leaked threads).
+//! - Every Mutex lock is poison-safe (`unwrap_or_else(|e| e.into_inner())`).
 
 pub mod analyzer;
+pub mod backend;
+pub mod clarity;
 pub mod control;
 pub mod dsp;
 pub mod fx;
@@ -23,10 +25,12 @@ pub mod master;
 pub mod params;
 pub mod rail;
 pub mod strip;
+#[cfg(test)]
+mod tests;
 
 use analyzer::Analyzer;
 use control::ControlPlane;
-use params::{EngineConfig, EngineStatus, RailMeter};
+use params::{CallbackStats, EngineConfig, EngineStatus, RailMeter};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,12 +59,17 @@ pub struct FastMeters {
     pub rail_telemetry: HashMap<String, RailMeter>,
     pub underruns: u64,
     pub overruns: u64,
+    pub callback_stats: CallbackStats,
 }
 
 pub struct NativeEngine {
     plane: Arc<ControlPlane>,
     inner: Mutex<Option<RunningEngine>>,
-    watchdog_stop: Arc<AtomicBool>,
+    /// Lock-free / decoupled handle to the active analyzer so UI polling
+    /// (`telemetry()`, `spectrum()`) NEVER stalls behind an output swap!
+    active_analyzer: Mutex<Option<Arc<Mutex<Analyzer>>>>,
+    /// Last known-good hardware patch snapshot for transactional self-healing rollback.
+    last_good_cfg: Mutex<Option<EngineConfig>>,
 }
 
 struct RunningEngine {
@@ -69,8 +78,35 @@ struct RunningEngine {
     sinks: Vec<io::SinkHandle>,
     stream_sink: Option<io::SinkHandle>,
     analyzer: Arc<Mutex<Analyzer>>,
+    watchdog_stop: Arc<AtomicBool>,
+    watchdog_join: Option<std::thread::JoinHandle<()>>,
     capture_sig: String,
     route_sig: String,
+}
+
+impl RunningEngine {
+    fn shutdown(&mut self) {
+        self.watchdog_stop.store(true, Ordering::Relaxed);
+        self.primary.stop();
+        for feed in self.feeds.iter_mut() {
+            feed.stop();
+        }
+        for sink in self.sinks.iter_mut() {
+            sink.stop();
+        }
+        if let Some(ss) = self.stream_sink.as_mut() {
+            ss.stop();
+        }
+        if let Some(j) = self.watchdog_join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for RunningEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl NativeEngine {
@@ -78,7 +114,8 @@ impl NativeEngine {
         Arc::new(NativeEngine {
             plane: Arc::new(ControlPlane::new()),
             inner: Mutex::new(None),
-            watchdog_stop: Arc::new(AtomicBool::new(false)),
+            active_analyzer: Mutex::new(None),
+            last_good_cfg: Mutex::new(None),
         })
     }
 
@@ -87,7 +124,7 @@ impl NativeEngine {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.lock().unwrap().is_some()
+        self.plane.running.load(Ordering::Acquire)
     }
 
     /// Force a full stream rebuild (used by `recoverAudioGraph`).
@@ -97,7 +134,7 @@ impl NativeEngine {
     }
 
     // -----------------------------------------------------------------
-    // Signatures — decide when the hardware patch must be rebuilt
+    // Signatures — decide when the hardware patch actually changed
     // -----------------------------------------------------------------
 
     fn capture_signature(cfg: &EngineConfig) -> String {
@@ -114,23 +151,27 @@ impl NativeEngine {
         if raw.enabled {
             sig.push_str(&format!(
                 "raw:{}:{}:{};",
-                raw.endpoint_id.clone().unwrap_or_default(),
+                raw.endpoint_id.as_deref().unwrap_or(""),
                 raw.channels.unwrap_or(2),
                 raw.exclusive
             ));
         } else {
             sig.push_str(&format!(
                 "out:{};",
-                cfg.monitor.output_endpoint_id.clone().unwrap_or_default()
+                cfg.monitor.output_endpoint_id.as_deref().unwrap_or("")
             ));
         }
-        sig.push_str(&format!("stream:{};", cfg.monitor.stream_endpoint_id.clone().unwrap_or_default()));
-        let mut aux: Vec<&String> = cfg
+        sig.push_str(&format!(
+            "stream:{};",
+            cfg.monitor.stream_endpoint_id.as_deref().unwrap_or("")
+        ));
+        let mut aux: Vec<&str> = cfg
             .zones
             .iter()
-            .filter_map(|z| z.hardware_output_id.as_ref())
+            .filter_map(|z| z.hardware_output_id.as_deref())
+            .filter(|s| !s.is_empty() && *s != "default")
             .collect();
-        aux.sort();
+        aux.sort_unstable();
         aux.dedup();
         for a in aux {
             sig.push_str(a);
@@ -140,87 +181,209 @@ impl NativeEngine {
     }
 
     // -----------------------------------------------------------------
-    // Lifecycle
+    // Lifecycle (Transactional & Self-Healing — never leaves audio dead!)
     // -----------------------------------------------------------------
+
+    fn build_with_self_heal(
+        &self,
+        cfg: &EngineConfig,
+        rollback_cfg: Option<&EngineConfig>,
+    ) -> Result<(RunningEngine, Option<String>), String> {
+        // Attempt 1: requested hardware patch
+        match self.build_streams(cfg) {
+            Ok(running) => return Ok((running, None)),
+            Err(first_err) => {
+                eprintln!("[hkm-audio] stream open attempt 1 failed: {first_err}; retrying in 160ms...");
+                std::thread::sleep(Duration::from_millis(160));
+                // Attempt 2: retry exact same patch after brief audiodg / BT settle pause
+                if let Ok(running) = self.build_streams(cfg) {
+                    return Ok((running, None));
+                }
+
+                // Attempt 3 (Self-Heal): if a custom/exclusive output endpoint failed,
+                // automatically fall back to Windows System Default Speaker in Shared mode
+                // so live audio NEVER drops out!
+                let has_custom_out = cfg.monitor.raw_output.enabled
+                    || cfg
+                        .monitor
+                        .output_endpoint_id
+                        .as_deref()
+                        .map(|s| !s.is_empty() && s != "default")
+                        .unwrap_or(false);
+                if has_custom_out {
+                    let mut fallback = cfg.clone();
+                    fallback.monitor.output_endpoint_id = None;
+                    fallback.monitor.raw_output.enabled = false;
+                    fallback.monitor.raw_output.endpoint_id = None;
+                    fallback.monitor.raw_output.exclusive = false;
+                    if let Ok(running) = self.build_streams(&fallback) {
+                        self.plane.store_config(fallback);
+                        self.plane.recovery_count.fetch_add(1, Ordering::Relaxed);
+                        let note = format!(
+                            "Selected output unavailable ({first_err}); self-healed to System Default Speaker."
+                        );
+                        eprintln!("[hkm-audio] {note}");
+                        return Ok((running, Some(note)));
+                    }
+                }
+
+                // Attempt 4 (Transactional Rollback): restore previous known-good patch
+                if let Some(prev) = rollback_cfg {
+                    if let Ok(running) = self.build_streams(prev) {
+                        self.plane.store_config(prev.clone());
+                        self.plane.recovery_count.fetch_add(1, Ordering::Relaxed);
+                        let note = format!(
+                            "Output swap failed ({first_err}); rolled back to previous active output."
+                        );
+                        eprintln!("[hkm-audio] {note}");
+                        return Ok((running, Some(note)));
+                    }
+                }
+
+                Err(first_err)
+            }
+        }
+    }
 
     /// Start the engine with a full config snapshot.
     pub fn start(&self, cfg: EngineConfig) -> Result<EngineStatus, String> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.is_some() {
-            self.stop_locked(&mut inner);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut old) = inner.take() {
+            *self
+                .active_analyzer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            old.shutdown();
+            std::thread::sleep(Duration::from_millis(45));
         }
+        self.plane.diagnostics.reset();
         self.plane.store_config(cfg.clone());
-        let running = self.build_streams(&cfg)?;
-        let status = self.make_status(&running);
-        *inner = Some(running);
-        self.plane.running.store(true, Ordering::Release);
-        self.plane.set_status(|s| *s = status.clone());
-        Ok(status)
-    }
-
-    /// Stop everything (audio path stands down; config is kept).
-    pub fn stop(&self) -> EngineStatus {
-        let mut inner = self.inner.lock().unwrap();
-        self.stop_locked(&mut inner);
-        self.plane.running.store(false, Ordering::Release);
-        let status = self.plane.get_status();
-        status
-    }
-
-    fn stop_locked(&self, inner: &mut Option<RunningEngine>) {
-        self.watchdog_stop.store(true, Ordering::Relaxed);
-        if let Some(mut running) = inner.take() {
-            running.primary.stop();
-            for feed in running.feeds.iter_mut() {
-                feed.stop();
+        match self.build_with_self_heal(&cfg, None) {
+            Ok((running, heal_note)) => {
+                if let Some(note) = heal_note {
+                    self.plane.set_status(|s| s.last_error = Some(note));
+                }
+                let status = self.make_status(&running);
+                *self
+                    .active_analyzer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(running.analyzer.clone());
+                *self
+                    .last_good_cfg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((*self.plane.load_config()).clone());
+                *inner = Some(running);
+                self.plane.running.store(true, Ordering::Release);
+                self.plane.set_status(|s| *s = status.clone());
+                Ok(status)
             }
-            for sink in running.sinks.iter_mut() {
-                sink.stop();
-            }
-            if let Some(ss) = running.stream_sink.as_mut() {
-                ss.stop();
+            Err(err) => {
+                self.plane.running.store(false, Ordering::Release);
+                self.plane.set_status(|s| {
+                    s.running = false;
+                    s.last_error = Some(err.clone());
+                });
+                Err(err)
             }
         }
-        self.watchdog_stop.store(false, Ordering::Relaxed);
     }
 
-    /// Apply a new config; rebuilds streams only when the patch changed.
+    /// Stop everything cleanly (audio path stands down; config is kept).
+    pub fn stop(&self) -> EngineStatus {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *self
+            .active_analyzer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(mut old) = inner.take() {
+            old.shutdown();
+        }
+        self.plane.running.store(false, Ordering::Release);
+        self.plane.set_status(|s| {
+            s.running = false;
+        });
+        self.plane.get_status()
+    }
+
+    /// Apply a new config; hot-swaps parameters lock-free on the next chunk,
+    /// and ONLY rebuilds streams when the hardware device patch actually changed.
+    /// Transactional self-healing guarantees an output swap NEVER crashes or
+    /// leaves live audio dead!
     pub fn apply_config(&self, cfg: EngineConfig) -> EngineStatus {
         let capture_sig = Self::capture_signature(&cfg);
         let route_sig = Self::route_signature(&cfg);
         self.plane.store_config(cfg.clone());
-        let mut inner = self.inner.lock().unwrap();
-        match inner.as_mut() {
-            None => self.plane.get_status(),
-            Some(running) => {
-                let rebuild = running.capture_sig != capture_sig || running.route_sig != route_sig;
-                if rebuild {
-                    let cfg_now = self.plane.load_config();
-                    drop(inner);
-                    match self.build_streams(&cfg_now) {
-                        Ok(new_running) => {
-                            let mut inner = self.inner.lock().unwrap();
-                            self.stop_locked(&mut inner);
-                            let status = self.make_status(&new_running);
-                            *inner = Some(new_running);
-                            self.plane.set_status(|s| *s = status.clone());
-                            status
-                        }
-                        Err(err) => {
-                            self.plane.set_status(|s| {
-                                s.last_error = Some(err.clone());
-                            });
-                            self.plane.get_status()
-                        }
-                    }
-                } else {
-                    self.plane.get_status()
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_rebuild = match inner.as_ref() {
+            None => return self.plane.get_status(),
+            Some(running) => running.capture_sig != capture_sig || running.route_sig != route_sig,
+        };
+        if !needs_rebuild {
+            return self.plane.get_status();
+        }
+
+        let prev_good = self
+            .last_good_cfg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        // Stop old streams FIRST while holding `inner` so exclusive/single-client
+        // endpoints are cleanly released before opening the new patch (zero race!).
+        *self
+            .active_analyzer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(mut old) = inner.take() {
+            old.shutdown();
+            // Brief 45 ms settle allows Windows audiodg.exe to finalize release of
+            // exclusive/Bluetooth endpoints before opening the replacement stream.
+            std::thread::sleep(Duration::from_millis(45));
+        }
+
+        let cfg_now = self.plane.load_config();
+        match self.build_with_self_heal(&cfg_now, prev_good.as_ref()) {
+            Ok((new_running, heal_note)) => {
+                if let Some(note) = heal_note {
+                    self.plane.set_status(|s| s.last_error = Some(note));
                 }
+                let status = self.make_status(&new_running);
+                *self
+                    .active_analyzer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(new_running.analyzer.clone());
+                *self
+                    .last_good_cfg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((*self.plane.load_config()).clone());
+                *inner = Some(new_running);
+                self.plane.running.store(true, Ordering::Release);
+                self.plane.set_status(|s| *s = status.clone());
+                status
+            }
+            Err(err) => {
+                eprintln!("[hkm-audio] stream patch rebuild failed after self-heal: {err}");
+                self.plane.running.store(false, Ordering::Release);
+                self.plane.set_status(|s| {
+                    s.running = false;
+                    s.last_error = Some(err.clone());
+                });
+                self.plane.get_status()
             }
         }
     }
 
     fn make_status(&self, running: &RunningEngine) -> EngineStatus {
+        let live_err = self.plane.get_status().last_error;
+        let sr = running.primary.info.sample_rate.max(8_000);
+        let period_ms = (running.primary.info.period_frames as f32 / sr as f32) * 1000.0;
+        // Lookahead limiter adds 5.0 ms algorithmic latency when DSP is active
+        let dsp_la_ms = if self.plane.load_config().dsp.bypassed {
+            0.0
+        } else {
+            5.0
+        };
         EngineStatus {
             running: true,
             sample_rate: running.primary.info.sample_rate,
@@ -236,7 +399,9 @@ impl NativeEngine {
             underruns: self.plane.meters.underruns.load(Ordering::Relaxed),
             overruns: self.plane.meters.overruns.load(Ordering::Relaxed),
             recoveries: self.plane.recovery_count.load(Ordering::Relaxed),
-            last_error: None,
+            reported_latency_ms: period_ms + dsp_la_ms,
+            callback_stats: self.plane.diagnostics.snapshot(),
+            last_error: live_err,
         }
     }
 
@@ -255,11 +420,14 @@ impl NativeEngine {
             .find(|d| d.direction == "render" && d.is_default)
             .map(|d| d.id.clone());
 
-        // ---- primary endpoint resolution (no hardcoded ids) ----
+        // ---- primary endpoint resolution ----
         let raw = &cfg.monitor.raw_output;
-        let (primary_endpoint, exclusive, channels_hint) = if raw.enabled {
+        let (primary_endpoint, exclusive_req, channels_hint) = if raw.enabled {
             (
-                raw.endpoint_id.clone().filter(|s| !s.is_empty()).or(default_render.clone()),
+                raw.endpoint_id
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or(default_render.clone()),
                 raw.exclusive,
                 raw.channels,
             )
@@ -276,67 +444,85 @@ impl NativeEngine {
         };
 
         // ---- capture feeds ----
-        let mut wanted: Vec<(String, Option<String>, bool, bool)> = Vec::new(); // (binding, endpoint, loopback, process)
+        // (binding, endpoint_id, loopback, process_loopback, target_pid)
+        let mut wanted: Vec<(String, Option<String>, bool, bool, Option<u32>)> = Vec::new();
         for ch in cfg.channels.iter() {
             let bind = match ch.hardware_input_id.as_deref() {
-                Some(b) if !b.is_empty() => b,
+                Some(b) if !b.trim().is_empty() => b.trim(),
                 _ => continue,
             };
             if bind == io::DESKTOP_LOOPBACK_ID {
-                wanted.push((bind.to_string(), None, false, true));
-            } else if let Some(pid_str) = bind.strip_prefix("native-app-audio:") {
-                // per-app process loopback: pid embedded in the binding id
-                let _ = pid_str.parse::<u32>();
-                wanted.push((bind.to_string(), None, false, true));
+                wanted.push((bind.to_string(), None, false, true, None));
+            } else if let Some(pid_str) = bind.strip_prefix(io::APP_LOOPBACK_PREFIX) {
+                let pid = pid_str.parse::<u32>().ok().filter(|&p| p > 0);
+                wanted.push((bind.to_string(), None, false, true, pid));
             } else if bind == "default" || bind == "communications" {
-                wanted.push((bind.to_string(), None, false, false));
+                wanted.push((bind.to_string(), None, false, false, None));
             } else if let Some(dev) = devices.iter().find(|d| d.id == bind) {
                 if dev.direction == "capture" {
-                    wanted.push((bind.to_string(), Some(dev.id.clone()), false, false));
+                    wanted.push((bind.to_string(), Some(dev.id.clone()), false, false, None));
                 } else {
-                    // render endpoint bound as an input = loopback capture
-                    wanted.push((bind.to_string(), Some(dev.id.clone()), true, false));
+                    wanted.push((bind.to_string(), Some(dev.id.clone()), true, false, None));
                 }
             }
         }
         if cfg.source_mode == "desktop-audio"
             && !wanted.iter().any(|w| w.0 == io::DESKTOP_LOOPBACK_ID)
         {
-            wanted.push((io::DESKTOP_LOOPBACK_ID.to_string(), None, false, true));
+            wanted.push((io::DESKTOP_LOOPBACK_ID.to_string(), None, false, true, None));
         }
         wanted.sort();
         wanted.dedup();
 
-        // provisional engine rate: primary endpoint mix rate if known, else 48k
+        // If ProcessLoopback is active, avoid locking the shared speaker in Exclusive mode
+        // so other apps (Chrome/YouTube/Spotify/ProPresenter) keep playing into loopback!
+        let has_process_loopback = wanted.iter().any(|w| w.3);
+        let exclusive = exclusive_req && !has_process_loopback;
+
+        // Provisional engine rate matches primary render endpoint's native rate
         let engine_rate = devices
             .iter()
             .find(|d| Some(&d.id) == primary_endpoint.as_ref() && d.direction == "render")
             .map(|d| d.sample_rate)
             .unwrap_or(48_000);
+        self.plane
+            .target_engine_rate
+            .store(engine_rate, Ordering::Relaxed);
 
         let mut feeds: Vec<io::CaptureHandle> = Vec::new();
-        for (binding, endpoint, loopback, process) in &wanted {
+        let mut capture_warnings: Vec<String> = Vec::new();
+        for (binding, endpoint, loopback, process, target_pid) in &wanted {
             let label = endpoint
                 .as_ref()
                 .and_then(|e| labels.get(e).cloned())
-                .unwrap_or_else(|| "desktop-audio".to_string());
+                .unwrap_or_else(|| {
+                    if let Some(p) = target_pid {
+                        format!("app-pid-{p}")
+                    } else {
+                        "desktop-audio".to_string()
+                    }
+                });
             match io::start_capture(
                 binding.clone(),
                 label,
                 endpoint.clone(),
                 *loopback,
                 *process,
+                *target_pid,
                 engine_rate,
                 self.plane.clone(),
             ) {
                 Ok(feed) => feeds.push(feed),
                 Err(err) => {
-                    for f in feeds.iter_mut() {
-                        f.stop();
-                    }
-                    return Err(format!("cannot open input '{binding}': {err}"));
+                    // Don't kill the whole console if ONE secondary mic/app failed to open —
+                    // record a clear error while keeping all other healthy inputs live!
+                    eprintln!("[hkm-audio] capture '{binding}' failed to open: {err}");
+                    capture_warnings.push(format!("Input '{binding}': {err}"));
                 }
             }
+        }
+        if !wanted.is_empty() && feeds.is_empty() {
+            return Err(capture_warnings.join(" | "));
         }
 
         // ---- aux zone sinks ----
@@ -347,7 +533,7 @@ impl NativeEngine {
                 _ => continue,
             };
             if Some(sink) == primary_endpoint.as_deref() {
-                continue; // primary sink renders via the main graph
+                continue;
             }
             if let Some(dev) = devices.iter().find(|d| d.id == sink && d.direction == "render") {
                 if graph::is_virtual_cable_label(&dev.label) {
@@ -364,13 +550,9 @@ impl NativeEngine {
             match io::start_sink(Some(id.clone()), label) {
                 Ok(sink) => sinks.push(sink),
                 Err(err) => {
-                    for f in feeds.iter_mut() {
-                        f.stop();
-                    }
-                    for s in sinks.iter_mut() {
-                        s.stop();
-                    }
-                    return Err(format!("cannot open zone output: {err}"));
+                    // Non-fatal: keep main PA running even if a secondary aux speaker is offline
+                    eprintln!("[hkm-audio] aux zone sink '{id}' unavailable: {err}");
+                    capture_warnings.push(format!("Aux output unavailable: {err}"));
                 }
             }
         }
@@ -391,14 +573,14 @@ impl NativeEngine {
             }
         }
 
-        // ---- analysis rings + graph + primary ----
+        // ---- analysis rings + graph + primary render ----
         let (pre_prod, pre_cons) = rtrb::RingBuffer::new(control::ANALYSIS_FRAMES * 4);
         let (post_prod, post_cons) = rtrb::RingBuffer::new(control::ANALYSIS_FRAMES * 4);
-        let graph = graph::EngineGraph::with_analysis_rings(
+        let graph = Box::new(graph::EngineGraph::with_analysis_rings(
             self.plane.clone(),
             Some(pre_prod),
             Some(post_prod),
-        );
+        ));
         let config_generation = self.plane.config_generation.clone();
 
         let feed_workers: Vec<io::CaptureWorker> =
@@ -411,6 +593,7 @@ impl NativeEngine {
             primary_endpoint.clone(),
             exclusive,
             channels_hint,
+            labels,
             self.plane.clone(),
             graph,
             feed_workers,
@@ -431,43 +614,73 @@ impl NativeEngine {
             err
         })?;
 
-        // ---- analyzer + watchdog ----
+        if !capture_warnings.is_empty() {
+            let msg = capture_warnings.join(" | ");
+            self.plane.set_status(|st| st.last_error = Some(msg));
+        } else {
+            self.plane.set_status(|st| st.last_error = None);
+        }
+
+        // ---- per-session analyzer + watchdog (cleanly stopped & joined on shutdown!) ----
         let fs = primary.info.sample_rate;
         let analyzer = Arc::new(Mutex::new(Analyzer::new(fs)));
         let watchdog_analyzer = analyzer.clone();
         let watchdog_plane = self.plane.clone();
-        let watchdog_stop = self.watchdog_stop.clone();
+        let watchdog_stop = Arc::new(AtomicBool::new(false));
+        let watchdog_stop2 = watchdog_stop.clone();
         let mut pre_cons = pre_cons;
         let mut post_cons = post_cons;
-        let mut pre_buf: Vec<f32> = Vec::new();
-        let mut post_buf: Vec<f32> = Vec::new();
-        let _ = std::thread::Builder::new()
+        let mut pre_buf: Vec<f32> = Vec::with_capacity(control::ANALYSIS_FRAMES * 2);
+        let mut post_buf: Vec<f32> = Vec::with_capacity(control::ANALYSIS_FRAMES * 2);
+        let mut post_stereo_fresh: Vec<(f32, f32)> = Vec::with_capacity(control::ANALYSIS_FRAMES * 4);
+        let watchdog_join = std::thread::Builder::new()
             .name("hkm-watchdog".into())
+            .stack_size(2 * 1024 * 1024)
             .spawn(move || {
-                loop {
-                    if watchdog_stop.load(Ordering::Relaxed) {
-                        break;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    while !watchdog_stop2.load(Ordering::Relaxed) {
+                        // Sleep in 25 ms slices so shutdown joins in <= 25 ms instead of 200 ms!
+                        for _ in 0..8 {
+                            if watchdog_stop2.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        analyzer::drain_ring(&mut pre_cons, &mut pre_buf, control::ANALYSIS_FRAMES);
+                        analyzer::drain_ring_with_stereo(
+                            &mut post_cons,
+                            &mut post_buf,
+                            &mut post_stereo_fresh,
+                            control::ANALYSIS_FRAMES,
+                        );
+                        let cfg = watchdog_plane.load_config();
+                        let label = cfg
+                            .channels
+                            .iter()
+                            .find(|c| {
+                                c.hardware_input_id
+                                    .as_deref()
+                                    .map(|b| !b.is_empty())
+                                    .unwrap_or(false)
+                            })
+                            .and_then(|c| c.hardware_input_id.clone());
+                        let live_fs = dsp::nominal_fs() as u32;
+                        let mut guard = watchdog_analyzer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.feed_post_stereo(&post_stereo_fresh, live_fs);
+                        guard.tick(
+                            &watchdog_plane,
+                            &cfg,
+                            live_fs,
+                            &pre_buf,
+                            &post_buf,
+                            label.as_deref(),
+                        );
                     }
-                    std::thread::sleep(Duration::from_millis(200));
-                    analyzer::drain_ring(&mut pre_cons, &mut pre_buf, control::ANALYSIS_FRAMES);
-                    analyzer::drain_ring(&mut post_cons, &mut post_buf, control::ANALYSIS_FRAMES);
-                    let cfg = watchdog_plane.load_config();
-                    let label = cfg
-                        .channels
-                        .iter()
-                        .find(|c| {
-                            c.hardware_input_id
-                                .as_deref()
-                                .map(|b| !b.is_empty())
-                                .unwrap_or(false)
-                        })
-                        .and_then(|c| c.hardware_input_id.clone());
-                    watchdog_analyzer
-                        .lock()
-                        .unwrap()
-                        .tick(&watchdog_plane, &cfg, fs, &pre_buf, &post_buf, label.as_deref());
-                }
-            });
+                }));
+            })
+            .ok();
 
         Ok(RunningEngine {
             primary,
@@ -475,38 +688,39 @@ impl NativeEngine {
             sinks,
             stream_sink,
             analyzer,
+            watchdog_stop,
+            watchdog_join,
             capture_sig: Self::capture_signature(cfg),
             route_sig: Self::route_signature(cfg),
         })
     }
 
     // -----------------------------------------------------------------
-    // Telemetry / meters
+    // Telemetry / meters (poison-safe & NEVER blocks on output swaps!)
     // -----------------------------------------------------------------
 
     pub fn fast_meters(&self) -> FastMeters {
-        let inner = self.inner.lock().unwrap();
+        let is_running = self.plane.running.load(Ordering::Acquire);
         let m = &self.plane.meters;
         let f = |v: &std::sync::atomic::AtomicU32| f32::from_bits(v.load(Ordering::Relaxed));
-        let strip_count = if let Some(r) = inner.as_ref() {
-            r.analyzer
-                .lock()
-                .unwrap()
-                .telemetry()
-                .captured_channels
-        } else {
-            0
-        };
+        let strip_count = (m.strips.count.load(Ordering::Relaxed) as usize).min(control::MAX_STRIPS);
         let mut channel_rms = Vec::with_capacity(strip_count);
         let mut channel_peak = Vec::with_capacity(strip_count);
         let mut channel_gr = Vec::with_capacity(strip_count);
-        for i in 0..strip_count.min(control::MAX_STRIPS) {
+        for i in 0..strip_count {
             channel_rms.push(m.strips.read_rms(i));
             channel_peak.push(m.strips.read_peak(i));
             channel_gr.push(f(&m.strips.comp_gr_db[i]));
         }
         let mut rails = HashMap::new();
-        let zone_ids = self.plane.meters.rails.zone_ids.lock().unwrap().clone();
+        let zone_ids = self
+            .plane
+            .meters
+            .rails
+            .zone_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         for (i, zid) in zone_ids.iter().enumerate().take(control::MAX_RAILS) {
             rails.insert(
                 zid.clone(),
@@ -519,8 +733,12 @@ impl NativeEngine {
             );
         }
         FastMeters {
-            is_running: inner.is_some(),
-            sample_rate: inner.as_ref().map(|r| r.primary.info.sample_rate).unwrap_or(48_000),
+            is_running,
+            sample_rate: if is_running {
+                dsp::nominal_fs() as u32
+            } else {
+                48_000
+            },
             pre_rms_db: f(&m.pre_rms_db),
             post_rms_db: f(&m.post_rms_db),
             post_l_rms_db: f(&m.post_l_rms_db),
@@ -537,39 +755,44 @@ impl NativeEngine {
             rail_telemetry: rails,
             underruns: m.underruns.load(Ordering::Relaxed),
             overruns: m.overruns.load(Ordering::Relaxed),
+            callback_stats: self.plane.diagnostics.snapshot(),
         }
     }
 
     pub fn telemetry(&self) -> analyzer::SignalTelemetry {
-        let inner = self.inner.lock().unwrap();
-        match inner.as_ref() {
-            Some(r) => r.analyzer.lock().unwrap().telemetry(),
+        let opt = self
+            .active_analyzer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match opt {
+            Some(a) => a.lock().unwrap_or_else(|e| e.into_inner()).telemetry(),
             None => analyzer::SignalTelemetry::default(),
         }
     }
 
     pub fn spectrum(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let inner = self.inner.lock().unwrap();
-        match inner.as_ref() {
-            Some(r) => r.analyzer.lock().unwrap().spectrum(),
-            None => (
-                Vec::new(),
-                vec![-96.0; 2048],
-                vec![-96.0; 2048],
-            ),
+        let opt = self
+            .active_analyzer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match opt {
+            Some(a) => a.lock().unwrap_or_else(|e| e.into_inner()).spectrum(),
+            None => (Vec::new(), vec![-96.0; 2048], vec![-96.0; 2048]),
         }
     }
 
     pub fn status(&self) -> EngineStatus {
-        let inner = self.inner.lock().unwrap();
-        match inner.as_ref() {
-            Some(r) => {
-                let mut s = self.make_status(r);
-                s.running = true;
-                s
-            }
-            None => self.plane.get_status(),
-        }
+        // Read live status WITHOUT blocking on `self.inner` so an in-progress
+        // output swap never stalls UI status polling!
+        let mut s = self.plane.get_status();
+        s.running = self.plane.running.load(Ordering::Acquire);
+        s.underruns = self.plane.meters.underruns.load(Ordering::Relaxed);
+        s.overruns = self.plane.meters.overruns.load(Ordering::Relaxed);
+        s.recoveries = self.plane.recovery_count.load(Ordering::Relaxed);
+        s.callback_stats = self.plane.diagnostics.snapshot();
+        s
     }
 }
 

@@ -42,8 +42,12 @@ function copyStandaloneAssets() {
 
   if (existsSync(NEXT_STATIC_SRC)) {
     mkdirSync(join(STANDALONE_DIR, '.next'), { recursive: true });
+    // Wipe old static chunks first so stale bundles from prior builds NEVER linger!
+    if (existsSync(NEXT_STATIC_DEST)) {
+      rmSync(NEXT_STATIC_DEST, { recursive: true, force: true });
+    }
     cpSync(NEXT_STATIC_SRC, NEXT_STATIC_DEST, { recursive: true, force: true });
-    console.log('[desktop] copied .next/static -> .next/standalone/.next/static');
+    console.log('[desktop] cleanly copied .next/static -> .next/standalone/.next/static');
   }
 
   if (existsSync(PUBLIC_SRC)) {

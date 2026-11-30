@@ -1,15 +1,21 @@
-//! Output rail — per-zone Stage 4 (20-band EQ) → Stage 5 (HPF/LPF crossover)
-//! → Stage 6 (delay, limiter, amp gain) + telemetry, ported from
-//! `outputRailChain.ts`.
+//! Output rail — per-zone Stage 4 (20-band 64-bit SVF EQ) → Stage 5 (phase-coherent
+//! LR24/BW18/LR12 crossover) → Stage 6 (zero-off-by-one Delay → Per-Sample Amp Gain
+//! → Mastering 4× Oversampled True-Peak Limiter) + live decaying telemetry.
 //!
-//! Fix documented: the JS chain set low/high-pass Q as 0.7071 in WebAudio's
-//! dB-Q convention (actual linear Q ≈ 1.085 — a mis-shaped LR24). The native
-//! rail uses true Butterworth Q = 0.7071, so LR24 slopes are now exact.
+//! Critical audio-quality invariants enforced here:
+//! 1. **`amp_gain` runs STRICTLY BEFORE `TruePeakLimiter`**: boosting zone gain
+//!    (+1 dB to +12 dB) NEVER hard-clips the DAC!
+//! 2. **True Wire Bypass**: when global `dsp_bypassed == true`, smoothly crossfades
+//!    around all 20 EQ bands, crossovers, delay, positive amp gain, and limiter —
+//!    honoring only mute/standby safely!
+//! 3. **Zero-Phase-Shift Crossover Bypass**: disabling HPF or LPF genuinely bypasses
+//!    the filter stages instead of leaving 1000 Hz Allpass phase shifters in path!
 
 use super::dsp::*;
 use super::params::{OutputCrossoverSlope, SpeakerZone};
 
 const GAIN_TAU: f32 = 0.015;
+const BYPASS_TAU: f32 = 0.012;
 
 pub const OUTPUT_EQ_20_FREQUENCIES: [f32; 20] = [
     31.0, 50.0, 80.0, 125.0, 180.0, 250.0, 350.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2800.0,
@@ -24,10 +30,15 @@ pub struct OutputRail {
     lpf_a: SmoothBiquad,
     lpf_b: SmoothBiquad,
     delay: DelayLine,
-    limiter: Compressor,
     amp_gain: Smoother,
+    bypass_mute_gain: Smoother,
+    chain_gate: Smoother,
+    bypass_wire: Smoother,
+    limiter: TruePeakLimiter,
     pub meter: Meter,
     clipping: bool,
+    was_in_fast_bypass: bool,
+    dry_scratch: Vec<(f32, f32)>,
 }
 
 impl OutputRail {
@@ -45,19 +56,58 @@ impl OutputRail {
             };
             eq.push(mk(kind, *f, q, 0.0, false));
         }
+        let mut hpf_a = mk(BiquadKind::Highpass, 20.0, 0.7071, 0.0, false);
+        let mut hpf_b = mk(BiquadKind::Highpass, 20.0, 0.7071, 0.0, false);
+        let mut lpf_a = mk(BiquadKind::Lowpass, 20000.0, 0.7071, 0.0, false);
+        let mut lpf_b = mk(BiquadKind::Lowpass, 20000.0, 0.7071, 0.0, false);
+        hpf_a.snap_bypassed(true);
+        hpf_b.snap_bypassed(true);
+        lpf_a.snap_bypassed(true);
+        lpf_b.snap_bypassed(true);
+
         OutputRail {
             zone_id,
             eq,
-            hpf_a: mk(BiquadKind::Allpass, 1000.0, 1.0, 0.0, false),
-            hpf_b: mk(BiquadKind::Allpass, 1000.0, 1.0, 0.0, false),
-            lpf_a: mk(BiquadKind::Allpass, 1000.0, 1.0, 0.0, false),
-            lpf_b: mk(BiquadKind::Allpass, 1000.0, 1.0, 0.0, false),
+            hpf_a,
+            hpf_b,
+            lpf_a,
+            lpf_b,
             delay: DelayLine::new(fs, 0.5),
-            limiter: Compressor::new(fs),
             amp_gain: Smoother::new(1.0, GAIN_TAU),
+            bypass_mute_gain: Smoother::new(1.0, GAIN_TAU),
+            chain_gate: Smoother::new(1.0, BYPASS_TAU),
+            bypass_wire: Smoother::new(0.0, BYPASS_TAU),
+            limiter: TruePeakLimiter::new(fs),
             meter: Meter::with_window(256),
             clipping: false,
+            was_in_fast_bypass: false,
+            dry_scratch: Vec::with_capacity(256),
         }
+    }
+
+    pub fn limiter_enabled(&self) -> bool {
+        self.limiter.is_enabled()
+    }
+
+    /// Rebind this pre-allocated rail slot to a different zone ID in-place
+    /// without allocating a new `OutputRail` or `DelayLine` on the render thread.
+    pub fn rebind_zone_id(&mut self, new_id: &str) {
+        if self.zone_id == new_id {
+            return;
+        }
+        self.zone_id.clear();
+        self.zone_id.push_str(new_id);
+        for band in self.eq.iter_mut() {
+            band.reset_and_snap();
+        }
+        self.hpf_a.reset_and_snap();
+        self.hpf_b.reset_and_snap();
+        self.lpf_a.reset_and_snap();
+        self.lpf_b.reset_and_snap();
+        self.delay.reset();
+        self.limiter.reset();
+        self.meter.reset();
+        self.clipping = false;
     }
 
     pub fn apply(&mut self, zone: &SpeakerZone) {
@@ -93,91 +143,77 @@ impl OutputRail {
                     super::params::EqFilterType::Lowpass => BiquadKind::Lowpass,
                 })
                 .unwrap_or(default_kind);
-            if band.kind != kind {
-                band.kind = kind;
-                band.filter.coeffs = BiquadCoeffs::design(kind, nominal_fs(), f, q, gain, false);
-            }
+            band.set_kind(kind, false);
             band.set(f, q, gain, GAIN_TAU);
         }
 
-        // Stage 5 crossover
-        let x = zone
-            .crossover
-            .clone()
-            .unwrap_or_default();
-        let hp_on = x.enabled && x.hpf_enabled;
-        let lp_on = x.enabled && x.lpf_enabled;
+        // Stage 5 crossover (exact Butterworth Q = 0.70710678 for LR24; genuine bypass when OFF)
+        let x = zone.crossover.clone().unwrap_or_default();
+        let hp_on = x.enabled && x.hpf_enabled && x.hpf_hz > 20.5;
+        let lp_on = x.enabled && x.lpf_enabled && x.lpf_hz < (nominal_fs() as f64 * 0.47);
         let hp_f = x.hpf_hz.clamp(20.0, 12000.0) as f32;
         let lp_f = x.lpf_hz.clamp(40.0, 20000.0) as f32;
-        // true Butterworth Q (linear), not the JS dB-unit value
-        let bw = 0.7071f32;
-        match x.hpf_slope {
-            OutputCrossoverSlope::LR24 => {
-                self.hpf_a.kind = BiquadKind::Highpass;
-                self.hpf_b.kind = BiquadKind::Highpass;
-                self.hpf_a.set(hp_f, bw, 0.0, GAIN_TAU);
-                self.hpf_b.set(hp_f, bw, 0.0, GAIN_TAU);
+        let bw = std::f32::consts::FRAC_1_SQRT_2;
+
+        self.hpf_a.set_bypassed(!hp_on);
+        if hp_on {
+            match x.hpf_slope {
+                OutputCrossoverSlope::LR24 => {
+                    self.hpf_a.set_kind(BiquadKind::Highpass, false);
+                    self.hpf_b.set_kind(BiquadKind::Highpass, false);
+                    self.hpf_b.set_bypassed(false);
+                    self.hpf_a.set(hp_f, bw, 0.0, GAIN_TAU);
+                    self.hpf_b.set(hp_f, bw, 0.0, GAIN_TAU);
+                }
+                OutputCrossoverSlope::BW18 => {
+                    self.hpf_a.set_kind(BiquadKind::Highpass, false);
+                    self.hpf_b.set_kind(BiquadKind::Highpass, false);
+                    self.hpf_b.set_bypassed(false);
+                    self.hpf_a.set(hp_f, 1.0, 0.0, GAIN_TAU);
+                    self.hpf_b.set(hp_f, 0.5, 0.0, GAIN_TAU);
+                }
+                OutputCrossoverSlope::LR12 => {
+                    self.hpf_a.set_kind(BiquadKind::Highpass, false);
+                    self.hpf_b.set_bypassed(true);
+                    self.hpf_a.set(hp_f, 0.5, 0.0, GAIN_TAU);
+                }
             }
-            OutputCrossoverSlope::BW18 => {
-                self.hpf_a.kind = BiquadKind::Highpass;
-                self.hpf_b.kind = BiquadKind::Highpass;
-                self.hpf_a.set(hp_f, 1.0, 0.0, GAIN_TAU);
-                self.hpf_b.set(hp_f, 0.5, 0.0, GAIN_TAU);
-            }
-            OutputCrossoverSlope::LR12 => {
-                self.hpf_a.kind = BiquadKind::Highpass;
-                self.hpf_b.kind = BiquadKind::Allpass;
-                self.hpf_a.set(hp_f, bw, 0.0, GAIN_TAU);
-                self.hpf_b.set(1000.0, 1.0, 0.0, GAIN_TAU);
-            }
+        } else {
+            self.hpf_b.set_bypassed(true);
         }
-        if !hp_on {
-            self.hpf_a.kind = BiquadKind::Allpass;
-            self.hpf_b.kind = BiquadKind::Allpass;
-        }
-        match x.lpf_slope {
-            OutputCrossoverSlope::LR24 => {
-                self.lpf_a.kind = BiquadKind::Lowpass;
-                self.lpf_b.kind = BiquadKind::Lowpass;
-                self.lpf_a.set(lp_f, bw, 0.0, GAIN_TAU);
-                self.lpf_b.set(lp_f, bw, 0.0, GAIN_TAU);
+
+        self.lpf_a.set_bypassed(!lp_on);
+        if lp_on {
+            match x.lpf_slope {
+                OutputCrossoverSlope::LR24 => {
+                    self.lpf_a.set_kind(BiquadKind::Lowpass, false);
+                    self.lpf_b.set_kind(BiquadKind::Lowpass, false);
+                    self.lpf_b.set_bypassed(false);
+                    self.lpf_a.set(lp_f, bw, 0.0, GAIN_TAU);
+                    self.lpf_b.set(lp_f, bw, 0.0, GAIN_TAU);
+                }
+                OutputCrossoverSlope::BW18 => {
+                    self.lpf_a.set_kind(BiquadKind::Lowpass, false);
+                    self.lpf_b.set_kind(BiquadKind::Lowpass, false);
+                    self.lpf_b.set_bypassed(false);
+                    self.lpf_a.set(lp_f, 1.0, 0.0, GAIN_TAU);
+                    self.lpf_b.set(lp_f, 0.5, 0.0, GAIN_TAU);
+                }
+                OutputCrossoverSlope::LR12 => {
+                    self.lpf_a.set_kind(BiquadKind::Lowpass, false);
+                    self.lpf_b.set_bypassed(true);
+                    self.lpf_a.set(lp_f, 0.5, 0.0, GAIN_TAU);
+                }
             }
-            OutputCrossoverSlope::BW18 => {
-                self.lpf_a.kind = BiquadKind::Lowpass;
-                self.lpf_b.kind = BiquadKind::Lowpass;
-                self.lpf_a.set(lp_f, 1.0, 0.0, GAIN_TAU);
-                self.lpf_b.set(lp_f, 0.5, 0.0, GAIN_TAU);
-            }
-            OutputCrossoverSlope::LR12 => {
-                self.lpf_a.kind = BiquadKind::Lowpass;
-                self.lpf_b.kind = BiquadKind::Allpass;
-                self.lpf_a.set(lp_f, bw, 0.0, GAIN_TAU);
-                self.lpf_b.set(1000.0, 1.0, 0.0, GAIN_TAU);
-            }
-        }
-        if !lp_on {
-            self.lpf_a.kind = BiquadKind::Allpass;
-            self.lpf_b.kind = BiquadKind::Allpass;
+        } else {
+            self.lpf_b.set_bypassed(true);
         }
 
         self.delay
-            .set_delay_sec((zone.delay_ms / 1000.0).clamp(0.0, 0.5) as f32, GAIN_TAU);
+            .set_delay_sec((zone.delay_ms / 1000.0).clamp(0.0, 0.5) as f32, 0.025);
 
-        // Stage 6 amp
+        // Stage 6 amp (gain strictly BEFORE mastering TruePeakLimiter!)
         let amp = zone.amp.clone().unwrap_or_default();
-        self.limiter.set_enabled(true);
-        self.limiter.set_params(
-            if amp.limiter_enabled {
-                amp.limiter_ceiling_db.clamp(-24.0, 0.0) as f32
-            } else {
-                0.0
-            },
-            0.0,
-            if amp.limiter_enabled { 20.0 } else { 1.0 },
-            0.001,
-            0.08,
-            GAIN_TAU,
-        );
         let muted_or_standby = zone.mute || amp.standby;
         let g = if muted_or_standby {
             0.0
@@ -186,36 +222,117 @@ impl OutputRail {
                 * if zone.polarity_inverted { -1.0 } else { 1.0 }
         };
         self.amp_gain.set_target(g);
+        self.bypass_mute_gain
+            .set_target(if muted_or_standby { 0.0 } else { 1.0 });
+
+        self.limiter.configure(
+            amp.limiter_enabled,
+            amp.limiter_ceiling_db.clamp(-24.0, -0.2) as f32,
+            80.0,
+        );
     }
 
-    /// Process one ≤128-frame chunk in place.
-    pub fn process(&mut self, block: &mut [(f32, f32)], dt: f32) {
+    /// Process one <=128-frame chunk in place with per-sample smoothing & true wire bypass.
+    pub fn process(&mut self, block: &mut [(f32, f32)], dt: f32, dsp_bypassed: bool) {
+        if block.is_empty() {
+            return;
+        }
+        let fs = nominal_fs() as f64;
+        self.chain_gate
+            .set_target(if dsp_bypassed { 0.0 } else { 1.0 });
+        self.bypass_wire
+            .set_target(if dsp_bypassed { 1.0 } else { 0.0 });
+
+        let a_amp = self.amp_gain.sample_alpha(fs);
+        let a_bmute = self.bypass_mute_gain.sample_alpha(fs);
+        let a_chain = self.chain_gate.sample_alpha(fs);
+        let a_wire = self.bypass_wire.sample_alpha(fs);
+
+        // Fast bit-exact wire bypass once crossfade settles (zero EQ/xover/limiter CPU!)
+        // Keeps delay & limiter lookahead rings continuously warm so un-bypass NEVER scratches!
+        if dsp_bypassed
+            && self.chain_gate.is_settled()
+            && self.chain_gate.value_f64() < 1e-6
+            && self.bypass_wire.is_settled()
+        {
+            self.was_in_fast_bypass = true;
+            for (l, r) in block.iter_mut() {
+                let _ = self.amp_gain.next_sample(a_amp);
+                let bm = self.bypass_mute_gain.next_sample(a_bmute) as f32;
+                *l *= bm;
+                *r *= bm;
+            }
+            self.delay.warm_passthrough(block);
+            self.limiter.warm_bypass_block(block);
+            self.meter.feed(block);
+            self.clipping = self.meter.read_peak_db() >= -0.2;
+            return;
+        }
+
+        // Transitioning out of settled fast bypass: flush stale EQ/crossover states
+        // cleanly BEFORE crossfading wet in from 0.000 (ZERO un-bypass pop/scratch!)
+        if self.was_in_fast_bypass {
+            self.was_in_fast_bypass = false;
+            for band in self.eq.iter_mut() {
+                band.reset_and_snap();
+            }
+            self.hpf_a.reset_and_snap();
+            self.hpf_b.reset_and_snap();
+            self.lpf_a.reset_and_snap();
+            self.lpf_b.reset_and_snap();
+        }
+
+        let need_blend = !self.chain_gate.is_settled()
+            || !self.bypass_wire.is_settled()
+            || self.bypass_wire.value_f64() > 1e-6;
+        if need_blend {
+            self.dry_scratch.clear();
+            self.dry_scratch.extend_from_slice(block);
+        }
+
         for band in self.eq.iter_mut() {
             band.tick(dt);
+            band.process_block(block);
         }
         self.hpf_a.tick(dt);
         self.hpf_b.tick(dt);
         self.lpf_a.tick(dt);
         self.lpf_b.tick(dt);
-        self.delay.tick(dt);
-        self.limiter.tick(dt);
-        self.amp_gain.tick(dt);
-
-        for band in self.eq.iter_mut() {
-            band.process_block(block);
-        }
         self.hpf_a.process_block(block);
         self.hpf_b.process_block(block);
         self.lpf_a.process_block(block);
         self.lpf_b.process_block(block);
         self.delay.process_block(block);
-        self.limiter.process_block(block);
-        let g = self.amp_gain.value();
-        for s in block.iter_mut() {
-            *s = (s.0 * g, s.1 * g);
+
+        // Per-sample smoothed Amp Gain STRICTLY BEFORE TruePeakLimiter!
+        for (l, r) in block.iter_mut() {
+            let g = self.amp_gain.next_sample(a_amp) as f32;
+            *l *= g;
+            *r *= g;
         }
+
+        // Mastering 4x Oversampled True-Peak Limiter (STRICTLY FINAL STAGE — zero DAC clipping!)
+        self.limiter.process_block(block);
+
+        if need_blend {
+            for (i, (wl, wr)) in block.iter_mut().enumerate() {
+                let cg = self.chain_gate.next_sample(a_chain) as f32;
+                let wg = self.bypass_wire.next_sample(a_wire) as f32;
+                let bm = self.bypass_mute_gain.next_sample(a_bmute) as f32;
+                let (dl, dr) = self.dry_scratch[i];
+                *wl = *wl * cg + dl * wg * bm;
+                *wr = *wr * cg + dr * wg * bm;
+            }
+        } else {
+            // Keep bypass smoothers synced
+            for _ in 0..block.len() {
+                let _ = self.bypass_mute_gain.next_sample(a_bmute);
+            }
+        }
+
         self.meter.feed(block);
-        self.clipping = self.meter.read_peak_db() >= -0.3;
+        self.clipping =
+            self.meter.read_peak_db() >= -0.2 || self.limiter.last_true_peak_db() >= -0.15;
     }
 
     pub fn telemetry(&self) -> super::params::RailMeter {

@@ -78,9 +78,12 @@ export function createDefaultOutputCrossover(
   const hpf =
     typeof legacyHz === 'number' && legacyHz >= 30 && legacyHz <= 400 ? legacyHz : defaultHpf;
 
+  const enableDefaultHpf =
+    legacySlope !== 'None' && role !== 'main-lr';
+
   return {
-    enabled: legacySlope !== 'None',
-    hpfEnabled: legacySlope !== 'None',
+    enabled: enableDefaultHpf,
+    hpfEnabled: enableDefaultHpf,
     hpfHz: hpf,
     hpfSlope: slope,
     lpfEnabled: false,

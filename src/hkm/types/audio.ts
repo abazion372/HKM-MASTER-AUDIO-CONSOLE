@@ -149,6 +149,8 @@ export interface InputChannel {
   pan: number;
   noiseFloorDb: number;
   gateThresholdDb: number;
+  /** Explicit per-channel compressor engage switch (OFF by default so clean inputs are never squashed). */
+  compEnabled?: boolean;
   compThresholdDb: number;
   compRatio: number;
   eqLowDb: number;
@@ -275,6 +277,35 @@ export interface OutputQualityGateConfig {
   autoProtectOnClip: boolean;
 }
 
+export type ClarityProfileId =
+  | 'reference-pure'
+  | 'studio-clarity'
+  | 'pc-speaker-pro'
+  | 'broadcast-voice'
+  | 'live-worship'
+  | 'custom';
+
+export interface ClarityConfig {
+  enabled: boolean;
+  profile: ClarityProfileId;
+  /** 0..100 — 4-Band Adaptive Dynamic EQ (De-Mud, De-Box, De-Harsh, Ratio De-Esser) */
+  deMudPct: number;
+  /** 0..100 — Band-limited (>240 Hz) micro-transient attack focus & room tightener */
+  focusPct: number;
+  /** 0..100 — 2× oversampled even-harmonic Air & Silk exciter (>4.2 kHz) */
+  airSilkPct: number;
+  /** 0..100 — 2× oversampled psychoacoustic upper-bass enricher (35–92 Hz -> 85–210 Hz) */
+  deepBassPct: number;
+  /** 0..100 — Phase-coherent 3-band LR24 parallel mastering glue with auto-makeup */
+  gluePct: number;
+  /** 0..100 — Elliptical mono-bass (<115 Hz) + correlation-guarded M/S stereo space (>650 Hz) */
+  spacePct: number;
+  /** Gentle 48 Hz excursion guard preventing PC/laptop speaker cone breakup */
+  smallSpeakerGuard: boolean;
+  /** Window-gated K-weighted loudness match so Active DSP A/Bs cleanly against Bypass */
+  autoLoudnessMatch: boolean;
+}
+
 export interface DspConfig {
   bypassed: boolean;
   inputTrimDb: number;
@@ -315,6 +346,7 @@ export interface DspConfig {
   graphicEq31?: GraphicEq31Config;
   crossover?: ActiveCrossoverConfig;
   cleanStandby?: CleanStandbyConfig;
+  clarity?: ClarityConfig;
 }
 
 export interface BroadcastDspConfig {

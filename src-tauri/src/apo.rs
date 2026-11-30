@@ -151,6 +151,7 @@ pub fn set_apo_dry_suppression(enabled: bool, endpoint_id: Option<String>) -> bo
     true
 }
 
+#[allow(dead_code)]
 pub fn set_raw_output_active(active: bool) {
     apo_state().raw_output_active.store(active, Ordering::Relaxed);
 }

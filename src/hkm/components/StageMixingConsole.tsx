@@ -790,15 +790,15 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                     <div className="w-10 h-px bg-[#1E2A3A]" />
                     <RotaryKnob
                       label="HPF"
-                      value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 80}
+                      value={Number.isFinite(activeChannel.hpfHz) ? activeChannel.hpfHz : 20}
                       min={20}
                       max={300}
                       step={5}
-                      defaultValue={80}
-                      unit="Hz"
+                      defaultValue={20}
                       size={44}
                       accent="amber"
                       disabled={locked}
+                      formatValue={(v) => (v <= 21 ? 'OFF' : `${Math.round(v)} Hz`)}
                       onChange={(next) => onUpdateChannel(activeChannel.id, { hpfHz: next })}
                     />
                     <div className="w-10 h-px bg-[#1E2A3A]" />
@@ -920,25 +920,51 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                       onChange={(next) => onUpdateChannel(activeChannel.id, { eqMidFreqHz: next })}
                     />
                     <div className="w-10 h-px bg-[#23223A]" />
-                    <RotaryKnob
-                      label="COMP"
-                      value={
-                        Number.isFinite(activeChannel.compThresholdDb)
-                          ? activeChannel.compThresholdDb
-                          : -18
-                      }
-                      min={-48}
-                      max={0}
-                      step={1}
-                      defaultValue={-18}
-                      unit="dB"
-                      size={44}
-                      accent="fuchsia"
-                      disabled={locked}
-                      onChange={(next) =>
-                        onUpdateChannel(activeChannel.id, { compThresholdDb: next })
-                      }
-                    />
+                    <div className="flex flex-col items-center gap-0.5">
+                      <RotaryKnob
+                        label="COMP"
+                        value={
+                          Number.isFinite(activeChannel.compThresholdDb)
+                            ? activeChannel.compThresholdDb
+                            : -18
+                        }
+                        min={-48}
+                        max={0}
+                        step={1}
+                        defaultValue={-18}
+                        unit="dB"
+                        size={40}
+                        accent="fuchsia"
+                        disabled={locked || !activeChannel.compEnabled}
+                        onChange={(next) =>
+                          onUpdateChannel(activeChannel.id, {
+                            compEnabled: true,
+                            compThresholdDb: next,
+                          })
+                        }
+                      />
+                      <button
+                        type="button"
+                        disabled={locked}
+                        onClick={() =>
+                          onUpdateChannel(activeChannel.id, {
+                            compEnabled: !activeChannel.compEnabled,
+                          })
+                        }
+                        title={
+                          activeChannel.compEnabled
+                            ? 'Channel strip RMS+Peak compressor active (with auto-makeup). Click to bypass.'
+                            : 'Channel strip compressor bypassed (clean unity). Click to engage.'
+                        }
+                        className={`px-1.5 py-0.5 rounded font-mono text-[7.5px] font-black uppercase tracking-wider border cursor-pointer disabled:opacity-40 transition-colors ${
+                          activeChannel.compEnabled
+                            ? 'bg-fuchsia-600/35 border-fuchsia-400 text-fuchsia-100 shadow-[0_0_8px_rgba(232,121,249,0.35)]'
+                            : 'bg-[#090C14] border-slate-700 text-slate-400 hover:border-slate-500'
+                        }`}
+                      >
+                        {activeChannel.compEnabled ? 'COMP ON' : 'COMP OFF'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

@@ -419,12 +419,11 @@ mod windows_impl {
     use super::*;
 
     use windows::core::{GUID, Interface, PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{BOOL, CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE, AUDCLNT_SHAREMODE_EXCLUSIVE,
         AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IConnector,
+        DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
         IDeviceTopology, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IPart,
         MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
         WAVE_FORMAT_PCM, eConsole, eRender,
@@ -435,7 +434,7 @@ mod windows_impl {
         CLSCTX, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
 
     const WAVE_FORMAT_EXTENSIBLE: u32 = 0xFFFE;
 

@@ -1,23 +1,24 @@
-//! Master DSP chain — the full Stage 2/3 signal path ported from
-//! `masterDspGraph.ts`:
+//! Master DSP chain — Stage 2/3 64-bit studio signal path:
 //!
-//! bus → inputGain(trim×polarity) → [pre meter] → chainGate → subSonic →
-//! humNotch×3 → AGC → Gate → Standby → DeEsser → HPF → 8×PEQ → LPF →
-//! autoRumble → autoMud → surgical×4 → Comp → makeup → Limiter → Delay →
-//! Width → GEQ31 → 3-way LR24 crossover → masterOut → SafetyLimiter → [post]
-//! plus a true-bypass wire (chainGate 0 / bypassWire 1, τ 10 ms).
-//!
-//! Analyzer-driven nodes (AGC/gate/standby/de-esser/rumble/mud/notches) get
-//! their targets from the watchdog thread through `AdaptiveTargets`; the
-//! chain smooths them with the exact τ constants the JS analyzer used.
+//!   bus ─▶ inputGain (per-sample smoothed) ─▶ [pre meter] ─▶ subsonic DC blocker
+//!       ─▶ optional 50/60 Hz true notches ─▶ AGC / Gate / Standby (per-sample)
+//!       ─▶ Dynamic De-Esser ─▶ Master HPF ─▶ 8× 64-bit SVF PEQ ─▶ Master LPF
+//!       ─▶ Auto-Rumble / Auto-Mud / 4× Surgical Notches
+//!       ─▶ 64-bit Soft-Knee Bus Comp (80 Hz SC HPF) ─▶ Makeup (per-sample)
+//!       ─▶ Zero-Off-By-One Delay ─▶ Stereo Width (per-sample)
+//!       ─▶ 31-Band Graphic EQ ─▶ Optional 3-Way LR24 Crossover
+//!       ─▶ Master Output Gain (per-sample)
+//!       ─▶ Mastering 4× True-Peak Limiter (deferred to OutputRail when active
+//!          so we NEVER double- or triple-limit!)
+//!       ─▶ Smooth 10 ms True Wire Bypass crossfade ─▶ [post meters]
 
+use super::clarity::ClarityKitchen;
 use super::dsp::*;
 use super::params::{DspConfig, EqFilterType};
 
 const GAIN_TAU: f32 = 0.015;
-const BYPASS_TAU: f32 = 0.01;
-const COMP_TAU: f32 = 0.02;
-const LIM_TAU: f32 = 0.01;
+const BYPASS_TAU: f32 = 0.012;
+const COMP_TAU: f32 = 0.020;
 
 pub const ISO_31_FREQUENCIES: [f32; 31] = [
     20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0,
@@ -36,7 +37,7 @@ pub struct AdaptiveTargets {
     pub mud_cut_db: f32,
     pub notch_freq_hz: [f32; 4],
     pub notch_cut_db: [f32; 4],
-    /// Quality-gate master attenuation (dB, ≤ 0).
+    /// Quality-gate master attenuation (dB, <= 0).
     pub quality_attenuation_db: f32,
 }
 
@@ -58,6 +59,8 @@ impl Default for AdaptiveTargets {
 
 pub struct MasterChain {
     // head
+    bypassed: bool,
+    was_in_fast_bypass: bool,
     input_gain: Smoother,
     chain_gate: Smoother,
     bypass_wire: Smoother,
@@ -76,20 +79,22 @@ pub struct MasterChain {
     auto_rumble: SmoothBiquad,
     auto_mud: SmoothBiquad,
     surgical: Vec<SmoothBiquad>,
+    // HKM Clarity Kitchen (64-bit studio & broadcast enhancer)
+    clarity: ClarityKitchen,
     // dynamics
     comp: Compressor,
     makeup: Smoother,
-    limiter: Compressor,
     master_delay: DelayLine,
     width: WidthMatrix,
     // graphic EQ insert
     eq31: Vec<SmoothBiquad>,
     eq31_active: bool,
-    // 3-way crossover
+    // 3-way crossover (phase-coherent LR24 with all-pass alignment on sub!)
     xover_sub_hpf: SmoothBiquad,
     xover_super_bass: SmoothBiquad,
     xover_sub_lp1: SmoothBiquad,
     xover_sub_lp2: SmoothBiquad,
+    xover_sub_ap: SmoothBiquad,
     xover_sub_delay: DelayLine,
     xover_sub_gain: Smoother,
     xover_mid_hp1: SmoothBiquad,
@@ -107,13 +112,13 @@ pub struct MasterChain {
     // tail
     master_out: Smoother,
     base_master_gain: f32,
-    safety: Compressor,
+    limiter: TruePeakLimiter,
     // meters
     pub pre_meter: Meter,
     pub post_meter: Meter,
     pub post_l_meter: Meter,
     pub post_r_meter: Meter,
-    // scratch
+    // pre-allocated scratch buffers (zero heap allocs in process())
     wet: Vec<(f32, f32)>,
     sub_out: Vec<(f32, f32)>,
     mid_out: Vec<(f32, f32)>,
@@ -124,11 +129,24 @@ impl MasterChain {
     pub fn new() -> Self {
         let fs = nominal_fs();
         let mk = |kind, f, q, g, q_db| SmoothBiquad::new(kind, fs, f, q, g, q_db);
+        let mut subsonic = mk(BiquadKind::Highpass, 18.0, BUTTERWORTH_Q_DB, 0.0, true);
+        subsonic.snap_bypassed(true);
+        let mut hpf = mk(BiquadKind::Highpass, 20.0, BUTTERWORTH_Q_DB, 0.0, true);
+        hpf.snap_bypassed(true);
+        let mut lpf = mk(BiquadKind::Lowpass, 20000.0, BUTTERWORTH_Q_DB, 0.0, true);
+        lpf.snap_bypassed(true);
+        let mut auto_rumble = mk(BiquadKind::Highpass, 18.0, BUTTERWORTH_Q_DB, 0.0, true);
+        auto_rumble.snap_bypassed(true);
+        let mut xover_sub_hpf = mk(BiquadKind::Highpass, 28.0, BUTTERWORTH_Q_DB, 0.0, true);
+        xover_sub_hpf.snap_bypassed(true);
+
         MasterChain {
+            bypassed: false,
+            was_in_fast_bypass: false,
             input_gain: Smoother::new(1.0, GAIN_TAU),
             chain_gate: Smoother::new(1.0, BYPASS_TAU),
             bypass_wire: Smoother::new(0.0, BYPASS_TAU),
-            subsonic: mk(BiquadKind::Highpass, 18.0, BUTTERWORTH_Q_DB, 0.0, true),
+            subsonic,
             hum_notches: [
                 mk(BiquadKind::Notch, 60.0, 14.0, 0.0, false),
                 mk(BiquadKind::Notch, 120.0, 14.0, 0.0, false),
@@ -139,19 +157,20 @@ impl MasterChain {
             gate_gain: Smoother::new(1.0, 0.015),
             standby_gain: Smoother::new(1.0, 0.015),
             de_esser: mk(BiquadKind::Peaking, 6200.0, 2.8, 0.0, false),
-            hpf: mk(BiquadKind::Highpass, 95.0, BUTTERWORTH_Q_DB, 0.0, true),
+            hpf,
             eq: (0..8)
                 .map(|_| mk(BiquadKind::Peaking, 1000.0, 1.0, 0.0, false))
                 .collect(),
-            lpf: mk(BiquadKind::Lowpass, 18500.0, BUTTERWORTH_Q_DB, 0.0, true),
-            auto_rumble: mk(BiquadKind::Highpass, 18.0, BUTTERWORTH_Q_DB, 0.0, true),
+            lpf,
+            auto_rumble,
             auto_mud: mk(BiquadKind::Peaking, 220.0, 2.0, 0.0, false),
             surgical: (0..4)
-                .map(|_| mk(BiquadKind::Peaking, 1000.0, 18.0, 0.0, false))
+                .map(|_| mk(BiquadKind::Peaking, 1000.0, 14.0, 0.0, false))
                 .collect(),
-            comp: Compressor::new(fs),
+            clarity: ClarityKitchen::new(fs),
+            // 80 Hz sidechain HPF prevents sub-bass from pumping midrange vocals
+            comp: Compressor::new_with_sidechain_hpf(fs, Some(80.0)),
             makeup: Smoother::new(1.0, GAIN_TAU),
-            limiter: Compressor::new(fs),
             master_delay: DelayLine::new(fs, 0.5),
             width: WidthMatrix::new(),
             eq31: ISO_31_FREQUENCIES
@@ -159,10 +178,11 @@ impl MasterChain {
                 .map(|f| mk(BiquadKind::Peaking, *f, 4.31, 0.0, false))
                 .collect(),
             eq31_active: false,
-            xover_sub_hpf: mk(BiquadKind::Highpass, 28.0, BUTTERWORTH_Q_DB, 0.0, true),
+            xover_sub_hpf,
             xover_super_bass: mk(BiquadKind::Peaking, 63.0, 2.5, 0.0, false),
             xover_sub_lp1: mk(BiquadKind::Lowpass, 80.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_sub_lp2: mk(BiquadKind::Lowpass, 80.0, BUTTERWORTH_Q_DB, 0.0, true),
+            xover_sub_ap: mk(BiquadKind::Allpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_sub_delay: DelayLine::new(fs, 0.05),
             xover_sub_gain: Smoother::new(0.0, GAIN_TAU),
             xover_mid_hp1: mk(BiquadKind::Highpass, 80.0, BUTTERWORTH_Q_DB, 0.0, true),
@@ -179,66 +199,85 @@ impl MasterChain {
             xover_bypass_gain: Smoother::new(1.0, GAIN_TAU),
             master_out: Smoother::new(1.0, GAIN_TAU),
             base_master_gain: 1.0,
-            safety: Compressor::new(fs),
+            limiter: TruePeakLimiter::new(fs),
             pre_meter: Meter::with_window(4096),
             post_meter: Meter::with_window(4096),
             post_l_meter: Meter::with_window(1024),
             post_r_meter: Meter::with_window(1024),
-            wet: Vec::new(),
-            sub_out: Vec::new(),
-            mid_out: Vec::new(),
-            high_out: Vec::new(),
+            wet: Vec::with_capacity(256),
+            sub_out: Vec::with_capacity(256),
+            mid_out: Vec::with_capacity(256),
+            high_out: Vec::with_capacity(256),
         }
     }
 
-    /// Apply the master DSP configuration (control plane).
+    pub fn is_bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    /// Apply the master DSP configuration cleanly (NEVER slams filter coeffs!).
     pub fn apply(&mut self, dsp: &DspConfig) {
         let fs = nominal_fs();
         let nyq = fs * 0.48;
 
-        // bypass crossfade + input trim
-        self.chain_gate.set_target(if dsp.bypassed { 0.0 } else { 1.0 });
-        self.bypass_wire.set_target(if dsp.bypassed { 1.0 } else { 0.0 });
+        self.bypassed = dsp.bypassed;
+        self.chain_gate
+            .set_target(if dsp.bypassed { 0.0 } else { 1.0 });
+        self.bypass_wire
+            .set_target(if dsp.bypassed { 1.0 } else { 0.0 });
         let trim = if dsp.bypassed {
             1.0
         } else {
             super::params::db_to_linear(dsp.input_trim_db) as f32
                 * if dsp.polarity_inverted { -1.0 } else { 1.0 }
         };
-        self.input_gain.set_target(if trim.is_finite() { trim } else { 1.0 });
+        self.input_gain
+            .set_target(if trim.is_finite() { trim } else { 1.0 });
 
-        // clean standby front
-        let dc_hz = if dsp.clean_standby.dc_blocker_enabled { 18.0 } else { 5.0 };
-        self.subsonic.set(dc_hz, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
-        let base = match dsp.clean_standby.mains_hum_notch.as_str() {
+        // Clean Standby front (true bypass when disabled)
+        let dc_on = dsp.clean_standby.dc_blocker_enabled && !dsp.bypassed;
+        self.subsonic.set_bypassed(!dc_on);
+        if dc_on {
+            self.subsonic.set(18.0, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        }
+
+        let base = match dsp.clean_standby.mains_hum_notch.to_ascii_lowercase().as_str() {
             "50hz" => 50.0,
             "60hz" => 60.0,
             _ => 0.0,
         };
         self.hum_notch_on = base > 0.0 && !dsp.bypassed;
-        for (i, n) in self.hum_notches.iter_mut().enumerate() {
-            n.set(base * (i + 1) as f32, 14.0, 0.0, GAIN_TAU);
+        if self.hum_notch_on {
+            for (i, n) in self.hum_notches.iter_mut().enumerate() {
+                n.set_bypassed(false);
+                n.set(base * (i + 1) as f32, 14.0, 0.0, GAIN_TAU);
+            }
+        } else {
+            for n in self.hum_notches.iter_mut() {
+                n.set_bypassed(true);
+            }
         }
 
-        // de-esser static freq (gain is dynamic)
+        // De-esser static center frequency (dynamic cut applied smoothly in process())
         let de_f = dsp.de_esser.frequency_hz.clamp(2000.0, nyq as f64) as f32;
-        self.de_esser.set(de_f, 2.8, 0.0, GAIN_TAU);
+        self.de_esser.set_freq_only(de_f, GAIN_TAU);
 
-        // master HPF/LPF
-        let hpf_hz = if dsp.hpf_enabled {
-            dsp.hpf_hz.clamp(20.0, nyq as f64) as f32
-        } else {
-            10.0
-        };
-        self.hpf.set(hpf_hz, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
-        let lpf_hz = if dsp.lpf_enabled {
-            dsp.lpf_hz.clamp(200.0, nyq as f64) as f32
-        } else {
-            nyq
-        };
-        self.lpf.set(lpf_hz, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        // Master HPF / LPF (genuine zero-phase bypass when disabled)
+        let hpf_on = dsp.hpf_enabled && dsp.hpf_hz > 20.5 && !dsp.bypassed;
+        self.hpf.set_bypassed(!hpf_on);
+        if hpf_on {
+            let hpf_hz = dsp.hpf_hz.clamp(20.0, nyq as f64) as f32;
+            self.hpf.set(hpf_hz, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        }
 
-        // 8-band PEQ (mono-linked, like the JS graph)
+        let lpf_on = dsp.lpf_enabled && dsp.lpf_hz < (nyq as f64 * 0.98) && !dsp.bypassed;
+        self.lpf.set_bypassed(!lpf_on);
+        if lpf_on {
+            let lpf_hz = dsp.lpf_hz.clamp(200.0, nyq as f64) as f32;
+            self.lpf.set(lpf_hz, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        }
+
+        // 8-band Parametric EQ — FIXED: NEVER slam coeffs directly! Let SmoothBiquad glide!
         for (i, band) in self.eq.iter_mut().enumerate() {
             if let Some(b) = dsp.eq_bands.get(i) {
                 let kind = match b.type_ {
@@ -250,60 +289,55 @@ impl MasterChain {
                 };
                 let f = b.frequency.clamp(20.0, nyq as f64) as f32;
                 let q = b.q.clamp(0.1, 24.0) as f32;
-                let g = if b.enabled && !dsp.bypassed { b.gain_db as f32 } else { 0.0 };
-                // type changes are instant in WebAudio; re-design immediately
-                band.filter.coeffs = BiquadCoeffs::design(kind, fs, f, q, g, false);
-                band.kind = kind;
-                band.q_db_units = false;
+                let g = if b.enabled && !dsp.bypassed {
+                    b.gain_db.clamp(-24.0, 24.0) as f32
+                } else {
+                    0.0
+                };
+                let is_cut_filter = matches!(kind, BiquadKind::Highpass | BiquadKind::Lowpass);
+                band.set_bypassed(is_cut_filter && (!b.enabled || dsp.bypassed));
+                band.set_kind(kind, false);
                 band.set(f, q, g, GAIN_TAU);
             } else {
+                band.set_bypassed(false);
+                band.set_kind(BiquadKind::Peaking, false);
                 band.set(1000.0, 1.0, 0.0, GAIN_TAU);
             }
         }
 
-        // dynamics
+        // HKM Clarity Kitchen (64-bit studio/broadcast clarity & richness engine)
+        self.clarity.apply(&dsp.clarity, dsp.bypassed);
+
+        // Bus Compressor (transparent 64-bit RMS+Peak VCA with 80 Hz SC HPF)
         let c = &dsp.compressor;
-        let comp_on = c.enabled && !dsp.bypassed;
+        let comp_on = c.enabled && !dsp.bypassed && c.ratio > 1.02;
         self.comp.set_enabled(comp_on);
         if comp_on {
             self.comp.set_params(
                 c.threshold_db.clamp(-60.0, 0.0) as f32,
-                30.0, // WebAudio default knee (JS never set it)
+                8.0,
                 c.ratio.clamp(1.0, 20.0) as f32,
                 (c.attack_ms / 1000.0).clamp(0.001, 0.5) as f32,
-                (c.release_ms / 1000.0).clamp(0.01, 1.0) as f32,
+                (c.release_ms / 1000.0).clamp(0.01, 2.0) as f32,
                 COMP_TAU,
             );
             self.makeup
-                .set_target(db_to_gain_f32(c.makeup_db as f32));
+                .set_target(db_to_gain_f32(c.makeup_db.clamp(-12.0, 18.0) as f32));
         } else {
-            self.comp.set_params(0.0, 30.0, 1.0, 0.003, 0.25, COMP_TAU);
+            self.comp.set_params(0.0, 8.0, 1.0, 0.012, 0.14, COMP_TAU);
             self.makeup.set_target(1.0);
         }
 
-        let l = &dsp.limiter;
-        let lim_on = l.enabled && !dsp.bypassed;
-        self.limiter.set_enabled(lim_on);
-        self.limiter.set_params(
-            if lim_on { l.ceiling_db.min(0.0) as f32 } else { 0.0 },
-            0.0,
-            20.0,
-            0.001,
-            (l.release_ms / 1000.0).clamp(0.01, 0.5) as f32,
-            LIM_TAU,
-        );
-
+        // Master Time-Align Delay (zero-off-by-one, per-sample smoothed)
         self.master_delay
-            .set_delay_sec((dsp.master_delay_ms / 1000.0).clamp(0.0, 0.45) as f32, LIM_TAU);
+            .set_delay_sec((dsp.master_delay_ms / 1000.0).clamp(0.0, 0.45) as f32, 0.025);
 
+        // Stereo Width
         self.width.set_width(dsp.stereo_width as f32);
 
-        // GEQ31 — spliced only when enabled and non-flat
+        // 31-Band Graphic EQ — skipped completely when flat or disabled
         let geq = &dsp.graphic_eq31;
-        let any_band = geq
-            .bands
-            .iter()
-            .any(|b| b.gain_db.abs() >= 0.05);
+        let any_band = geq.bands.iter().any(|b| b.gain_db.abs() >= 0.05);
         self.eq31_active = geq.enabled && any_band && !dsp.bypassed;
         for (i, band) in self.eq31.iter_mut().enumerate() {
             let g = if self.eq31_active {
@@ -317,35 +351,37 @@ impl MasterChain {
             band.set(ISO_31_FREQUENCIES[i], 4.31, g, GAIN_TAU);
         }
 
-        // 3-way crossover
+        // 3-Way Active Crossover
         let x = &dsp.crossover;
         self.xover_active = x.enabled && !dsp.bypassed;
         let sub_to_mid = x.sub_to_mid_hz.clamp(40.0, (nyq as f64) * 0.4) as f32;
-        let mid_to_high = x.mid_to_high_hz.clamp((sub_to_mid + 200.0) as f64, nyq as f64) as f32;
-        self.xover_sub_hpf.set(28.0, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        let mid_to_high = x
+            .mid_to_high_hz
+            .clamp((sub_to_mid + 200.0) as f64, nyq as f64) as f32;
         self.xover_sub_lp1.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         self.xover_sub_lp2.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.xover_sub_ap.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         self.xover_mid_hp1.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         self.xover_mid_hp2.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         self.xover_mid_lp1.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         self.xover_mid_lp2.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         self.xover_high_hp1.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         self.xover_high_hp2.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
-        // super bass voicing
+
         let sb = x.super_bass.unwrap_or_default();
         let (sb_f, sb_q) = match sb.mode {
-            0 => (63.0f32, 2.5f32), // punch-808
-            1 => (40.0, 1.8),       // subharmonic
-            _ => (45.0, 1.8),       // deep-sub
+            0 => (63.0f32, 2.5f32),
+            1 => (40.0, 1.8),
+            _ => (45.0, 1.8),
         };
-        let sb_gain = if sb.enabled { sb.boost_db as f32 } else { 0.0 };
+        let sb_gain = if sb.enabled { sb.boost_db.clamp(-12.0, 12.0) as f32 } else { 0.0 };
         self.xover_super_bass.set(sb_f, sb_q, sb_gain, GAIN_TAU);
-        let infra = if sb.sub_infrasound_hpf_hz > 0.0 {
-            sb.sub_infrasound_hpf_hz as f32
-        } else {
-            28.0
-        };
-        self.xover_sub_hpf.set(infra, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        let infra_on = sb.enabled && sb.sub_infrasound_hpf_hz > 15.0;
+        self.xover_sub_hpf.set_bypassed(!infra_on);
+        if infra_on {
+            let infra = sb.sub_infrasound_hpf_hz.clamp(15.0, 80.0) as f32;
+            self.xover_sub_hpf.set(infra, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        }
 
         let any_solo = x.sub.solo || x.mid.solo || x.high.solo;
         let band_gain = |b: &super::params::CrossoverBandConfig| -> f32 {
@@ -353,7 +389,7 @@ impl MasterChain {
             let g = if muted {
                 0.0
             } else {
-                db_to_gain_f32(b.gain_db as f32)
+                db_to_gain_f32(b.gain_db.clamp(-36.0, 12.0) as f32)
             };
             g * if b.polarity_inverted { -1.0 } else { 1.0 }
         };
@@ -366,211 +402,285 @@ impl MasterChain {
         self.xover_bypass_gain
             .set_target(if self.xover_active { 0.0 } else { 1.0 });
         self.xover_sub_delay
-            .set_delay_sec((x.sub.delay_ms / 1000.0).clamp(0.0, 0.045) as f32, GAIN_TAU);
+            .set_delay_sec((x.sub.delay_ms / 1000.0).clamp(0.0, 0.045) as f32, 0.025);
         self.xover_mid_delay
-            .set_delay_sec((x.mid.delay_ms / 1000.0).clamp(0.0, 0.045) as f32, GAIN_TAU);
+            .set_delay_sec((x.mid.delay_ms / 1000.0).clamp(0.0, 0.045) as f32, 0.025);
         self.xover_high_delay
-            .set_delay_sec((x.high.delay_ms / 1000.0).clamp(0.0, 0.02) as f32, GAIN_TAU);
+            .set_delay_sec((x.high.delay_ms / 1000.0).clamp(0.0, 0.020) as f32, 0.025);
 
-        // master out (quality-gate attenuation is applied on top dynamically)
+        // Master output gain (per-sample smoothed)
         self.base_master_gain =
             db_to_gain_f32(dsp.master_output_gain_db.clamp(-36.0, 6.0) as f32);
         self.master_out.set_target(self.base_master_gain);
 
-        // safety limiter stays armed at −0.3 dBFS (or the ceiling if lower)
-        let safety_thr = if dsp.limiter.enabled {
-            (-0.3f32).min(dsp.limiter.ceiling_db as f32)
+        // Single clean mastering True-Peak Limiter (replaces old stacked limiter + safety pair!)
+        let l = &dsp.limiter;
+        let ceil = if l.enabled {
+            l.ceiling_db.clamp(-24.0, -0.3) as f32
         } else {
             -0.3
         };
-        self.safety.set_enabled(true);
-        self.safety.set_params(safety_thr, 0.0, 20.0, 0.001, 0.05, LIM_TAU);
+        let rel = if l.enabled {
+            l.release_ms.clamp(40.0, 500.0) as f32
+        } else {
+            80.0
+        };
+        self.limiter.configure(!dsp.bypassed, ceil, rel);
     }
 
-    /// Process one ≤128-frame chunk: bus in → master out.
+    /// Process one <=128-frame chunk: bus in -> master out.
+    /// When `defer_limiter_to_zone` is true, final true-peak brickwall limiting
+    /// is performed ONLY once at the downstream OutputRail (post-ampGain) so we
+    /// never double-limit or double lookahead latency!
     pub fn process(
         &mut self,
         bus: &[(f32, f32)],
         out: &mut [(f32, f32)],
         dt: f32,
         adaptive: &AdaptiveTargets,
+        defer_limiter_to_zone: bool,
     ) {
         if bus.is_empty() {
             return;
         }
-        // tick all smoothers
-        self.input_gain.tick(dt);
-        self.chain_gate.tick(dt);
-        self.bypass_wire.tick(dt);
-        self.subsonic.tick(dt);
-        for n in self.hum_notches.iter_mut() {
-            n.tick(dt);
+        let fs = nominal_fs() as f64;
+        let a_in = self.input_gain.sample_alpha(fs);
+        let a_chain = self.chain_gate.sample_alpha(fs);
+        let a_wire = self.bypass_wire.sample_alpha(fs);
+        let a_agc = self.agc_gain.sample_alpha(fs);
+        let a_gate = self.gate_gain.sample_alpha(fs);
+        let a_stby = self.standby_gain.sample_alpha(fs);
+        let a_mk = self.makeup.sample_alpha(fs);
+        let a_mout = self.master_out.sample_alpha(fs);
+
+        // Fast bit-exact wire bypass once crossfade settles (0.000000 dB error, 0 deg phase!)
+        // Keeps delay & limiter lookahead buffers continuously warm so leaving bypass NEVER pops!
+        if self.bypassed
+            && self.chain_gate.is_settled()
+            && self.chain_gate.value_f64() < 1e-6
+            && self.bypass_wire.is_settled()
+        {
+            self.was_in_fast_bypass = true;
+            for (i, &(bl, br)) in bus.iter().enumerate() {
+                let _ = self.input_gain.next_sample(a_in);
+                let _ = self.master_out.next_sample(a_mout);
+                if let Some(dst) = out.get_mut(i) {
+                    *dst = (sanitize_f32(bl), sanitize_f32(br));
+                }
+            }
+            let n = bus.len().min(out.len());
+            self.master_delay.warm_passthrough(&out[..n]);
+            self.limiter.warm_bypass_block(&out[..n]);
+            self.post_meter.feed(&out[..n]);
+            for s in out[..n].iter() {
+                self.post_l_meter.push_sample(s.0);
+                self.post_r_meter.push_sample(s.1);
+            }
+            self.post_l_meter.decay_peak(n as u64);
+            self.post_r_meter.decay_peak(n as u64);
+            return;
         }
-        self.agc_gain.set_target(adaptive.agc_gain);
-        self.gate_gain.set_target(adaptive.gate_gain);
-        self.standby_gain.set_target(adaptive.standby_gain);
-        self.agc_gain.tick(dt);
-        self.gate_gain.tick(dt);
-        self.standby_gain.tick(dt);
-        self.de_esser
-            .set_gain_only(adaptive.de_ess_cut_db, 0.02);
-        self.de_esser.tick(dt);
-        self.hpf.tick(dt);
-        for b in self.eq.iter_mut() {
-            b.tick(dt);
+
+        // Transitioning out of settled fast bypass: flush all stale filter/comp/clarity
+        // states cleanly BEFORE crossfading wet in from 0.000 (ZERO scratch/pop!)
+        if self.was_in_fast_bypass {
+            self.was_in_fast_bypass = false;
+            self.reset_wet_state();
         }
-        self.lpf.tick(dt);
-        self.auto_rumble
-            .set_freq_only(adaptive.rumble_hz.max(10.0), 0.06);
-        self.auto_rumble.tick(dt);
-        self.auto_mud.set_gain_only(adaptive.mud_cut_db, 0.05);
-        self.auto_mud.tick(dt);
+
+        // Update adaptive targets smoothly
+        self.agc_gain.set_target(adaptive.agc_gain.clamp(0.12, 5.0));
+        self.gate_gain.set_target(adaptive.gate_gain.clamp(0.0, 1.0));
+        self.standby_gain.set_target(adaptive.standby_gain.clamp(0.0, 1.0));
+        self.de_esser.set_gain_only(adaptive.de_ess_cut_db.clamp(-12.0, 0.0), 0.025);
+        let rumble_on = adaptive.rumble_hz > 22.0;
+        self.auto_rumble.set_bypassed(!rumble_on);
+        if rumble_on {
+            self.auto_rumble.set_freq_only(adaptive.rumble_hz.clamp(22.0, 140.0), 0.06);
+        }
+        self.auto_mud.set_gain_only(adaptive.mud_cut_db.clamp(-9.0, 0.0), 0.05);
         for (i, s) in self.surgical.iter_mut().enumerate() {
-            s.set(adaptive.notch_freq_hz[i].min(nominal_fs() * 0.45), 18.0, adaptive.notch_cut_db[i], 0.02);
-            s.tick(dt);
+            let cut = adaptive.notch_cut_db[i].clamp(-12.0, 0.0);
+            let hz = adaptive.notch_freq_hz[i].clamp(180.0, nominal_fs() * 0.45);
+            s.set(hz, 14.0, cut, 0.035);
         }
         self.comp.tick(dt);
-        self.makeup.tick(dt);
-        self.limiter.tick(dt);
-        self.master_delay.tick(dt);
-        self.width.tick(dt);
-        for b in self.eq31.iter_mut() {
-            b.tick(dt);
-        }
-        self.xover_sub_hpf.tick(dt);
-        self.xover_super_bass.tick(dt);
-        self.xover_sub_lp1.tick(dt);
-        self.xover_sub_lp2.tick(dt);
-        self.xover_sub_delay.tick(dt);
-        self.xover_sub_gain.tick(dt);
-        self.xover_mid_hp1.tick(dt);
-        self.xover_mid_hp2.tick(dt);
-        self.xover_mid_lp1.tick(dt);
-        self.xover_mid_lp2.tick(dt);
-        self.xover_mid_delay.tick(dt);
-        self.xover_mid_gain.tick(dt);
-        self.xover_high_hp1.tick(dt);
-        self.xover_high_hp2.tick(dt);
-        self.xover_high_delay.tick(dt);
-        self.xover_high_gain.tick(dt);
-        self.xover_bypass_gain.tick(dt);
         self.master_out.set_target(
-            self.base_master_gain * db_to_gain_f32(adaptive.quality_attenuation_db),
+            self.base_master_gain * db_to_gain_f32(adaptive.quality_attenuation_db.clamp(-6.0, 0.0)),
         );
-        self.master_out.tick(dt);
-        self.safety.tick(dt);
 
-        // ---- wet chain ----
-        let trim = self.input_gain.value();
+        // Stage 1: Per-sample smoothed input trim + adaptive front gains (ZERO zipper!)
         self.wet.clear();
-        self.wet.reserve(bus.len());
-        for s in bus.iter() {
-            self.wet.push((s.0 * trim, s.1 * trim));
+        for &(bl, br) in bus.iter() {
+            let g = self.input_gain.next_sample(a_in)
+                * self.agc_gain.next_sample(a_agc)
+                * self.gate_gain.next_sample(a_gate)
+                * self.standby_gain.next_sample(a_stby);
+            self.wet.push((
+                (sanitize_f32(bl) as f64 * g) as f32,
+                (sanitize_f32(br) as f64 * g) as f32,
+            ));
         }
 
-        let chain = self.chain_gate.value();
-        if chain > 1e-4 {
-            self.subsonic.process_block(&mut self.wet);
-            if self.hum_notch_on {
-                for n in self.hum_notches.iter_mut() {
-                    n.process_block(&mut self.wet);
-                }
+        // Stage 2: 64-bit SVF Filter Bank
+        self.subsonic.process_block(&mut self.wet);
+        if self.hum_notch_on {
+            for n in self.hum_notches.iter_mut() {
+                n.process_block(&mut self.wet);
             }
-            let agc = self.agc_gain.value();
-            let gate = self.gate_gain.value();
-            let standby = self.standby_gain.value();
-            for s in self.wet.iter_mut() {
-                *s = (s.0 * agc * gate * standby, s.1 * agc * gate * standby);
-            }
-            self.de_esser.process_block(&mut self.wet);
-            self.hpf.process_block(&mut self.wet);
-            for b in self.eq.iter_mut() {
+        }
+        self.de_esser.process_block(&mut self.wet);
+        self.hpf.process_block(&mut self.wet);
+        for b in self.eq.iter_mut() {
+            b.process_block(&mut self.wet);
+        }
+        self.lpf.process_block(&mut self.wet);
+        self.auto_rumble.process_block(&mut self.wet);
+        self.auto_mud.process_block(&mut self.wet);
+        for s in self.surgical.iter_mut() {
+            s.process_block(&mut self.wet);
+        }
+
+        // Stage 2B: HKM Clarity Kitchen (Dynamic EQ, Transient Focus, Air/Bass, 3-Band Glue, Space)
+        self.clarity.process_block(&mut self.wet);
+
+        // Stage 3: Bus Compressor + Per-sample smoothed makeup gain
+        self.comp.process_block(&mut self.wet);
+        for (l, r) in self.wet.iter_mut() {
+            let mk = self.makeup.next_sample(a_mk) as f32;
+            *l *= mk;
+            *r *= mk;
+        }
+
+        // Stage 4: Zero-off-by-one Delay + Stereo Width + 31-Band Graphic EQ
+        self.master_delay.process_block(&mut self.wet);
+        self.width.process_block(&mut self.wet);
+        if self.eq31_active {
+            for b in self.eq31.iter_mut() {
                 b.process_block(&mut self.wet);
             }
-            self.lpf.process_block(&mut self.wet);
-            self.auto_rumble.process_block(&mut self.wet);
-            self.auto_mud.process_block(&mut self.wet);
-            for s in self.surgical.iter_mut() {
-                s.process_block(&mut self.wet);
-            }
-            self.comp.process_block(&mut self.wet);
-            let makeup = self.makeup.value();
-            for s in self.wet.iter_mut() {
-                *s = (s.0 * makeup, s.1 * makeup);
-            }
-            self.limiter.process_block(&mut self.wet);
-            self.master_delay.process_block(&mut self.wet);
-            self.width.process_block(&mut self.wet);
-            if self.eq31_active {
-                for b in self.eq31.iter_mut() {
-                    b.process_block(&mut self.wet);
-                }
-            }
-            if self.xover_active {
-                self.process_crossover(dt);
+        }
+
+        // Stage 5: Optional 3-Way LR24 Crossover (run while active OR finishing crossfade!)
+        let run_xover = self.xover_active
+            || !self.xover_bypass_gain.is_settled()
+            || self.xover_bypass_gain.value_f64() < 0.999;
+        if run_xover {
+            self.process_crossover();
+            let a_xb = self.xover_bypass_gain.sample_alpha(fs);
+            let a_xs = self.xover_sub_gain.sample_alpha(fs);
+            let a_xm = self.xover_mid_gain.sample_alpha(fs);
+            let a_xh = self.xover_high_gain.sample_alpha(fs);
+            for i in 0..self.wet.len() {
+                let bp = self.xover_bypass_gain.next_sample(a_xb) as f32;
+                let gs = self.xover_sub_gain.next_sample(a_xs) as f32;
+                let gm = self.xover_mid_gain.next_sample(a_xm) as f32;
+                let gh = self.xover_high_gain.next_sample(a_xh) as f32;
+                let (wl, wr) = self.wet[i];
+                self.wet[i] = (
+                    wl * bp + self.sub_out[i].0 * gs + self.mid_out[i].0 * gm + self.high_out[i].0 * gh,
+                    wr * bp + self.sub_out[i].1 * gs + self.mid_out[i].1 * gm + self.high_out[i].1 * gh,
+                );
             }
         }
 
-        // ---- bypass mix + tail ----
-        let wire = self.bypass_wire.value();
-        let bypass_leg = self.xover_bypass_gain.value();
-        let master = self.master_out.value();
-        let xg_sub = self.xover_sub_gain.value();
-        let xg_mid = self.xover_mid_gain.value();
-        let xg_high = self.xover_high_gain.value();
-        for (i, s) in bus.iter().enumerate() {
+        // Stage 6: Per-sample Master Output Gain + True Wire Bypass Crossfade
+        for (i, &(bl, br)) in bus.iter().enumerate() {
+            let cg = self.chain_gate.next_sample(a_chain);
+            let wg = self.bypass_wire.next_sample(a_wire);
+            let mg = self.master_out.next_sample(a_mout);
             let (wl, wr) = self.wet[i];
-            let dry_bypass = (s.0 * trim, s.1 * trim);
-            let mut l = wl * chain + dry_bypass.0 * wire;
-            let mut r = wr * chain + dry_bypass.1 * wire;
-            if self.xover_active {
-                l = l * bypass_leg
-                    + self.sub_out[i].0 * xg_sub
-                    + self.mid_out[i].0 * xg_mid
-                    + self.high_out[i].0 * xg_high;
-                r = r * bypass_leg
-                    + self.sub_out[i].1 * xg_sub
-                    + self.mid_out[i].1 * xg_mid
-                    + self.high_out[i].1 * xg_high;
-            }
-            self.wet[i] = (l * master, r * master);
+            let l = (wl as f64) * mg * cg + (sanitize_f32(bl) as f64) * wg;
+            let r = (wr as f64) * mg * cg + (sanitize_f32(br) as f64) * wg;
+            self.wet[i] = (l as f32, r as f32);
         }
-        self.safety.process_block(&mut self.wet);
 
-        for (i, s) in self.wet.iter().enumerate() {
-            if let Some(dst) = out.get_mut(i) {
-                *dst = *s;
-            }
+        // Stage 7: Single Mastering True-Peak Limiter (deferred when OutputRail limits downstream!)
+        if !defer_limiter_to_zone {
+            self.limiter.process_block(&mut self.wet);
+        } else {
+            self.limiter.warm_bypass_block(&self.wet);
         }
-        // post meters
-        self.post_meter.feed(&self.wet);
-        for s in self.wet.iter() {
+
+        let n = self.wet.len().min(out.len());
+        out[..n].copy_from_slice(&self.wet[..n]);
+
+        // Post meters (with clean decaying peak hold)
+        self.post_meter.feed(&out[..n]);
+        for s in out[..n].iter() {
             self.post_l_meter.push_sample(s.0);
             self.post_r_meter.push_sample(s.1);
         }
+        self.post_l_meter.decay_peak(n as u64);
+        self.post_r_meter.decay_peak(n as u64);
     }
 
-    fn process_crossover(&mut self, _dt: f32) {
+    fn reset_wet_state(&mut self) {
+        self.subsonic.reset_and_snap();
+        for n in self.hum_notches.iter_mut() {
+            n.reset_and_snap();
+        }
+        self.de_esser.reset_and_snap();
+        self.hpf.reset_and_snap();
+        for b in self.eq.iter_mut() {
+            b.reset_and_snap();
+        }
+        self.lpf.reset_and_snap();
+        self.auto_rumble.reset_and_snap();
+        self.auto_mud.reset_and_snap();
+        for s in self.surgical.iter_mut() {
+            s.reset_and_snap();
+        }
+        self.clarity.reset_state();
+        self.comp.reset_state();
+        for b in self.eq31.iter_mut() {
+            b.reset_and_snap();
+        }
+        self.xover_sub_hpf.reset_and_snap();
+        self.xover_super_bass.reset_and_snap();
+        self.xover_sub_lp1.reset_and_snap();
+        self.xover_sub_lp2.reset_and_snap();
+        self.xover_sub_ap.reset_and_snap();
+        self.xover_mid_hp1.reset_and_snap();
+        self.xover_mid_hp2.reset_and_snap();
+        self.xover_mid_lp1.reset_and_snap();
+        self.xover_mid_lp2.reset_and_snap();
+        self.xover_high_hp1.reset_and_snap();
+        self.xover_high_hp2.reset_and_snap();
+        self.xover_sub_delay.snap_to_target();
+        self.xover_mid_delay.snap_to_target();
+        self.xover_high_delay.snap_to_target();
+    }
+
+    fn process_crossover(&mut self) {
         let n = self.wet.len();
         self.sub_out.clear();
-        self.sub_out.resize(n, (0.0, 0.0));
+        self.sub_out.extend_from_slice(&self.wet[..n]);
         self.mid_out.clear();
-        self.mid_out.resize(n, (0.0, 0.0));
-        self.high_out.clear();
-        self.high_out.resize(n, (0.0, 0.0));
-        self.sub_out.copy_from_slice(&self.wet);
-        self.mid_out.copy_from_slice(&self.wet);
-        self.high_out.copy_from_slice(&self.wet);
+        self.mid_out.extend_from_slice(&self.wet[..n]);
+
+        // Phase-coherent 3-way Linkwitz-Riley 24 dB/oct network:
+        //   Sub       = LP4(f1) * AP2(f2)
+        //   Mid+High  = HP4(f1)
+        //   Mid       = HP4(f1) * LP4(f2)
+        //   High      = HP4(f1) * HP4(f2)
+        // Sum: (LP4(f1) + HP4(f1)) * AP2(f2) = AP2(f1) * AP2(f2) => 0.000 dB flat magnitude!
         self.xover_sub_hpf.process_block(&mut self.sub_out);
         self.xover_super_bass.process_block(&mut self.sub_out);
         self.xover_sub_lp1.process_block(&mut self.sub_out);
         self.xover_sub_lp2.process_block(&mut self.sub_out);
+        self.xover_sub_ap.process_block(&mut self.sub_out);
         self.xover_sub_delay.process_block(&mut self.sub_out);
+
         self.xover_mid_hp1.process_block(&mut self.mid_out);
         self.xover_mid_hp2.process_block(&mut self.mid_out);
+        self.high_out.clear();
+        self.high_out.extend_from_slice(&self.mid_out);
+
         self.xover_mid_lp1.process_block(&mut self.mid_out);
         self.xover_mid_lp2.process_block(&mut self.mid_out);
         self.xover_mid_delay.process_block(&mut self.mid_out);
+
         self.xover_high_hp1.process_block(&mut self.high_out);
         self.xover_high_hp2.process_block(&mut self.high_out);
         self.xover_high_delay.process_block(&mut self.high_out);

@@ -94,6 +94,7 @@ pub struct InputChannel {
     pub polarity_inverted: bool,
     pub hpf_hz: f64,
     pub pan: f64,
+    pub comp_enabled: Option<bool>,
     pub comp_threshold_db: Option<f64>,
     pub comp_ratio: Option<f64>,
     pub eq_low_db: f64,
@@ -108,8 +109,7 @@ pub struct InputChannel {
 // EQ bands
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EqFilterType {
     Peaking,
     Lowshelf,
@@ -118,10 +118,33 @@ pub enum EqFilterType {
     Lowpass,
 }
 
+impl Default for EqFilterType {
+    fn default() -> Self {
+        EqFilterType::Peaking
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EqFilterType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "lowshelf" | "low-shelf" => EqFilterType::Lowshelf,
+            "highshelf" | "high-shelf" => EqFilterType::Highshelf,
+            "highpass" | "high-pass" | "hpf" => EqFilterType::Highpass,
+            "lowpass" | "low-pass" | "lpf" => EqFilterType::Lowpass,
+            _ => EqFilterType::Peaking,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EqBand {
     pub enabled: bool,
+    #[serde(rename = "type")]
     pub type_: EqFilterType,
     pub frequency: f64,
     pub gain_db: f64,
@@ -158,12 +181,12 @@ pub struct CompressorConfig {
 impl Default for CompressorConfig {
     fn default() -> Self {
         CompressorConfig {
-            enabled: true,
+            enabled: false,
             threshold_db: -18.0,
-            ratio: 3.2,
+            ratio: 2.5,
             attack_ms: 12.0,
             release_ms: 140.0,
-            makeup_db: 2.5,
+            makeup_db: 0.0,
         }
     }
 }
@@ -215,7 +238,7 @@ pub struct DeEsserConfig {
 impl Default for DeEsserConfig {
     fn default() -> Self {
         DeEsserConfig {
-            enabled: true,
+            enabled: false,
             frequency_hz: 6200.0,
             threshold_db: -22.0,
         }
@@ -235,10 +258,10 @@ pub struct SmartAgcConfig {
 impl Default for SmartAgcConfig {
     fn default() -> Self {
         SmartAgcConfig {
-            enabled: true,
+            enabled: false,
             target_rms_db: -18.0,
-            max_boost_db: 14.0,
-            max_cut_db: 18.0,
+            max_boost_db: 6.0,
+            max_cut_db: 12.0,
             gate_floor_db: -52.0,
         }
     }
@@ -256,7 +279,7 @@ pub struct QualityGateConfig {
 impl Default for QualityGateConfig {
     fn default() -> Self {
         QualityGateConfig {
-            enabled: true,
+            enabled: false,
             min_quality_score_pct: 80.0,
             auto_protect_on_feedback: true,
             auto_protect_on_clip: true,
@@ -308,11 +331,30 @@ impl Default for CrossoverBandConfig {
     }
 }
 
+/// Tolerant deserializer for `SuperBassConfig.mode`: accepts both the UI string
+/// union (`"punch-808" | "subharmonic" | "deep-sub"`) and legacy numeric indices.
+fn de_super_bass_mode<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or(2).min(2) as u8,
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "punch-808" | "punch" | "0" => 0,
+            "subharmonic" | "sub-harmonic" | "1" => 1,
+            _ => 2, // "deep-sub"
+        },
+        _ => 2,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SuperBassConfig {
     pub enabled: bool,
-    /// 0 = punch-808, 1 = subharmonic, 2 = deep-sub (option index)
+    /// 0 = punch-808, 1 = subharmonic, 2 = deep-sub
+    #[serde(deserialize_with = "de_super_bass_mode")]
     pub mode: u8,
     pub boost_db: f64,
     pub sub_infrasound_hpf_hz: f64,
@@ -360,11 +402,52 @@ impl Default for CleanStandbyConfig {
     fn default() -> Self {
         CleanStandbyConfig {
             dc_blocker_enabled: true,
-            mains_hum_notch: "60hz".to_string(),
-            adaptive_standby_gate: true,
-            standby_gate_enabled: None,
+            mains_hum_notch: "off".to_string(),
+            adaptive_standby_gate: false,
+            standby_gate_enabled: Some(false),
             standby_gate_threshold_db: -64.0,
             standby_gate_hold_ms: 2000.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClarityConfig {
+    pub enabled: bool,
+    /// "reference-pure" | "studio-clarity" | "pc-speaker-pro" | "broadcast-voice" | "live-worship" | "custom"
+    pub profile: String,
+    /// 0..100 — Adaptive 4-band Dynamic EQ (De-Mud, De-Box, De-Harsh, Ratio De-Esser)
+    pub de_mud_pct: f64,
+    /// 0..100 — Band-limited (>250 Hz) micro-transient attack focus & room sustain tightener
+    pub focus_pct: f64,
+    /// 0..100 — 2x oversampled even-order harmonic Air & Silk exciter (>4.2 kHz)
+    pub air_silk_pct: f64,
+    /// 0..100 — Psychoacoustic upper-bass harmonic enricher (40–95 Hz -> 85–220 Hz)
+    pub deep_bass_pct: f64,
+    /// 0..100 — Phase-coherent 3-band LR24 parallel mastering glue with auto-makeup
+    pub glue_pct: f64,
+    /// 0..100 — Elliptical mono-bass (<115 Hz) + correlation-guarded M/S stereo space (>650 Hz)
+    pub space_pct: f64,
+    /// Small-speaker excursion protection (gentle 48 Hz HPF prevents PC/laptop speaker breakup)
+    pub small_speaker_guard: bool,
+    /// Window-gated K-weighted loudness calibration (keeps Active DSP loudness-matched to Bypass)
+    pub auto_loudness_match: bool,
+}
+
+impl Default for ClarityConfig {
+    fn default() -> Self {
+        ClarityConfig {
+            enabled: true,
+            profile: "studio-clarity".to_string(),
+            de_mud_pct: 45.0,
+            focus_pct: 38.0,
+            air_silk_pct: 35.0,
+            deep_bass_pct: 30.0,
+            glue_pct: 35.0,
+            space_pct: 35.0,
+            small_speaker_guard: false,
+            auto_loudness_match: true,
         }
     }
 }
@@ -392,6 +475,7 @@ pub struct DspConfig {
     pub graphic_eq31: GraphicEq31Config,
     pub crossover: ActiveCrossoverConfig,
     pub clean_standby: CleanStandbyConfig,
+    pub clarity: ClarityConfig,
 }
 
 impl Default for DspConfig {
@@ -399,10 +483,10 @@ impl Default for DspConfig {
         DspConfig {
             bypassed: false,
             input_trim_db: 0.0,
-            hpf_enabled: true,
-            hpf_hz: 95.0,
+            hpf_enabled: false,
+            hpf_hz: 20.0,
             lpf_enabled: false,
-            lpf_hz: 18500.0,
+            lpf_hz: 20000.0,
             eq_bands: Vec::new(),
             compressor: CompressorConfig::default(),
             limiter: LimiterConfig::default(),
@@ -417,6 +501,7 @@ impl Default for DspConfig {
             graphic_eq31: GraphicEq31Config::default(),
             crossover: ActiveCrossoverConfig::default(),
             clean_standby: CleanStandbyConfig::default(),
+            clarity: ClarityConfig::default(),
         }
     }
 }
@@ -425,8 +510,7 @@ impl Default for DspConfig {
 // Speaker zone (DSP + routing fields only)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputCrossoverSlope {
     LR24,
     BW18,
@@ -436,6 +520,20 @@ pub enum OutputCrossoverSlope {
 impl Default for OutputCrossoverSlope {
     fn default() -> Self {
         OutputCrossoverSlope::LR24
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OutputCrossoverSlope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(match raw.trim().to_ascii_uppercase().as_str() {
+            "BW18" | "18" => OutputCrossoverSlope::BW18,
+            "LR12" | "12" => OutputCrossoverSlope::LR12,
+            _ => OutputCrossoverSlope::LR24,
+        })
     }
 }
 
@@ -454,9 +552,9 @@ pub struct OutputCrossoverConfig {
 impl Default for OutputCrossoverConfig {
     fn default() -> Self {
         OutputCrossoverConfig {
-            enabled: true,
-            hpf_enabled: true,
-            hpf_hz: 100.0,
+            enabled: false,
+            hpf_enabled: false,
+            hpf_hz: 80.0,
             hpf_slope: OutputCrossoverSlope::LR24,
             lpf_enabled: false,
             lpf_hz: 18000.0,
@@ -560,15 +658,37 @@ impl Default for MonitorParams {
 // Whole-engine config snapshot
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, Deserialize)]
+pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    ENGINE_CONFIG_SCHEMA_VERSION
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EngineConfig {
+    /// Versioned control-plane schema (defaults to `1` for backwards compatibility).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     /// "live-mic" | "desktop-audio" | "pink-noise"
     pub source_mode: String,
     pub channels: Vec<InputChannel>,
     pub dsp: DspConfig,
     pub zones: Vec<SpeakerZone>,
     pub monitor: MonitorParams,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig {
+            schema_version: ENGINE_CONFIG_SCHEMA_VERSION,
+            source_mode: String::new(),
+            channels: Vec::new(),
+            dsp: DspConfig::default(),
+            zones: Vec::new(),
+            monitor: MonitorParams::default(),
+        }
+    }
 }
 
 impl EngineConfig {
@@ -605,6 +725,26 @@ pub struct EngineDeviceInfo {
     pub is_loopback: bool,
 }
 
+/// Lock-free real-time render callback timing & fault telemetry snapshot.
+#[derive(Clone, Copy, Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CallbackStats {
+    pub total_callbacks: u64,
+    pub total_frames: u64,
+    pub deadline_misses: u64,
+    pub graph_swaps: u64,
+    pub panic_recoveries: u64,
+    pub clip_samples: u64,
+    pub last_exec_us: u32,
+    pub avg_exec_us: u32,
+    pub p50_exec_us: u32,
+    pub p95_exec_us: u32,
+    pub p99_exec_us: u32,
+    pub max_exec_us: u32,
+    pub deadline_us: u32,
+    pub cpu_load_pct: f32,
+}
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineStatus {
@@ -618,6 +758,8 @@ pub struct EngineStatus {
     pub underruns: u64,
     pub overruns: u64,
     pub recoveries: u32,
+    pub reported_latency_ms: f32,
+    pub callback_stats: CallbackStats,
     pub last_error: Option<String>,
 }
 

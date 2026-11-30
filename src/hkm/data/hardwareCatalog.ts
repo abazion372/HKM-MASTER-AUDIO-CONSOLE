@@ -1,6 +1,8 @@
 import {
   type AcousticMeasurement,
   type BassDiConfig,
+  type ClarityConfig,
+  type ClarityProfileId,
   type DspConfig,
   type HardwareDevice,
   type InputChannel,
@@ -553,33 +555,123 @@ export const HARDWARE_CATALOG: HardwareDevice[] = [
   },
 ];
 
+export const CLARITY_PROFILES: Record<
+  Exclude<ClarityProfileId, 'custom'>,
+  { name: string; subtitle: string; config: ClarityConfig }
+> = {
+  'reference-pure': {
+    name: 'Reference Pure',
+    subtitle: 'Bit-transparent 64-bit unity wire with safety limiter only',
+    config: {
+      enabled: false,
+      profile: 'reference-pure',
+      deMudPct: 0,
+      focusPct: 0,
+      airSilkPct: 0,
+      deepBassPct: 0,
+      gluePct: 0,
+      spacePct: 0,
+      smallSpeakerGuard: false,
+      autoLoudnessMatch: true,
+    },
+  },
+  'studio-clarity': {
+    name: 'Studio Clarity',
+    subtitle: 'Universal HD enhancer — de-mud, transient focus, silky air & tight bass',
+    config: {
+      enabled: true,
+      profile: 'studio-clarity',
+      deMudPct: 45,
+      focusPct: 38,
+      airSilkPct: 35,
+      deepBassPct: 30,
+      gluePct: 35,
+      spacePct: 35,
+      smallSpeakerGuard: false,
+      autoLoudnessMatch: true,
+    },
+  },
+  'pc-speaker-pro': {
+    name: 'PC Speaker Pro',
+    subtitle: 'Psychoacoustic deep bass + 48 Hz cone guard for zero laptop speaker breakup',
+    config: {
+      enabled: true,
+      profile: 'pc-speaker-pro',
+      deMudPct: 50,
+      focusPct: 42,
+      airSilkPct: 42,
+      deepBassPct: 65,
+      gluePct: 38,
+      spacePct: 45,
+      smallSpeakerGuard: true,
+      autoLoudnessMatch: true,
+    },
+  },
+  'broadcast-voice': {
+    name: 'Broadcast Voice',
+    subtitle: 'Crisp preaching & vocal focus — dynamic de-mud, de-ess & room tightener',
+    config: {
+      enabled: true,
+      profile: 'broadcast-voice',
+      deMudPct: 65,
+      focusPct: 52,
+      airSilkPct: 28,
+      deepBassPct: 12,
+      gluePct: 48,
+      spacePct: 15,
+      smallSpeakerGuard: false,
+      autoLoudnessMatch: true,
+    },
+  },
+  'live-worship': {
+    name: 'Live Worship PA',
+    subtitle: 'Controlled full-band energy — mono-anchored sub, vocal pocket & open air',
+    config: {
+      enabled: true,
+      profile: 'live-worship',
+      deMudPct: 52,
+      focusPct: 40,
+      airSilkPct: 32,
+      deepBassPct: 24,
+      gluePct: 44,
+      spacePct: 35,
+      smallSpeakerGuard: false,
+      autoLoudnessMatch: true,
+    },
+  },
+};
+
+export const DEFAULT_CLARITY_CONFIG: ClarityConfig = {
+  ...CLARITY_PROFILES['studio-clarity'].config,
+};
+
 export const DEFAULT_DSP_CONFIG: DspConfig = {
   bypassed: false,
   inputTrimDb: 0,
-  hpfEnabled: true,
-  hpfHz: 95,
+  hpfEnabled: false,
+  hpfHz: 20,
   lpfEnabled: false,
-  lpfHz: 18500,
+  lpfHz: 20000,
   eqBands: [
-    { id: 'eq-1', label: 'Sub Trim', enabled: true, type: 'lowshelf', frequency: 80, gainDb: -1.5, q: 0.7 },
-    { id: 'eq-2', label: 'Mud Cut', enabled: true, type: 'peaking', frequency: 220, gainDb: -3.0, q: 2.2 },
-    { id: 'eq-3', label: 'Boxiness', enabled: true, type: 'peaking', frequency: 480, gainDb: -1.5, q: 2.5 },
-    { id: 'eq-4', label: 'Clarity', enabled: true, type: 'peaking', frequency: 2800, gainDb: 2.0, q: 1.4 },
-    { id: 'eq-5', label: 'Presence', enabled: true, type: 'peaking', frequency: 4800, gainDb: 1.5, q: 1.8 },
-    { id: 'eq-6', label: 'Air Shelf', enabled: true, type: 'highshelf', frequency: 10500, gainDb: 1.0, q: 0.7 },
+    { id: 'eq-1', label: 'Sub Trim', enabled: true, type: 'lowshelf', frequency: 80, gainDb: 0, q: 0.7 },
+    { id: 'eq-2', label: 'Mud Cut', enabled: true, type: 'peaking', frequency: 220, gainDb: 0, q: 2.2 },
+    { id: 'eq-3', label: 'Boxiness', enabled: true, type: 'peaking', frequency: 480, gainDb: 0, q: 2.5 },
+    { id: 'eq-4', label: 'Clarity', enabled: true, type: 'peaking', frequency: 2800, gainDb: 0, q: 1.4 },
+    { id: 'eq-5', label: 'Presence', enabled: true, type: 'peaking', frequency: 4800, gainDb: 0, q: 1.8 },
+    { id: 'eq-6', label: 'Air Shelf', enabled: true, type: 'highshelf', frequency: 10500, gainDb: 0, q: 0.7 },
   ],
   compressor: {
-    enabled: true,
+    enabled: false,
     thresholdDb: -18,
-    ratio: 3.2,
+    ratio: 2.5,
     attackMs: 12,
     releaseMs: 140,
-    makeupDb: 2.5,
+    makeupDb: 0,
   },
   limiter: {
     enabled: true,
     ceilingDb: -1.0,
-    releaseMs: 50,
+    releaseMs: 80,
   },
   gate: {
     enabled: false,
@@ -587,7 +679,7 @@ export const DEFAULT_DSP_CONFIG: DspConfig = {
     rangeDb: -24,
   },
   deEsser: {
-    enabled: true,
+    enabled: false,
     frequencyHz: 6200,
     thresholdDb: -22,
   },
@@ -596,14 +688,14 @@ export const DEFAULT_DSP_CONFIG: DspConfig = {
   masterDelayMs: 0,
   masterOutputGainDb: 0,
   smartAgc: {
-    enabled: true,
+    enabled: false,
     targetRmsDb: -18,
-    maxBoostDb: 14,
-    maxCutDb: 18,
+    maxBoostDb: 6,
+    maxCutDb: 12,
     gateFloorDb: -52,
   },
   qualityGate: {
-    enabled: true,
+    enabled: false,
     minQualityScorePct: 80,
     autoProtectOnFeedback: true,
     autoProtectOnClip: true,
@@ -695,10 +787,11 @@ export const DEFAULT_DSP_CONFIG: DspConfig = {
   },
   cleanStandby: {
     dcBlockerEnabled: true,
-    mainsHumNotch: '60hz',
-    adaptiveStandbyGate: true,
+    mainsHumNotch: 'off',
+    adaptiveStandbyGate: false,
     standbyGateThresholdDb: -64,
   },
+  clarity: DEFAULT_CLARITY_CONFIG,
 };
 
 export const SERVICE_PRESETS: ServicePreset[] = [
@@ -743,6 +836,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
       ],
       compressor: { enabled: true, thresholdDb: -21, ratio: 3.8, attackMs: 8, releaseMs: 120, makeupDb: 3.5 },
       gate: { enabled: true, thresholdDb: -46, rangeDb: -20 },
+      clarity: { ...CLARITY_PROFILES['broadcast-voice'].config },
     },
     broadcastDsp: {
       enabled: true,
@@ -776,6 +870,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
         { id: 'eq-6', label: 'Sparkle', enabled: true, type: 'highshelf', frequency: 12000, gainDb: 1.8, q: 0.7 },
       ],
       compressor: { enabled: true, thresholdDb: -15, ratio: 2.5, attackMs: 22, releaseMs: 180, makeupDb: 1.5 },
+      clarity: { ...CLARITY_PROFILES['live-worship'].config },
     },
     broadcastDsp: {
       enabled: true,
@@ -834,6 +929,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
       hpfHz: 120,
       gate: { enabled: true, thresholdDb: -44, rangeDb: -26 },
       compressor: { enabled: true, thresholdDb: -22, ratio: 3.5, attackMs: 10, releaseMs: 150, makeupDb: 3.0 },
+      clarity: { ...CLARITY_PROFILES['broadcast-voice'].config },
     },
     broadcastDsp: {
       enabled: true,
@@ -859,6 +955,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
       hpfHz: 40,
       limiter: { enabled: true, ceilingDb: -1.5, releaseMs: 35 },
       compressor: { enabled: true, thresholdDb: -14, ratio: 3.5, attackMs: 15, releaseMs: 130, makeupDb: 2.0 },
+      clarity: { ...CLARITY_PROFILES['live-worship'].config },
     },
     broadcastDsp: {
       enabled: true,
@@ -883,6 +980,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
       ...DEFAULT_DSP_CONFIG,
       hpfHz: 85,
       compressor: { enabled: true, thresholdDb: -19, ratio: 4.0, attackMs: 10, releaseMs: 110, makeupDb: 3.5 },
+      clarity: { ...CLARITY_PROFILES['broadcast-voice'].config },
     },
     broadcastDsp: {
       enabled: true,
@@ -906,6 +1004,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
     dsp: {
       ...DEFAULT_DSP_CONFIG,
       limiter: { enabled: true, ceilingDb: -3.0, releaseMs: 60 },
+      clarity: { ...CLARITY_PROFILES['reference-pure'].config },
     },
     broadcastDsp: {
       enabled: false,
@@ -1277,10 +1376,11 @@ export function buildChannelsForDevice(device: HardwareDevice): InputChannel[] {
       phantom48v: false,
       padDb: false,
       polarityInverted: false,
-      hpfHz: 80,
+      hpfHz: 20,
       pan: 0,
       noiseFloorDb: -96,
       gateThresholdDb: -48,
+      compEnabled: false,
       compThresholdDb: -18,
       compRatio: 3.0,
       eqLowDb: 0,

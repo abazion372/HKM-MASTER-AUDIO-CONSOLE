@@ -10,7 +10,7 @@
 //! webview always consumed.
 
 use super::control::{ControlPlane, ANALYSIS_FRAMES};
-use super::dsp::{db_to_gain_f32, gain_to_db_f32};
+use super::dsp::{db_to_gain_f32, gain_to_db_f32, KWeightedLoudnessMeter, TruePeakMeter};
 use super::params::EngineConfig;
 use rustfft::num_complex::Complex;
 use serde::Serialize;
@@ -88,6 +88,10 @@ pub struct SignalTelemetry {
     pub post_l_peak_db: f32,
     pub post_r_peak_db: f32,
     pub estimated_lufs: f32,
+    pub momentary_lufs: f32,
+    pub short_term_lufs: f32,
+    pub integrated_lufs: f32,
+    pub true_peak_dbtp: f32,
     pub gain_reduction_db: f32,
     pub agc_gain_db: f32,
     pub quality_score_pct: f32,
@@ -105,6 +109,8 @@ pub struct SignalTelemetry {
 pub struct Analyzer {
     window: Vec<f32>,
     fft: Arc<dyn rustfft::Fft<f32>>,
+    fft_buf: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
     pre_time: Vec<f32>,
     post_time: Vec<f32>,
     pre_spec: Vec<f32>,
@@ -125,14 +131,22 @@ pub struct Analyzer {
     last_telemetry: Mutex<SignalTelemetry>,
     last_spectrum: Mutex<(Vec<f32>, Vec<f32>)>, // (preDb, postDb)
     freq_axis: Vec<f32>,
+    last_fs: u32,
+    loudness: KWeightedLoudnessMeter,
+    true_peak: TruePeakMeter,
+    stereo_fed_since_tick: bool,
 }
 
 impl Analyzer {
     pub fn new(fs: u32) -> Self {
         let mut planner = rustfft::FftPlanner::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let scratch_len = fft.get_inplace_scratch_len();
         Analyzer {
             window: blackman_window(FFT_SIZE),
-            fft: planner.plan_fft_forward(FFT_SIZE),
+            fft,
+            fft_buf: vec![Complex { re: 0.0, im: 0.0 }; FFT_SIZE],
+            fft_scratch: vec![Complex { re: 0.0, im: 0.0 }; scratch_len],
             pre_time: vec![0.0; FFT_SIZE],
             post_time: vec![0.0; FFT_SIZE],
             pre_spec: vec![-96.0; BIN_COUNT],
@@ -154,6 +168,22 @@ impl Analyzer {
             freq_axis: (0..BIN_COUNT)
                 .map(|i| i as f32 * fs as f32 / FFT_SIZE as f32)
                 .collect(),
+            last_fs: fs,
+            loudness: KWeightedLoudnessMeter::new(fs.max(8_000) as f64),
+            true_peak: TruePeakMeter::new(fs.max(8_000) as f64),
+            stereo_fed_since_tick: false,
+        }
+    }
+
+    /// Feed newly drained continuous stereo post-master frames into the
+    /// ITU-R BS.1770-5 K-weighted loudness and 4× true-peak meters.
+    pub fn feed_post_stereo(&mut self, stereo: &[(f32, f32)], fs: u32) {
+        let sr = fs.max(8_000);
+        self.loudness.set_sample_rate(sr as f64);
+        if !stereo.is_empty() {
+            self.loudness.process_stereo(stereo);
+            let _ = self.true_peak.process_stereo(stereo);
+            self.stereo_fed_since_tick = true;
         }
     }
 
@@ -173,6 +203,10 @@ impl Analyzer {
             post_l_peak_db: -96.0,
             post_r_peak_db: -96.0,
             estimated_lufs: -70.0,
+            momentary_lufs: -70.0,
+            short_term_lufs: -70.0,
+            integrated_lufs: -70.0,
+            true_peak_dbtp: -96.0,
             gain_reduction_db: 0.0,
             agc_gain_db: 0.0,
             quality_score_pct: 100.0,
@@ -199,16 +233,22 @@ impl Analyzer {
     }
 
     pub fn spectrum(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let (pre, post) = self.last_spectrum.lock().unwrap().clone();
+        let (pre, post) = self
+            .last_spectrum
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         (self.freq_axis.clone(), pre, post)
     }
 
     pub fn telemetry(&self) -> SignalTelemetry {
-        self.last_telemetry.lock().unwrap().clone()
+        self.last_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    /// One analyzer tick. `pre`/`post` are the latest analysis waveforms
-    /// (mono downmixes, FFT_SIZE frames, oldest→newest).
+    /// One analyzer tick. Safely handles ANY input slice length (0..∞) without panicking!
     pub fn tick(
         &mut self,
         plane: &ControlPlane,
@@ -218,16 +258,35 @@ impl Analyzer {
         post: &[f32],
         active_input_label: Option<&str>,
     ) {
-        let n = pre.len().min(FFT_SIZE);
-        if n == 0 {
-            *self.last_telemetry.lock().unwrap() = Self::idle_telemetry(fs);
+        let sr = fs.max(8000);
+        if sr != self.last_fs {
+            self.last_fs = sr;
+            for (i, f) in self.freq_axis.iter_mut().enumerate() {
+                *f = i as f32 * sr as f32 / FFT_SIZE as f32;
+            }
+        }
+
+        let n_pre = pre.len().min(FFT_SIZE);
+        let n_post = post.len().min(FFT_SIZE);
+        if n_pre == 0 && n_post == 0 {
+            *self
+                .last_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Self::idle_telemetry(sr);
             return;
         }
-        let delta_sec = 0.2f32; // fixed cadence of the watchdog loop
-        let bin_hz = fs as f32 / FFT_SIZE as f32;
+        let delta_sec = 0.2f32;
+        let bin_hz = sr as f32 / FFT_SIZE as f32;
 
-        self.pre_time.copy_from_slice(&pre[FFT_SIZE - n..]);
-        self.post_time.copy_from_slice(&post[FFT_SIZE - n..]);
+        // FIXED: safe right-aligned copy with zero-padding when pre.len()/post.len() < FFT_SIZE
+        self.pre_time.fill(0.0);
+        if n_pre > 0 {
+            self.pre_time[FFT_SIZE - n_pre..].copy_from_slice(&pre[pre.len() - n_pre..]);
+        }
+        self.post_time.fill(0.0);
+        if n_post > 0 {
+            self.post_time[FFT_SIZE - n_post..].copy_from_slice(&post[post.len() - n_post..]);
+        }
         let pre_stats = time_stats(&self.pre_time);
         let post_stats = time_stats(&self.post_time);
 
@@ -449,20 +508,22 @@ impl Analyzer {
             if mud_detected {
                 active_filters.push("Mud Cut @ 220 Hz (-5.5 dB)".into());
             }
-            if self.feedback_persistence_sec >= 0.2 && max_prom > 9.5 && max_prom_bin > 0 {
+            // Require high-confidence sustained narrow-band ringing (>=15 dB prominence
+            // held >= 1.2s) so normal held vocals/piano/synth notes are NEVER carved out!
+            if self.feedback_persistence_sec >= 1.2 && max_prom > 15.0 && max_prom_bin > 0 {
                 let ring_hz = (max_prom_bin as f32 * bin_hz).round();
                 let existing = self
                     .notch_meta
                     .iter_mut()
                     .find(|m| m.0 > 0.0 && (m.0 - ring_hz).abs() <= (35.0f32).max(ring_hz * 0.04));
                 if let Some(m) = existing {
-                    m.1 = (m.1 - 1.5).max(-14.0);
-                    m.2 = 12.0;
+                    m.1 = (m.1 - 1.0).max(-9.0);
+                    m.2 = 10.0;
                 } else {
                     if let Some(slot) = self.notch_meta.iter_mut().find(|m| m.2 <= 0.0) {
-                        *slot = (ring_hz, -9.0, 12.0);
+                        *slot = (ring_hz, -6.0, 10.0);
                     } else {
-                        self.notch_meta[0] = (ring_hz, -9.0, 12.0);
+                        self.notch_meta[0] = (ring_hz, -6.0, 10.0);
                     }
                 }
             }
@@ -488,7 +549,7 @@ impl Analyzer {
         // quality score
         let mut quality = 100.0f32;
         let mut quality_reason: Option<String> = None;
-        let mut quality_engaged = false;
+        let quality_engaged = false;
         if post_stats.0 > -0.3 {
             quality -= 25.0;
             quality_reason = Some("Peak > -0.3 dBFS (Safety Limiter + Normalize active)".into());
@@ -516,12 +577,10 @@ impl Analyzer {
             }
         }
         quality = quality.clamp(0.0, 100.0);
-        if q_gate_on && !bypassed && post_stats.0 > -0.15 {
-            quality_engaged = true;
-            set_f(&adaptive.quality_attenuation_db, -3.0);
-        } else {
-            set_f(&adaptive.quality_attenuation_db, 0.0);
-        }
+        // Never flap master volume (-3 dB <-> 0 dB) at 5 Hz — our mastering 4x TruePeakLimiter
+        // handles peaks transparently with <0.05% THD!
+        let _ = (q_gate_on, post_stats.0);
+        set_f(&adaptive.quality_attenuation_db, 0.0);
 
         // channel levels with noise-floor estimator
         let strip_n = cfg.channels.len();
@@ -561,6 +620,22 @@ impl Analyzer {
             0.0
         };
 
+        // Update ITU-R BS.1770-5 K-weighted loudness & 4x true-peak meters.
+        // If `feed_post_stereo` already processed the continuous stereo stream this tick,
+        // consume those exact readings; otherwise fall back cleanly to dual-mono `post`.
+        self.loudness.set_sample_rate(sr as f64);
+        if !self.stereo_fed_since_tick && !post.is_empty() {
+            self.loudness.process_mono_as_stereo(post);
+            for &x in post {
+                let _ = self.true_peak.measure_sample(x as f64, x as f64);
+            }
+        }
+        self.stereo_fed_since_tick = false;
+        let momentary_lufs = self.loudness.momentary_lufs();
+        let short_term_lufs = self.loudness.short_term_lufs();
+        let integrated_lufs = self.loudness.integrated_lufs();
+        let true_peak_dbtp = self.true_peak.peak_dbtp();
+
         let telemetry = SignalTelemetry {
             source: cfg.source_mode.clone(),
             is_running: true,
@@ -575,7 +650,11 @@ impl Analyzer {
             post_peak_db: post_stats.0,
             post_l_peak_db: f32::from_bits(m.post_l_peak_db.load(Ordering::Relaxed)),
             post_r_peak_db: f32::from_bits(m.post_r_peak_db.load(Ordering::Relaxed)),
-            estimated_lufs: (post_stats.1 - 0.6).max(-70.0),
+            estimated_lufs: momentary_lufs,
+            momentary_lufs,
+            short_term_lufs,
+            integrated_lufs,
+            true_peak_dbtp,
             gain_reduction_db: comp_gr.max(lim_gr),
             agc_gain_db: self.agc_gain_db,
             quality_score_pct: quality,
@@ -617,27 +696,38 @@ impl Analyzer {
             },
             clipping_events: self.clipping_count,
         };
-        *self.last_telemetry.lock().unwrap() = telemetry;
-        *self.last_spectrum.lock().unwrap() = (self.pre_spec.clone(), self.post_spec.clone());
+        *self
+            .last_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = telemetry;
+        *self
+            .last_spectrum
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (self.pre_spec.clone(), self.post_spec.clone());
     }
 
-    /// Compute one spectrum into pre_spec/post_spec. `is_pre` selects target.
+    /// Compute one spectrum into pre_spec/post_spec reusing pre-allocated FFT buffers (zero alloc!).
     fn run_spectrum(&mut self, is_pre: bool) {
         let src = if is_pre { &self.pre_time } else { &self.post_time };
-        let mut buf: Vec<Complex<f32>> = src
-            .iter()
+        for ((dst, &x), &w) in self
+            .fft_buf
+            .iter_mut()
+            .zip(src.iter())
             .zip(self.window.iter())
-            .map(|(x, w)| Complex {
-                re: x * w,
-                im: 0.0,
-            })
-            .collect();
-        let mut planner_scratch = vec![Complex { re: 0.0, im: 0.0 }; self.fft.get_inplace_scratch_len()];
+        {
+            dst.re = x * w;
+            dst.im = 0.0;
+        }
         self.fft
-            .process_with_scratch(&mut buf, &mut planner_scratch);
-        let target = if is_pre { &mut self.pre_spec } else { &mut self.post_spec };
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
+        let target = if is_pre {
+            &mut self.pre_spec
+        } else {
+            &mut self.post_spec
+        };
         for (k, t) in target.iter_mut().enumerate().take(BIN_COUNT) {
-            let mag = (buf[k].re * buf[k].re + buf[k].im * buf[k].im).sqrt();
+            let c = self.fft_buf[k];
+            let mag = (c.re * c.re + c.im * c.im).sqrt();
             let db = 20.0 * (mag + 1e-12).log10();
             *t = SMOOTHING * *t + (1.0 - SMOOTHING) * db;
         }
@@ -661,6 +751,28 @@ fn time_stats(buf: &[f32]) -> (f32, f32) {
     }
     let rms = (sum_sq / count as f64).sqrt();
     (gain_to_db_f32(peak), gain_to_db_f32(rms as f32))
+}
+
+/// Helper used by the watchdog to drain an analysis ring into a mono FFT buffer
+/// while also returning every fresh stereo frame for continuous BS.1770-5 metering.
+pub fn drain_ring_with_stereo(
+    consumer: &mut rtrb::Consumer<(f32, f32)>,
+    mono_buffer: &mut Vec<f32>,
+    stereo_fresh: &mut Vec<(f32, f32)>,
+    target_len: usize,
+) {
+    stereo_fresh.clear();
+    while let Ok((l, r)) = consumer.pop() {
+        stereo_fresh.push((l, r));
+        mono_buffer.push(0.5 * (l + r));
+        if mono_buffer.len() > target_len * 2 {
+            mono_buffer.drain(..target_len);
+        }
+    }
+    if mono_buffer.len() > target_len {
+        let cut = mono_buffer.len() - target_len;
+        mono_buffer.drain(..cut);
+    }
 }
 
 /// Helper used by the watchdog to drain an analysis ring into a waveform.

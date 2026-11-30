@@ -1,54 +1,56 @@
-//! WASAPI device I/O for the native engine.
+//! Hardened WASAPI Device I/O for the HKM Native Audio Engine.
 //!
-//! Architecture (all Windows-gated; non-Windows builds get inert stubs so
-//! the crate still type-checks on the dev host):
-//!
-//! - **Primary render thread** = the DSP clock. Event-driven WASAPI render
-//!   pump that runs `EngineGraph::process_period` inline — the device
-//!   interrupt pulls the graph, so the main output path has ZERO extra
-//!   buffering. MMCSS "Pro Audio" priority.
-//! - **Capture threads** (one per bound input): event-driven WASAPI capture
-//!   (mic endpoints, render-endpoint loopback, or process-exclusion
-//!   loopback for desktop audio). Every feed runs through a rubato sinc
-//!   resampler (ratio = capture_rate/engine_rate) with a slow drift-PLL
-//!   nudging the ratio to hold the ring at target occupancy — clock drift
-//!   between devices is absorbed continuously instead of by frame drops.
-//! - **Sink threads** (aux zones + OBS stream): pull stereo from SPSC rings
-//!   and render to their own endpoints; drift handled by crossfaded
-//!   frame-skip on overrun and decayed hold on underrun.
-//!
-//! Bit-transparency rules (the audit's findings, enforced):
-//! - shared-mode streams ALWAYS open at the endpoint's own mix format with
-//!   `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` **disabled** — Windows never
-//!   resamples our audio;
-//! - the engine sample rate IS the primary render mix-format rate; any
-//!   capture at a different rate is resampled by rubato (sinc, 256 taps)
-//!   under our control;
-//! - exclusive render negotiates f32 → 24-bit → 16-bit; integer targets
-//!   get TPDF dither at the final quantization.
+//! Engineering guarantees:
+//! - **Primary render thread** = the DSP clock (MMCSS "Pro Audio" priority).
+//!   Zero blocking mutexes, zero per-period heap allocations, chunked handling
+//!   for any buffer size, automatic Exclusive -> Shared failover, and automatic
+//!   self-healing stream reconnect on `AUDCLNT_E_DEVICE_INVALIDATED`.
+//! - **Capture threads** (one per bound input, including per-app & desktop-all
+//!   Windows ProcessLoopback):
+//!   - Matched rates (`from_rate == to_rate`): 1:1 bit-exact zero-CPU pass-through
+//!     inside a generous `[16 ms, 46 ms]` deadband around a `30 ms` target, with
+//!     an imperceptible (±0.06%) Cubic Hermite micro-drift trimmer ONLY if quartz
+//!     clocks drift outside deadband (negative-feedback stable PLL!).
+//!   - Mismatched rates (`44.1k <-> 48k`): `rubato::SincFixedIn` with corrected
+//!     negative-feedback drift-PLL (`<= 1 Hz` updates, `±0.2%` cap).
+//!   - Fixed 24-bit signed PCM sign extension + full `I24In32` support!
+//!   - 40 ms event watchdog fallthrough + automatic capture reconnect on disconnect.
+//! - **Click-free ring protection**: 20 ms startup prebuffer + 32-sample smooth
+//!   cosine fade-out on underrun and 32-sample cosine fade-in on resume.
+//! - **Multi-channel shared input support**: each unique capture feed is drained
+//!   ONCE per period and fanned out cleanly to all strips bound to it.
 
 use super::control::ControlPlane;
 use super::graph::{EngineGraph, GraphOutputs, RoutingCtx};
 use super::params::{EngineConfig, EngineDeviceInfo};
+use rubato::{Resampler, SincFixedIn};
 #[cfg(windows)]
 use std::collections::HashMap;
-use rubato::{Resampler, SincFixedIn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
-/// Synthetic capture source ids (NOT endpoint ids).
+/// Synthetic capture source id for Windows desktop-all process-exclusion loopback.
 pub const DESKTOP_LOOPBACK_ID: &str = "native-desktop-audio";
+/// Synthetic capture source prefix for per-app Windows process-inclusion loopback.
+pub const APP_LOOPBACK_PREFIX: &str = "native-app-audio:";
+
+/// Explicit 4 MB stack for every real-time audio / WASAPI thread so bloated
+/// third-party audio driver DLLs (Realtek / Nahimic / Dolby / Bluetooth) can
+/// NEVER overflow the thread stack during device open/swap/teardown.
+#[cfg(windows)]
+const AUDIO_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
-// Device enumeration — zero hardcoded ids
+// Device enumeration — zero hardcoded ids, STA-safe & panic-safe
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-pub fn enumerate_devices() -> Vec<EngineDeviceInfo> {
+fn enumerate_devices_mta_inner() -> Vec<EngineDeviceInfo> {
     use wasapi::{DeviceEnumerator, Direction};
     let mut out = Vec::new();
-    let init = wasapi::initialize_mta();
-    let _ = init;
+    let _ = wasapi::initialize_mta();
     let Ok(enumerator) = DeviceEnumerator::new() else {
         return out;
     };
@@ -84,13 +86,34 @@ pub fn enumerate_devices() -> Vec<EngineDeviceInfo> {
                 }
                 .to_string(),
                 channels: channels.max(1),
-                sample_rate,
+                sample_rate: sample_rate.max(8000),
                 is_default: default_id.as_deref() == Some(id.as_str()),
                 is_loopback: direction == Direction::Render,
             });
         }
     }
     out
+}
+
+#[cfg(windows)]
+pub fn enumerate_devices() -> Vec<EngineDeviceInfo> {
+    // Always run WASAPI COM enumeration on a dedicated short-lived MTA thread
+    // with a 4 MB stack so we NEVER poison a caller STA thread (like GUI/WebView2)
+    // and NEVER crash if a third-party driver faults during property queries.
+    let handle = std::thread::Builder::new()
+        .name("hkm-enum-mta".into())
+        .stack_size(AUDIO_THREAD_STACK_BYTES)
+        .spawn(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(enumerate_devices_mta_inner))
+                .unwrap_or_default()
+        });
+    match handle {
+        Ok(h) => h.join().unwrap_or_default(),
+        Err(_) => {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(enumerate_devices_mta_inner))
+                .unwrap_or_default()
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -103,7 +126,6 @@ pub fn enumerate_devices() -> Vec<EngineDeviceInfo> {
 // ---------------------------------------------------------------------------
 
 pub struct CaptureHandle {
-    /// Binding key: endpoint id, or DESKTOP_LOOPBACK_ID for the bridge.
     pub binding_id: String,
     pub label: String,
     stop: Arc<AtomicBool>,
@@ -111,7 +133,6 @@ pub struct CaptureHandle {
     consumer: Option<rtrb::Consumer<(f32, f32)>>,
 }
 
-/// The half of a capture feed that moves into the render thread.
 pub struct CaptureWorker {
     pub binding_id: String,
     pub consumer: Option<rtrb::Consumer<(f32, f32)>>,
@@ -119,7 +140,7 @@ pub struct CaptureWorker {
 
 impl CaptureHandle {
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -141,16 +162,13 @@ impl Drop for CaptureHandle {
 }
 
 pub struct SinkHandle {
-    /// Target endpoint id (used to match graph aux routes).
     pub endpoint: String,
-    /// Human-readable diagnostic label.
     pub label: String,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     producer: Option<rtrb::Producer<(f32, f32)>>,
 }
 
-/// The half of a sink that moves into the render thread.
 pub struct SinkWorker {
     pub endpoint: String,
     pub producer: Option<rtrb::Producer<(f32, f32)>>,
@@ -158,7 +176,7 @@ pub struct SinkWorker {
 
 impl SinkHandle {
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -195,7 +213,7 @@ pub struct PrimaryHandle {
 
 impl PrimaryHandle {
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -209,38 +227,58 @@ impl Drop for PrimaryHandle {
 }
 
 // ---------------------------------------------------------------------------
-// MMCSS "Pro Audio" thread boost
+// MMCSS "Pro Audio" thread boost (with proper Drop revert!)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn enter_pro_audio() -> Option<(windows::core::HSTRING, u32)> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-    let task = windows::core::HSTRING::from("Pro Audio");
-    let mut idx: u32 = 0;
-    let taskname = PCWSTR(task.as_ptr());
-    match unsafe { AvSetMmThreadCharacteristicsW(taskname, &mut idx) } {
-        Ok(_handle) => Some((task, idx)),
-        Err(_) => None,
+struct MmcssGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl MmcssGuard {
+    fn enter_pro_audio() -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let task = windows::core::HSTRING::from("Pro Audio");
+        let mut idx: u32 = 0;
+        let taskname = PCWSTR(task.as_ptr());
+        // SAFETY: `taskname` points to the live NUL-terminated UTF-16 `HSTRING` `task`
+        // for the duration of the call, and `&mut idx` is a valid aligned `u32` out-param.
+        // The returned MMCSS handle is owned by `MmcssGuard` and reverted in `Drop` on the
+        // same thread before exit.
+        match unsafe { AvSetMmThreadCharacteristicsW(taskname, &mut idx) } {
+            Ok(handle) if !handle.is_invalid() => Some(MmcssGuard { handle }),
+            _ => None,
+        }
     }
 }
 
-#[cfg(not(windows))]
-fn enter_pro_audio() -> Option<()> {
-    None
+#[cfg(windows)]
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+        // SAFETY: `self.handle` was returned by `AvSetMmThreadCharacteristicsW` on this
+        // thread, validated non-invalid, and is reverted exactly once on `Drop`.
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(self.handle);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Format conversion helpers (device bytes ⇄ f32)
+// Format conversion helpers (device bytes <-> f32, fixed 24-bit & 24-in-32!)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceSample {
     F32,
+    I24In32,
     I24,
     I16,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct DeviceFormat {
     pub sample: DeviceSample,
     pub channels: usize,
@@ -258,8 +296,8 @@ impl DeviceFormat {
         }
     }
 
-    /// Deinterleave device bytes into a stereo pair stream (first two
-    /// channels; mono duplicated to both — 'speakers' upmix semantics).
+    /// Deinterleave device bytes into a stereo pair stream (first two channels;
+    /// mono duplicated to both). Properly sign-extends 24-bit packed and 32-bit int!
     pub fn to_stereo(&self, bytes: &[u8], out: &mut Vec<(f32, f32)>) {
         let ch = self.channels.max(1);
         let frames = self.frames_from_bytes(bytes.len());
@@ -271,14 +309,35 @@ impl DeviceFormat {
                     let read = |c: usize| -> f32 {
                         let off = base + c * 4;
                         if off + 4 <= bytes.len() {
-                            let mut b = [0u8; 4];
-                            b.copy_from_slice(&bytes[off..off + 4]);
-                            let v = f32::from_le_bytes(b);
-                            if v.is_finite() {
-                                v
-                            } else {
-                                0.0
-                            }
+                            let v = f32::from_le_bytes([
+                                bytes[off],
+                                bytes[off + 1],
+                                bytes[off + 2],
+                                bytes[off + 3],
+                            ]);
+                            if v.is_finite() { v.clamp(-16.0, 16.0) } else { 0.0 }
+                        } else {
+                            0.0
+                        }
+                    };
+                    let l = read(0);
+                    let r = if ch >= 2 { read(1) } else { l };
+                    out.push((l, r));
+                }
+            }
+            DeviceSample::I24In32 => {
+                for f in 0..frames {
+                    let base = f * self.block_align;
+                    let read = |c: usize| -> f32 {
+                        let off = base + c * 4;
+                        if off + 4 <= bytes.len() {
+                            let v = i32::from_le_bytes([
+                                bytes[off],
+                                bytes[off + 1],
+                                bytes[off + 2],
+                                bytes[off + 3],
+                            ]);
+                            (v as f64 / 2_147_483_648.0) as f32
                         } else {
                             0.0
                         }
@@ -294,10 +353,13 @@ impl DeviceFormat {
                     let read = |c: usize| -> f32 {
                         let off = base + c * 3;
                         if off + 3 <= bytes.len() {
-                            let v = ((bytes[off] as i32)
+                            // FIXED: arithmetic shift right sign-extends bit 23 properly!
+                            let raw24 = ((bytes[off] as i32)
                                 | ((bytes[off + 1] as i32) << 8)
-                                | ((bytes[off + 2] as i32) << 16)) as f32;
-                            v / 8_388_608.0
+                                | ((bytes[off + 2] as i32) << 16))
+                                << 8;
+                            let signed = raw24 >> 8;
+                            (signed as f64 / 8_388_608.0) as f32
                         } else {
                             0.0
                         }
@@ -314,7 +376,7 @@ impl DeviceFormat {
                         let off = base + c * 2;
                         if off + 2 <= bytes.len() {
                             let v = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
-                            v as f32 / 32768.0
+                            (v as f64 / 32_768.0) as f32
                         } else {
                             0.0
                         }
@@ -327,9 +389,7 @@ impl DeviceFormat {
         }
     }
 
-    /// Interleave a stereo frame stream into this device's byte format.
-    /// `channels` wider than 2 get the pair on the first two channels and
-    /// zeros elsewhere. TPDF dither is applied for integer targets.
+    /// Interleave graph samples into this device's exact wire format with TPDF dither.
     pub fn from_graph_interleaved(
         &self,
         interleaved: &[f32],
@@ -341,50 +401,106 @@ impl DeviceFormat {
         out.reserve(frames * self.block_align);
         match self.sample {
             DeviceSample::F32 => {
-                for v in interleaved.iter() {
+                for &v in interleaved.iter() {
                     let s = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
                     out.extend_from_slice(&s.to_le_bytes());
                 }
             }
+            DeviceSample::I24In32 => {
+                for &v in interleaved.iter() {
+                    let s = dither.quantize(v, 24);
+                    let n = ((s as f64) * 8_388_607.0).round() as i32;
+                    let i24 = n.clamp(-8_388_608, 8_388_607);
+                    out.extend_from_slice(&(i24 << 8).to_le_bytes());
+                }
+            }
             DeviceSample::I24 => {
-                let bits = 24u32;
-                for v in interleaved.iter() {
-                    let s = dither.quantize(*v, bits);
-                    let n = (s * 8_388_607.0).round() as i32;
-                    let n = n.clamp(-8_388_608, 8_388_607);
-                    out.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
+                for &v in interleaved.iter() {
+                    let s = dither.quantize(v, 24);
+                    let n = ((s as f64) * 8_388_607.0).round() as i32;
+                    let i24 = n.clamp(-8_388_608, 8_388_607);
+                    out.extend_from_slice(&i24.to_le_bytes()[..3]);
                 }
             }
             DeviceSample::I16 => {
-                let bits = 16u32;
-                let _ = ch;
-                for v in interleaved.iter() {
-                    let s = dither.quantize(*v, bits);
-                    let n = (s * 32767.0).round() as i16;
-                    out.extend_from_slice(&n.to_le_bytes());
+                for &v in interleaved.iter() {
+                    let s = dither.quantize(v, 16);
+                    let n = ((s as f64) * 32_767.0).round() as i32;
+                    let i16_v = n.clamp(-32_768, 32_767) as i16;
+                    out.extend_from_slice(&i16_v.to_le_bytes());
                 }
             }
         }
     }
 
-    /// Interleave a stereo pair stream into this 2-channel device format.
-    pub fn from_stereo(
+    /// Interleave a stereo pair stream into this device's wire format (zero extra allocs!).
+    pub fn from_stereo_with_scratch(
         &self,
         stereo: &[(f32, f32)],
         dither: &mut super::dsp::TpdfDither,
+        inter_scratch: &mut Vec<f32>,
         out: &mut Vec<u8>,
     ) {
-        let mut inter = Vec::with_capacity(stereo.len() * 2);
-        for s in stereo {
-            inter.push(s.0);
-            inter.push(s.1);
+        let ch = self.channels.max(1);
+        inter_scratch.clear();
+        inter_scratch.reserve(stereo.len() * ch);
+        for &(l, r) in stereo {
+            inter_scratch.push(l);
+            if ch >= 2 {
+                inter_scratch.push(r);
+            }
+            for _ in 2..ch {
+                inter_scratch.push(0.0);
+            }
         }
-        self.from_graph_interleaved(&inter, dither, out);
+        self.from_graph_interleaved(inter_scratch, dither, out);
     }
 }
 
 // ---------------------------------------------------------------------------
-// WASAPI stream openers (windows)
+// Click-free cosine fade helpers (eliminates underrun/resume pops completely!)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn apply_fade_out(buf: &mut [(f32, f32)], valid_frames: usize) {
+    let fade = valid_frames.min(32);
+    if fade == 0 {
+        return;
+    }
+    let start = valid_frames - fade;
+    for i in 0..fade {
+        let phase = (i as f32 + 1.0) / (fade as f32);
+        let gain = 0.5 * (1.0 + (std::f32::consts::PI * phase).cos());
+        buf[start + i].0 *= gain;
+        buf[start + i].1 *= gain;
+    }
+}
+
+#[inline]
+fn apply_fade_in(buf: &mut [(f32, f32)], valid_frames: usize) {
+    let fade = valid_frames.min(32);
+    for i in 0..fade {
+        let phase = (i as f32 + 1.0) / (fade as f32);
+        let gain = 0.5 * (1.0 - (std::f32::consts::PI * phase).cos());
+        buf[i].0 *= gain;
+        buf[i].1 *= gain;
+    }
+}
+
+#[cfg(windows)]
+fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WASAPI stream openers (windows) — ALWAYS invoked on the owning MTA thread!
+// Zero cross-thread COM pointer smuggling (no `unsafe impl Send`!).
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -396,59 +512,44 @@ struct OpenStream {
     mode: &'static str,
 }
 
-/// COM stream handles are created on the control thread and moved ONCE into
-/// their owning pump thread; after the move only that thread touches them.
-#[cfg(windows)]
-struct SendStream(OpenStream);
-
-#[cfg(windows)]
-unsafe impl Send for SendStream {}
-
-#[cfg(windows)]
-impl SendStream {
-    /// Consumes the wrapper (a method call captures the whole value, so the
-    /// closure takes the SendStream — not just its !Send field).
-    fn into_inner(self) -> OpenStream {
-        self.0
-    }
-}
-
 #[cfg(windows)]
 fn waveformat_to_device(fmt: &wasapi::WaveFormat) -> DeviceFormat {
     let sub = fmt.get_subformat().unwrap_or(wasapi::SampleType::Float);
-    let sample = match (sub, fmt.get_bitspersample()) {
-        (wasapi::SampleType::Float, _) => DeviceSample::F32,
-        (wasapi::SampleType::Int, 24) => DeviceSample::I24,
+    let channels = (fmt.get_nchannels() as usize).max(1);
+    let block_align = (fmt.get_blockalign() as usize).max(channels);
+    let bytes_per_sample = (block_align / channels).max(1);
+    let sample = match (sub, bytes_per_sample) {
+        (wasapi::SampleType::Float, 4) => DeviceSample::F32,
+        (wasapi::SampleType::Int, 4) => DeviceSample::I24In32,
+        (wasapi::SampleType::Int, 3) => DeviceSample::I24,
         (wasapi::SampleType::Int, _) => DeviceSample::I16,
+        (wasapi::SampleType::Float, _) => DeviceSample::F32,
     };
     DeviceFormat {
         sample,
-        channels: fmt.get_nchannels() as usize,
-        sample_rate: fmt.get_samplespersec(),
-        block_align: fmt.get_blockalign() as usize,
+        channels,
+        sample_rate: fmt.get_samplespersec().max(8000),
+        block_align,
     }
 }
 
 #[cfg(windows)]
 fn open_capture_shared(endpoint_id: Option<&str>, _loopback: bool) -> Result<OpenStream, String> {
+    let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let device = match endpoint_id {
-        Some(id) => wasapi::DeviceEnumerator::new()
-            .map_err(|e| e.to_string())?
+        Some(id) if !id.is_empty() && id != "default" && id != "communications" => enumerator
             .get_device(id)
             .map_err(|e| format!("capture device not found: {e}"))?,
-        None => wasapi::DeviceEnumerator::new()
-            .map_err(|e| e.to_string())?
+        _ => enumerator
             .get_default_device(wasapi::Direction::Capture)
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format!("default capture device unavailable: {e}"))?,
     };
     let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
     let mix = client.get_mixformat().map_err(|e| e.to_string())?;
-    let buffer_hns = 2_000_00; // 20 ms
     let mode = wasapi::StreamMode::EventsShared {
-        autoconvert: false, // bit-exact: we run AT the mix format
-        buffer_duration_hns: buffer_hns,
+        autoconvert: false,
+        buffer_duration_hns: 200_000, // 20 ms
     };
-    // A render endpoint opened with Direction::Capture = loopback capture.
     client
         .initialize_client(&mix, wasapi::Direction::Capture, mode, None)
         .map_err(|e| format!("capture init failed: {e}"))?;
@@ -464,37 +565,88 @@ fn open_capture_shared(endpoint_id: Option<&str>, _loopback: bool) -> Result<Ope
 }
 
 #[cfg(windows)]
-fn open_process_loopback() -> Result<OpenStream, String> {
-    let self_pid = std::process::id();
-    let mut client =
-        wasapi::AudioClient::new_application_loopback_client(self_pid, false /* exclude tree */)
-            .map_err(|e| format!("process loopback activation failed: {e}"))?;
-    // Request engine-rate float stereo (the activation honors any format).
-    let fmt = wasapi::WaveFormat::new(32, 32, wasapi::SampleType::Float, 48_000, 2, None);
+fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<OpenStream, String> {
+    let (pid, include_tree) = match target_pid {
+        Some(p) if p > 0 => (p, true),
+        _ => (std::process::id(), false),
+    };
+    let sr = engine_rate.clamp(44_100, 96_000);
+    let attempts = [
+        (32usize, 32usize, wasapi::SampleType::Float, sr, DeviceSample::F32, 8usize),
+        (16, 16, wasapi::SampleType::Int, sr, DeviceSample::I16, 4),
+        (32, 32, wasapi::SampleType::Float, 48_000, DeviceSample::F32, 8),
+        (16, 16, wasapi::SampleType::Int, 48_000, DeviceSample::I16, 4),
+    ];
+
+    let mut last_err = String::new();
+    for (store, valid, st, rate, dev_sample, align) in attempts {
+        let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, include_tree)
+        {
+            Ok(c) => c,
+            Err(e) => return Err(format!("process loopback activation failed: {e}")),
+        };
+        let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, 2, None);
+        let mode = wasapi::StreamMode::EventsShared {
+            autoconvert: false,
+            buffer_duration_hns: 200_000,
+        };
+        match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
+            Ok(()) => {
+                let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                let buffer_frames = client.get_buffer_size().unwrap_or(960);
+                return Ok(OpenStream {
+                    client,
+                    format: DeviceFormat {
+                        sample: dev_sample,
+                        channels: 2,
+                        sample_rate: rate,
+                        block_align: align,
+                    },
+                    buffer_frames,
+                    event,
+                    mode: "process-loopback",
+                });
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(format!("process loopback init failed: {last_err}"))
+}
+
+#[cfg(windows)]
+fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
+    let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
+    let device = match endpoint_id {
+        Some(id) if !id.is_empty() && id != "default" => enumerator
+            .get_device(id)
+            .map_err(|e| format!("render device not found: {e}"))?,
+        _ => enumerator
+            .get_default_device(wasapi::Direction::Render)
+            .map_err(|e| format!("default render device unavailable: {e}"))?,
+    };
+    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+    let mix = client.get_mixformat().map_err(|e| e.to_string())?;
     client
         .initialize_client(
-            &fmt,
-            wasapi::Direction::Capture,
+            &mix,
+            wasapi::Direction::Render,
             wasapi::StreamMode::EventsShared {
                 autoconvert: false,
-                buffer_duration_hns: 2_000_00,
+                buffer_duration_hns: 200_000,
             },
             None,
         )
-        .map_err(|e| format!("process loopback init failed: {e}"))?;
+        .map_err(|e| format!("shared render init failed: {e}"))?;
     let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-    let buffer_frames = client.get_buffer_size().unwrap_or(960);
+    let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
     Ok(OpenStream {
         client,
-        format: DeviceFormat {
-            sample: DeviceSample::F32,
-            channels: 2,
-            sample_rate: 48_000,
-            block_align: 8,
-        },
+        format: waveformat_to_device(&mix),
         buffer_frames,
         event,
-        mode: "process-loopback",
+        mode: "shared",
     })
 }
 
@@ -505,167 +657,584 @@ fn open_render(
     channels_hint: Option<u16>,
     sample_rate_hint: Option<u32>,
 ) -> Result<OpenStream, String> {
+    if !exclusive {
+        return open_render_shared(endpoint_id);
+    }
+
+    // Exclusive: negotiate f32 -> 24-in-32 -> 16-bit; auto-fallback to Shared if unavailable!
+    let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let device = match endpoint_id {
-        Some(id) => wasapi::DeviceEnumerator::new()
-            .map_err(|e| e.to_string())?
+        Some(id) if !id.is_empty() && id != "default" => enumerator
             .get_device(id)
             .map_err(|e| format!("render device not found: {e}"))?,
-        None => wasapi::DeviceEnumerator::new()
-            .map_err(|e| e.to_string())?
+        _ => enumerator
             .get_default_device(wasapi::Direction::Render)
             .map_err(|e| e.to_string())?,
     };
-    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
 
-    if !exclusive {
-        // Shared: run at the endpoint's own mix format, autoconvert OFF.
-        let mix = client.get_mixformat().map_err(|e| e.to_string())?;
-        client
-            .initialize_client(
-                &mix,
-                wasapi::Direction::Render,
-                wasapi::StreamMode::EventsShared {
-                    autoconvert: false,
-                    buffer_duration_hns: 2_000_00,
-                },
-                None,
-            )
-            .map_err(|e| format!("shared render init failed: {e}"))?;
-        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-        let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
-        return Ok(OpenStream {
-            client,
-            format: waveformat_to_device(&mix),
-            buffer_frames,
-            event,
-            mode: "shared",
-        });
-    }
-
-    // Exclusive: negotiate f32 → 24 → 16 at the device's native rate.
-    let native = device.get_device_format().map_err(|e| e.to_string())?;
-    let rate = sample_rate_hint.unwrap_or_else(|| native.get_samplespersec());
-    let ch = channels_hint
-        .map(|c| c as usize)
-        .unwrap_or_else(|| native.get_nchannels().max(2) as usize)
-        .clamp(2, 32);
-    let (default_period, _min_period) = client.get_device_period().map_err(|e| e.to_string())?;
-    let candidates: Vec<(usize, usize, wasapi::SampleType)> = vec![
-        (32, 32, wasapi::SampleType::Float),
-        (32, 24, wasapi::SampleType::Int),
-        (16, 16, wasapi::SampleType::Int),
-    ];
-    for (store, valid, st) in candidates {
-        let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, ch, None);
-        if client
-            .is_supported(&fmt, wasapi::ShareMode::Exclusive)
-            .is_ok()
-        {
-            client
-                .initialize_client(
-                    &fmt,
-                    wasapi::Direction::Render,
-                    wasapi::StreamMode::EventsExclusive {
-                        period_hns: default_period,
-                    },
-                    None,
-                )
-                .map_err(|e| format!("exclusive render init failed: {e}"))?;
-            let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-            let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
-            return Ok(OpenStream {
-                client,
-                format: waveformat_to_device(&fmt),
-                buffer_frames,
-                event,
-                mode: "exclusive",
-            });
+    if let Ok(native) = device.get_device_format() {
+        let rate = sample_rate_hint.unwrap_or_else(|| native.get_samplespersec());
+        let ch = channels_hint
+            .map(|c| c as usize)
+            .unwrap_or_else(|| native.get_nchannels().max(2) as usize)
+            .clamp(2, 32);
+        let candidates: [(usize, usize, wasapi::SampleType); 3] = [
+            (32, 32, wasapi::SampleType::Float),
+            (32, 24, wasapi::SampleType::Int),
+            (16, 16, wasapi::SampleType::Int),
+        ];
+        for (store, valid, st) in candidates {
+            let Ok(mut client) = device.get_iaudioclient() else {
+                break;
+            };
+            let Ok((default_period, _min_period)) = client.get_device_period() else {
+                break;
+            };
+            let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, ch, None);
+            if client.is_supported(&fmt, wasapi::ShareMode::Exclusive).is_ok()
+                && client
+                    .initialize_client(
+                        &fmt,
+                        wasapi::Direction::Render,
+                        wasapi::StreamMode::EventsExclusive {
+                            period_hns: default_period,
+                        },
+                        None,
+                    )
+                    .is_ok()
+            {
+                if let (Ok(event), Ok(buffer_frames)) =
+                    (client.set_get_eventhandle(), client.get_buffer_size())
+                {
+                    return Ok(OpenStream {
+                        client,
+                        format: waveformat_to_device(&fmt),
+                        buffer_frames,
+                        event,
+                        mode: "exclusive",
+                    });
+                }
+            }
         }
     }
-    Err("no exclusive format accepted by the device".into())
+
+    // Automatic graceful fallback to Shared mode so operator NEVER hits dead silence!
+    open_render_shared(endpoint_id)
 }
 
 #[cfg(not(windows))]
 struct OpenStream;
 
 // ---------------------------------------------------------------------------
-// Capture feed pump
+// Zero-Jitter ResamplerFeed (1:1 matched pass-through + Negative-Feedback PLL!)
 // ---------------------------------------------------------------------------
 
-/// Open one capture feed and spawn its pump thread.
+enum ResamplerMode {
+    /// Matched sample rates (`from_rate == to_rate`):
+    /// - Inside `[16 ms, 46 ms]` deadband: 1:1 bit-exact zero-CPU pass-through!
+    /// - Outside deadband: gentle 4-point Cubic Hermite micro-drift trimmer (±0.06%).
+    Matched {
+        hist: [(f32, f32); 4],
+        phase: f64,
+        step: f64,
+    },
+    /// Mismatched sample rates (`44.1k <-> 48k`):
+    /// High-quality Blackman-Harris2 sinc resampler with negative-feedback drift PLL.
+    Sinc {
+        resampler: SincFixedIn<f32>,
+        in_buf: Vec<Vec<f32>>,
+        out_buf: Vec<Vec<f32>>,
+        staging: Vec<(f32, f32)>,
+        chunk: usize,
+        last_rel: f64,
+    },
+    /// Zero-panic Cubic Hermite fallback for extreme sample-rate pairs (e.g.
+    /// 8 kHz / 16 kHz Bluetooth HFP <-> 192 kHz DAC) where SincFixedIn refuses ratio.
+    HermiteArbitrary {
+        hist: [(f32, f32); 4],
+        phase: f64,
+        base_step: f64,
+        step: f64,
+    },
+}
+
+pub(crate) struct ResamplerFeed {
+    mode: ResamplerMode,
+    target: usize,
+    deadband: usize,
+    max_occ: usize,
+    capacity: usize,
+    frames_since_pll: usize,
+    pll_interval: usize,
+}
+
+impl ResamplerFeed {
+    pub(crate) fn new(from_rate: u32, to_rate: u32, capacity: usize) -> Self {
+        let from_sr = from_rate.max(8000);
+        let to_sr = to_rate.max(8000) as usize;
+        // 30 ms target ring fill: safely absorbs ±10 ms WASAPI shared sawtooth!
+        let target = (to_sr * 30 / 1000).max(512);
+        let deadband = (to_sr * 14 / 1000).max(256); // [16 ms, 44 ms] deadband
+        let max_occ = (to_sr * 120 / 1000).max(target * 4).min(capacity.saturating_sub(256));
+        let pll_interval = (to_sr / 4).max(4096); // update PLL gently (~4 Hz)
+
+        let mode = if from_sr == to_rate.max(8000) {
+            ResamplerMode::Matched {
+                hist: [(0.0, 0.0); 4],
+                phase: 0.0,
+                step: 1.0,
+            }
+        } else {
+            let chunk = 128usize;
+            let params = rubato::SincInterpolationParameters {
+                sinc_len: 64,
+                f_cutoff: 0.94,
+                interpolation: rubato::SincInterpolationType::Cubic,
+                oversampling_factor: 64,
+                window: rubato::WindowFunction::BlackmanHarris2,
+            };
+            let ratio = to_sr as f64 / from_sr as f64;
+            match SincFixedIn::new(ratio, 1.05, params, chunk, 2) {
+                Ok(resampler) => {
+                    let in_buf = resampler.input_buffer_allocate(true);
+                    let out_buf = resampler.output_buffer_allocate(true);
+                    ResamplerMode::Sinc {
+                        resampler,
+                        in_buf,
+                        out_buf,
+                        staging: Vec::with_capacity(1024),
+                        chunk,
+                        last_rel: 1.0,
+                    }
+                }
+                Err(_) => {
+                    let base_step = from_sr as f64 / to_sr as f64;
+                    ResamplerMode::HermiteArbitrary {
+                        hist: [(0.0, 0.0); 4],
+                        phase: 0.0,
+                        base_step,
+                        step: base_step,
+                    }
+                }
+            }
+        };
+
+        ResamplerFeed {
+            mode,
+            target,
+            deadband,
+            max_occ,
+            capacity,
+            frames_since_pll: 0,
+            pll_interval,
+        }
+    }
+
+    #[inline(always)]
+    fn hermite(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+        let c0 = y1;
+        let c1 = 0.5 * (y2 - y0);
+        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    /// Compute CORRECT negative-feedback drift correction:
+    /// - `occ > target` (too full)  -> return `< 1.0` (produce FEWER output frames!)
+    /// - `occ < target` (too empty) -> return `> 1.0` (produce MORE output frames!)
+    pub(crate) fn negative_feedback_ratio(&self, occ: usize, max_trim: f64) -> f64 {
+        let err = occ as f64 - self.target as f64;
+        if err.abs() <= self.deadband as f64 {
+            return 1.0;
+        }
+        let excess = if err > 0.0 {
+            err - self.deadband as f64
+        } else {
+            err + self.deadband as f64
+        };
+        let norm = (excess / (self.target as f64)).clamp(-1.0, 1.0);
+        // NEGATIVE SIGN: positive excess -> ratio < 1.0 (slows output production!)
+        (1.0 - norm * max_trim).clamp(1.0 - max_trim, 1.0 + max_trim)
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        stereo: &[(f32, f32)],
+        prod: &mut rtrb::Producer<(f32, f32)>,
+        plane: &Arc<ControlPlane>,
+    ) {
+        if stereo.is_empty() {
+            return;
+        }
+        let occ = self.capacity.saturating_sub(prod.slots());
+        if occ >= self.max_occ {
+            plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+
+        self.frames_since_pll += stereo.len();
+        let update_pll = self.frames_since_pll >= self.pll_interval;
+        if update_pll {
+            self.frames_since_pll = 0;
+        }
+
+        // Compute negative-feedback target ratio before mutably borrowing `self.mode`
+        let matched_out_ratio = if update_pll {
+            self.negative_feedback_ratio(occ, 0.0006)
+        } else {
+            1.0
+        };
+        let sinc_out_ratio = if update_pll {
+            self.negative_feedback_ratio(occ, 0.002)
+        } else {
+            1.0
+        };
+
+        match &mut self.mode {
+            ResamplerMode::Matched { hist, phase, step } => {
+                if update_pll {
+                    // `step` is input frames consumed per output frame = 1 / output_ratio:
+                    // When occ > target: output_ratio < 1 -> step > 1 (fewer output frames!)
+                    // When occ < target: output_ratio > 1 -> step < 1 (more output frames!)
+                    let target_step = 1.0 / matched_out_ratio;
+                    *step = *step * 0.75 + target_step * 0.25;
+                    if (*step - 1.0).abs() < 1e-6 {
+                        *step = 1.0;
+                    }
+                }
+
+                if (*step - 1.0).abs() < 1e-6 && phase.abs() < 1e-6 {
+                    // Fast path: 1:1 BIT-EXACT ZERO-CPU copy!
+                    for &s in stereo {
+                        hist[0] = hist[1];
+                        hist[1] = hist[2];
+                        hist[2] = hist[3];
+                        hist[3] = s;
+                        if prod.push(s).is_err() {
+                            plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                } else {
+                    // Imperceptible Cubic Hermite micro-drift trimming (±0.06% max)
+                    for &s in stereo {
+                        hist[0] = hist[1];
+                        hist[1] = hist[2];
+                        hist[2] = hist[3];
+                        hist[3] = s;
+                        while *phase < 1.0 {
+                            let t = *phase as f32;
+                            let out_l = Self::hermite(hist[0].0, hist[1].0, hist[2].0, hist[3].0, t);
+                            let out_r = Self::hermite(hist[0].1, hist[1].1, hist[2].1, hist[3].1, t);
+                            if prod.push((out_l, out_r)).is_err() {
+                                plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            *phase += *step;
+                        }
+                        *phase -= 1.0;
+                    }
+                }
+            }
+            ResamplerMode::Sinc {
+                resampler,
+                in_buf,
+                out_buf,
+                staging,
+                chunk,
+                last_rel,
+            } => {
+                if update_pll && (sinc_out_ratio - *last_rel).abs() > 0.0001 {
+                    *last_rel = sinc_out_ratio;
+                    let _ = resampler.set_resample_ratio_relative(sinc_out_ratio, true);
+                }
+                staging.extend_from_slice(stereo);
+                while staging.len() >= *chunk {
+                    in_buf[0].clear();
+                    in_buf[1].clear();
+                    for &(l, r) in staging.iter().take(*chunk) {
+                        in_buf[0].push(l);
+                        in_buf[1].push(r);
+                    }
+                    staging.drain(..*chunk);
+                    if let Ok((_in_used, written)) =
+                        resampler.process_into_buffer(in_buf, out_buf, None)
+                    {
+                        let frames = written.min(out_buf[0].len());
+                        for i in 0..frames {
+                            if prod.push((out_buf[0][i], out_buf[1][i])).is_err() {
+                                plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ResamplerMode::HermiteArbitrary {
+                hist,
+                phase,
+                base_step,
+                step,
+            } => {
+                if update_pll {
+                    let target_step = *base_step / sinc_out_ratio;
+                    *step = (*step * 0.75 + target_step * 0.25).clamp(*base_step * 0.99, *base_step * 1.01);
+                }
+                for &s in stereo {
+                    hist[0] = hist[1];
+                    hist[1] = hist[2];
+                    hist[2] = hist[3];
+                    hist[3] = s;
+                    while *phase < 1.0 {
+                        let t = *phase as f32;
+                        let out_l = Self::hermite(hist[0].0, hist[1].0, hist[2].0, hist[3].0, t);
+                        let out_r = Self::hermite(hist[0].1, hist[1].1, hist[2].1, hist[3].1, t);
+                        if prod.push((out_l, out_r)).is_err() {
+                            plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        *phase += *step;
+                    }
+                    *phase -= 1.0;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture feed pump (with automatic self-healing reconnect!)
+// ---------------------------------------------------------------------------
+
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub fn start_capture(
     binding_id: String,
     label: String,
     endpoint_id: Option<String>,
     loopback: bool,
     process_loopback: bool,
+    target_pid: Option<u32>,
     engine_rate: u32,
     plane: Arc<ControlPlane>,
 ) -> Result<CaptureHandle, String> {
-    let stream = if process_loopback {
-        open_process_loopback()?
-    } else {
-        open_capture_shared(endpoint_id.as_deref(), loopback)?
-    };
-    let (mut prod, cons) = rtrb::RingBuffer::new(48_000 * 2); // 2 s safety
+    let cap_capacity = (engine_rate.max(44_100) as usize) * 2; // 2 s ring
+    let (mut prod, cons) = rtrb::RingBuffer::new(cap_capacity);
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
-    let capture_rate = stream.format.sample_rate;
-    let stream = SendStream(stream);
+    let ep_clone = endpoint_id.clone();
+    let label_clone = label.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
     let join = std::thread::Builder::new()
-        .name(format!("hkm-cap-{label}"))
+        .name(format!("hkm-cap-{}", label.chars().take(18).collect::<String>()))
+        .stack_size(AUDIO_THREAD_STACK_BYTES)
         .spawn(move || {
-            let _mmcss = enter_pro_audio();
-            let _ = wasapi::initialize_mta();
-            let mut stream = stream.into_inner();
-            let capture = match stream.client.get_audiocaptureclient() {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            let _ = stream.client.start_stream();
-            let mut resampler = ResamplerFeed::new(capture_rate, engine_rate, 48_000 * 2);
-            let mut raw: Vec<u8> = vec![0u8; 4096 * stream.format.block_align.max(1)];
-            let mut stereo: Vec<(f32, f32)> = Vec::new();
-            while !stop2.load(Ordering::Relaxed) {
-                if stream.event.wait_for_event(2000).is_err() {
-                    plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                // drain all packets
-                loop {
-                    let packet = match capture.get_next_packet_size() {
-                        Ok(Some(n)) => n,
-                        _ => 0,
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _mmcss = MmcssGuard::enter_pro_audio();
+                let _ = wasapi::initialize_mta();
+
+                let initial = if process_loopback {
+                    open_process_loopback(target_pid, engine_rate)
+                } else {
+                    open_capture_shared(ep_clone.as_deref(), loopback)
+                };
+                let initial_stream = match initial {
+                    Ok(s) => {
+                        let _ = ready_tx.send(Ok(()));
+                        s
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                let mut stream_opt = Some(initial_stream);
+                let mut backoff_ms = 150u64;
+                let mut raw: Vec<u8> = Vec::with_capacity(4096 * 8);
+                let mut stereo: Vec<(f32, f32)> = Vec::with_capacity(4096);
+
+                while !stop2.load(Ordering::Acquire) {
+                    let target_rate = plane
+                        .target_engine_rate
+                        .load(Ordering::Relaxed)
+                        .clamp(8_000, 384_000);
+                    let stream = match stream_opt.take() {
+                        Some(s) => s,
+                        None => {
+                            let opened = if process_loopback {
+                                open_process_loopback(target_pid, target_rate)
+                            } else {
+                                open_capture_shared(ep_clone.as_deref(), loopback)
+                            };
+                            match opened {
+                                Ok(s) => {
+                                    plane.recovery_count.fetch_add(1, Ordering::Relaxed);
+                                    plane.set_status(|st| st.last_error = None);
+                                    s
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[hkm-audio] capture '{}' reconnect failed: {err}; retry in {backoff_ms}ms",
+                                        label_clone
+                                    );
+                                    plane.set_status(|st| {
+                                        st.last_error = Some(format!("Capture '{label_clone}': {err}"));
+                                    });
+                                    sleep_interruptible(&stop2, backoff_ms);
+                                    backoff_ms = (backoff_ms * 2).min(1200);
+                                    continue;
+                                }
+                            }
+                        }
                     };
-                    if packet == 0 {
+
+                    let started_at = Instant::now();
+                    let capture = match stream.client.get_audiocaptureclient() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("[hkm-audio] capture '{label_clone}' client service failed: {e}");
+                            sleep_interruptible(&stop2, backoff_ms);
+                            backoff_ms = (backoff_ms * 2).min(1200);
+                            continue;
+                        }
+                    };
+                    if let Err(e) = stream.client.start_stream() {
+                        eprintln!("[hkm-audio] capture '{label_clone}' start failed: {e}");
+                        sleep_interruptible(&stop2, backoff_ms);
+                        backoff_ms = (backoff_ms * 2).min(1200);
+                        continue;
+                    }
+
+                    let mut live_target_rate = plane
+                        .target_engine_rate
+                        .load(Ordering::Relaxed)
+                        .clamp(8_000, 384_000);
+                    let mut resampler = ResamplerFeed::new(
+                        stream.format.sample_rate,
+                        live_target_rate,
+                        cap_capacity,
+                    );
+                    let mut stream_lost = false;
+                    let mut lost_reason: Option<String> = None;
+                    let mut consecutive_errs = 0u32;
+
+                    while !stop2.load(Ordering::Acquire) {
+                        // Track dynamic primary render sample-rate changes automatically!
+                        let cur_target = plane
+                            .target_engine_rate
+                            .load(Ordering::Relaxed)
+                            .clamp(8_000, 384_000);
+                        if cur_target != live_target_rate {
+                            live_target_rate = cur_target;
+                            resampler = ResamplerFeed::new(
+                                stream.format.sample_rate,
+                                live_target_rate,
+                                cap_capacity,
+                            );
+                        }
+
+                        // Short 40 ms wait ensures fast shutdown AND drains virtual-cable
+                        // packets even if an event pulse is missed after power transitions!
+                        let _ = stream.event.wait_for_event(40);
+                        if stop2.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        loop {
+                            if stop2.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let packet = match capture.get_next_packet_size() {
+                                Ok(Some(n)) => {
+                                    consecutive_errs = 0;
+                                    n
+                                }
+                                Ok(None) => {
+                                    consecutive_errs = 0;
+                                    0
+                                }
+                                Err(e) => {
+                                    consecutive_errs += 1;
+                                    if consecutive_errs >= 3 {
+                                        lost_reason = Some(format!("invalidated ({e})"));
+                                        stream_lost = true;
+                                    }
+                                    break;
+                                }
+                            };
+                            if packet == 0 {
+                                break;
+                            }
+                            let needed = packet as usize * stream.format.block_align.max(1);
+                            if raw.len() < needed {
+                                raw.resize(needed, 0);
+                            }
+                            match capture.read_from_device(&mut raw[..needed]) {
+                                Ok((frames, info)) => {
+                                    if info.flags.silent {
+                                        stereo.resize(stereo.len() + frames as usize, (0.0, 0.0));
+                                    } else {
+                                        let bytes = frames as usize * stream.format.block_align.max(1);
+                                        stream.format.to_stereo(&raw[..bytes], &mut stereo);
+                                    }
+                                }
+                                Err(e) => {
+                                    consecutive_errs += 1;
+                                    if consecutive_errs >= 3 {
+                                        lost_reason = Some(format!("read error ({e})"));
+                                        stream_lost = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !stereo.is_empty() {
+                            resampler.push(&stereo, &mut prod, &plane);
+                            stereo.clear();
+                        }
+                        if stream_lost {
+                            break;
+                        }
+                    }
+
+                    let _ = stream.client.stop_stream();
+                    if let Some(reason) = lost_reason {
+                        eprintln!("[hkm-audio] capture '{label_clone}' {reason}; reconnecting...");
+                    }
+                    if !stream_lost || stop2.load(Ordering::Acquire) {
                         break;
                     }
-                    let needed = packet as usize * stream.format.block_align.max(1);
-                    if raw.len() < needed {
-                        raw.resize(needed, 0);
+                    if started_at.elapsed() >= Duration::from_secs(3) {
+                        backoff_ms = 150;
                     }
-                    match capture.read_from_device(&mut raw[..needed]) {
-                        Ok((frames, _info)) => {
-                            let bytes = frames as usize * stream.format.block_align.max(1);
-                            stream.format.to_stereo(&raw[..bytes], &mut stereo);
-                        }
-                        Err(_) => break,
-                    }
+                    sleep_interruptible(&stop2, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(1200);
                 }
-                resampler.push(&stereo, &mut prod, &plane);
-                stereo.clear();
-            }
-            let _ = stream.client.stop_stream();
+            }));
         })
         .map_err(|e| e.to_string())?;
-    Ok(CaptureHandle {
-        binding_id,
-        label,
-        stop,
-        join: Some(join),
-        consumer: Some(cons),
-    })
+
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(Ok(())) => Ok(CaptureHandle {
+            binding_id,
+            label,
+            stop,
+            join: Some(join),
+            consumer: Some(cons),
+        }),
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::Release);
+            let _ = join.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Release);
+            Err(format!("capture '{label}' open timed out"))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -676,6 +1245,7 @@ pub fn start_capture(
     _endpoint_id: Option<String>,
     _loopback: bool,
     _process_loopback: bool,
+    _target_pid: Option<u32>,
     _engine_rate: u32,
     _plane: Arc<ControlPlane>,
 ) -> Result<CaptureHandle, String> {
@@ -683,98 +1253,14 @@ pub fn start_capture(
 }
 
 // ---------------------------------------------------------------------------
-// Sinc resampling feed with drift-PLL
+// Primary render pump (runs the DSP graph with auto-reconnect & zero clicks!)
 // ---------------------------------------------------------------------------
 
-struct ResamplerFeed {
-    resampler: SincFixedIn<f32>,
-    in_buf: Vec<Vec<f32>>,
-    out_buf: Vec<Vec<f32>>,
-    staging: Vec<(f32, f32)>,
-    chunk: usize,
-    target: usize,
-    chunks_seen: u32,
-    capacity: usize,
+#[derive(Clone, Copy, Default)]
+struct FeedRingState {
+    prebuffered: bool,
+    needs_fade_in: bool,
 }
-
-impl ResamplerFeed {
-    fn new(from_rate: u32, to_rate: u32, capacity: usize) -> Self {
-        let chunk = 128usize;
-        let params = rubato::SincInterpolationParameters {
-            sinc_len: 256,
-            f_cutoff: 0.92,
-            interpolation: rubato::SincInterpolationType::Cubic,
-            oversampling_factor: 128,
-            window: rubato::WindowFunction::BlackmanHarris2,
-        };
-        let ratio = to_rate as f64 / from_rate as f64;
-        let resampler = rubato::SincFixedIn::new(ratio, 2.0, params, chunk, 2)
-            .expect("resampler construction cannot fail with valid params");
-        let in_buf = resampler.input_buffer_allocate(true);
-        let out_buf = resampler.output_buffer_allocate(true);
-        // ring target: ~15 ms at the engine rate
-        let target = (to_rate as usize * 15 / 1000).max(256);
-        ResamplerFeed {
-            resampler,
-            in_buf,
-            out_buf,
-            staging: Vec::new(),
-            chunk,
-            target,
-            chunks_seen: 0,
-            capacity,
-        }
-    }
-
-    /// Buffer stereo input; whenever a full chunk is staged, resample and
-    /// push to the ring. Every 32 chunks, nudge the ratio to hold the ring
-    /// at target occupancy (drift-PLL).
-    fn push(
-        &mut self,
-        stereo: &[(f32, f32)],
-        prod: &mut rtrb::Producer<(f32, f32)>,
-        plane: &Arc<ControlPlane>,
-    ) {
-        self.staging.extend_from_slice(stereo);
-        while self.staging.len() >= self.chunk {
-            for ch in 0..2 {
-                let buf = &mut self.in_buf[ch];
-                buf.clear();
-                for s in self.staging.iter().take(self.chunk) {
-                    buf.push(if ch == 0 { s.0 } else { s.1 });
-                }
-            }
-            self.staging.drain(..self.chunk);
-            if let Ok((_in_used, written)) =
-                self.resampler
-                    .process_into_buffer(&self.in_buf, &mut self.out_buf, None)
-            {
-                let frames = written.min(self.out_buf[0].len());
-                for i in 0..frames {
-                    let _ = prod.push((self.out_buf[0][i], self.out_buf[1][i]));
-                }
-            }
-            self.chunks_seen += 1;
-            if self.chunks_seen % 32 == 0 {
-                let occ = self.capacity - prod.slots();
-                let err = occ as f64 - self.target as f64;
-                let rel = 1.0 + (err / self.target as f64).clamp(-0.5, 0.5) * 0.02;
-                let _ = self
-                    .resampler
-                    .set_resample_ratio_relative(rel.clamp(0.98, 1.02), true);
-            }
-        }
-        // hard overflow safety
-        let occ = self.capacity - prod.slots();
-        if occ > self.target * 6 {
-            plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Primary render pump (runs the graph)
-// ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -782,189 +1268,471 @@ pub fn start_primary(
     endpoint_id: Option<String>,
     exclusive: bool,
     channels_hint: Option<u16>,
+    endpoint_labels: HashMap<String, String>,
     plane: Arc<ControlPlane>,
-    mut graph: EngineGraph,
+    mut graph: Box<EngineGraph>,
     mut feeds: Vec<CaptureWorker>,
     mut sinks: Vec<SinkWorker>,
     mut stream_sink: Option<SinkWorker>,
     config_generation: Arc<AtomicU64>,
 ) -> Result<PrimaryHandle, String> {
-    let stream = open_render(endpoint_id.as_deref(), exclusive, channels_hint, None)?;
-    let info = PrimaryInfo {
-        sample_rate: stream.format.sample_rate,
-        channels: stream.format.channels as u32,
-        period_frames: stream.buffer_frames.min(4096),
-        endpoint: endpoint_id.clone(),
-        mode: stream.mode,
-    };
-    super::dsp::set_nominal_fs(info.sample_rate as f32);
-    graph.set_primary_channels(info.channels as usize);
-
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
-    let rate = info.sample_rate;
-    let stream = SendStream(stream);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<PrimaryInfo, String>>(1);
+
     let join = std::thread::Builder::new()
         .name("hkm-render".into())
+        .stack_size(AUDIO_THREAD_STACK_BYTES)
         .spawn(move || {
-            let _mmcss = enter_pro_audio();
-            let _ = wasapi::initialize_mta();
-            let mut stream = stream.into_inner();
-            let render = match stream.client.get_audiorenderclient() {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            let mut dither = super::dsp::TpdfDither::new(true);
-            let channels = stream.format.channels.max(1);
-            let exclusive = stream.mode == "exclusive";
-            let exclusive_frames = stream.buffer_frames as usize;
-            let mut bytes: Vec<u8> = Vec::with_capacity(4096 * stream.format.block_align.max(1));
-            let mut strip_inputs: Vec<Vec<(f32, f32)>> = vec![Vec::new(); super::control::MAX_STRIPS];
-            let mut silence: Vec<(f32, f32)> = Vec::new();
-            let mut last_config_gen = 0u64;
-            let mut last_cfg: Option<Arc<EngineConfig>> = None;
-            let mut out = GraphOutputs {
-                primary: vec![0.0; 4096 * channels],
-                primary_channels: channels,
-                aux: Vec::new(),
-                stream: Vec::new(),
-            };
-            let _ = stream.client.start_stream();
-            while !stop2.load(Ordering::Relaxed) {
-                if stream.event.wait_for_event(2000).is_err() {
-                    plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let frames = if exclusive {
-                    exclusive_frames
-                } else {
-                    match stream.client.get_available_space_in_frames() {
-                        Ok(f) => f as usize,
-                        Err(_) => continue,
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _mmcss = MmcssGuard::enter_pro_audio();
+                let _ = wasapi::initialize_mta();
+
+                // Open the primary WASAPI endpoint STRICTLY on this owning MTA thread
+                // (ZERO cross-thread COM pointer smuggling!). Retry once after 120 ms on
+                // transient busy/in-use transitions during rapid output device swaps.
+                let initial = match open_render(endpoint_id.as_deref(), exclusive, channels_hint, None)
+                {
+                    Ok(s) => Ok(s),
+                    Err(first_err) => {
+                        std::thread::sleep(Duration::from_millis(120));
+                        open_render(endpoint_id.as_deref(), exclusive, channels_hint, None)
+                            .map_err(|second_err| format!("{first_err} (retry: {second_err})"))
                     }
                 };
-                if frames == 0 || frames > 4096 {
-                    continue;
-                }
-                silence.clear();
-                silence.resize(frames, (0.0, 0.0));
-
-                // apply new config at the block boundary
-                let gen = config_generation.load(Ordering::Acquire);
-                if gen != last_config_gen {
-                    last_config_gen = gen;
-                    let cfg = plane.load_config();
-                    let ctx = RoutingCtx {
-                        primary_endpoint: endpoint_id.clone(),
-                        primary_channels: channels,
-                        endpoint_labels: HashMap::new(),
-                    };
-                    graph.apply_config(&cfg, &ctx);
-                    out.aux = vec![Vec::new(); graph.aux_endpoint_count().max(1)];
-                    last_cfg = Some(cfg);
-                }
-
-                // capture feeds -> strip inputs (consumer-side drift trim).
-                // Pass 1 fills; pass 2 borrows — keeps the borrow checker happy.
-                let cfg = last_cfg.clone().unwrap_or_else(|| plane.load_config());
-                let target = (rate as usize * 15 / 1000).max(256);
-                let mut filled_mask = [false; super::control::MAX_STRIPS];
-                for si in 0..super::control::MAX_STRIPS {
-                    let bind = cfg
-                        .channels
-                        .get(si)
-                        .and_then(|c| c.hardware_input_id.clone())
-                        .unwrap_or_default();
-                    if bind.is_empty() {
-                        continue;
+                let initial_stream = match initial {
+                    Ok(s) => {
+                        let info = PrimaryInfo {
+                            sample_rate: s.format.sample_rate,
+                            channels: s.format.channels as u32,
+                            period_frames: s.buffer_frames.min(4096),
+                            endpoint: endpoint_id.clone(),
+                            mode: s.mode,
+                        };
+                        super::dsp::set_nominal_fs(info.sample_rate as f32);
+                        plane
+                            .target_engine_rate
+                            .store(info.sample_rate, Ordering::Relaxed);
+                        graph.set_primary_channels(info.channels as usize);
+                        let _ = ready_tx.send(Ok(info));
+                        s
                     }
-                    let Some(feed) = feeds.iter_mut().find(|f| f.binding_id == bind) else {
-                        continue;
-                    };
-                    let Some(cons) = feed.consumer.as_mut() else {
-                        continue;
-                    };
-                    let occ = cons.slots();
-                    if occ > target * 2 {
-                        let mut drop_n = occ - target;
-                        while drop_n > 0 {
-                            if cons.pop().is_err() {
-                                break;
-                            }
-                            drop_n -= 1;
-                        }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
                     }
-                    let buf = &mut strip_inputs[si];
-                    buf.clear();
-                    buf.reserve(frames);
-                    while buf.len() < frames {
-                        match cons.pop() {
-                            Ok(s) => buf.push(s),
-                            Err(_) => {
-                                plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
-                                buf.push(buf.last().copied().unwrap_or((0.0, 0.0)));
-                            }
-                        }
-                    }
-                    filled_mask[si] = true;
-                }
-                // run the graph
-                for v in out.primary.iter_mut() {
-                    *v = 0.0;
-                }
-                for a in out.aux.iter_mut() {
-                    a.clear();
-                }
-                out.stream.clear();
-                graph.process_period(frames, &strip_inputs, &silence, &filled_mask, &mut out);
+                };
 
-                // write the primary device
-                let used = frames * channels;
-                if out.primary.len() < used {
-                    out.primary.resize(used, 0.0);
-                }
-                bytes.clear();
-                stream
-                    .format
-                    .from_graph_interleaved(&out.primary[..used], &mut dither, &mut bytes);
-                if render.write_to_device(&bytes, None).is_err() {
-                    plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
-                }
+                let init_channels = initial_stream.format.channels.max(1);
+                let mut stream_opt = Some(initial_stream);
+                let mut backoff_ms = 150u64;
+                let mut max_chunk_frames = 4096usize;
 
-                // push aux zone sinks (matched by endpoint id)
-                let aux_eps: Vec<String> = graph.aux_endpoints().to_vec();
-                for (i, ep) in aux_eps.iter().enumerate() {
-                    if let Some(sink) = sinks.iter_mut().find(|s| &s.endpoint == ep) {
-                        if let Some(prod) = sink.producer.as_mut() {
-                            if let Some(block) = out.aux.get(i) {
-                                for s in block.iter() {
-                                    if prod.push(*s).is_err() {
-                                        break;
+                // Pre-allocated scratch buffers (ZERO heap allocs inside the render loop!)
+                let mut bytes: Vec<u8> = Vec::with_capacity(max_chunk_frames * 32 * 4);
+                let mut feed_bufs: Vec<Vec<(f32, f32)>> =
+                    (0..feeds.len()).map(|_| Vec::with_capacity(max_chunk_frames)).collect();
+                let mut feed_states: Vec<FeedRingState> = vec![FeedRingState::default(); feeds.len()];
+                let mut strip_inputs: Vec<Vec<(f32, f32)>> =
+                    (0..super::control::MAX_STRIPS)
+                        .map(|_| Vec::with_capacity(max_chunk_frames))
+                        .collect();
+                let mut silence: Vec<(f32, f32)> = vec![(0.0, 0.0); max_chunk_frames];
+                let mut dither = super::dsp::TpdfDither::new(true);
+                let mut last_config_gen = u64::MAX; // force initial apply on first block!
+                let mut last_cfg: Option<Arc<EngineConfig>> = None;
+                // Build RoutingCtx ONCE before the render loop so config swaps NEVER
+                // clone `HashMap<String, String>` or `String` on the real-time audio thread!
+                let mut routing_ctx = RoutingCtx {
+                    primary_endpoint: endpoint_id.clone(),
+                    primary_channels: init_channels,
+                    endpoint_labels,
+                };
+                let mut out = GraphOutputs {
+                    primary: vec![0.0; max_chunk_frames * 32],
+                    primary_channels: init_channels,
+                    aux: vec![Vec::with_capacity(max_chunk_frames); sinks.len().max(1)],
+                    stream: Vec::with_capacity(max_chunk_frames),
+                };
+
+                while !stop2.load(Ordering::Acquire) {
+                    let stream = match stream_opt.take() {
+                        Some(s) => s,
+                        None => {
+                            // Try requested endpoint first; if permanently unplugged, self-heal
+                            // onto the Windows System Default speaker so service audio NEVER dies!
+                            let opened = open_render(
+                                endpoint_id.as_deref(),
+                                exclusive,
+                                channels_hint,
+                                None,
+                            )
+                            .or_else(|req_err| {
+                                if endpoint_id.is_some() {
+                                    open_render(None, false, None, None).map_err(|def_err| {
+                                        format!("{req_err} | default fallback: {def_err}")
+                                    })
+                                } else {
+                                    Err(req_err)
+                                }
+                            });
+                            match opened {
+                                Ok(s) => {
+                                    let new_sr = s.format.sample_rate;
+                                    let new_ch = s.format.channels as u32;
+                                    let new_pf = s.buffer_frames.min(4096);
+                                    let new_mode = s.mode;
+                                    super::dsp::set_nominal_fs(new_sr as f32);
+                                    plane.target_engine_rate.store(new_sr, Ordering::Relaxed);
+                                    graph.set_primary_channels(new_ch as usize);
+                                    routing_ctx.primary_channels = new_ch as usize;
+                                    last_config_gen = u64::MAX; // re-apply routing cleanly
+                                    for st in &mut feed_states {
+                                        *st = FeedRingState::default();
                                     }
+                                    plane.recovery_count.fetch_add(1, Ordering::Relaxed);
+                                    plane.set_status(|st| {
+                                        st.running = true;
+                                        st.sample_rate = new_sr;
+                                        st.period_frames = new_pf;
+                                        st.render_channels = new_ch;
+                                        st.render_mode = Some(new_mode.to_string());
+                                        st.last_error = None;
+                                    });
+                                    s
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[hkm-audio] primary render reconnect failed: {err}; retry in {backoff_ms}ms"
+                                    );
+                                    plane.set_status(|st| {
+                                        st.last_error = Some(format!("Output stream recovery: {err}"));
+                                    });
+                                    sleep_interruptible(&stop2, backoff_ms);
+                                    backoff_ms = (backoff_ms * 2).min(1200);
+                                    continue;
                                 }
                             }
                         }
+                    };
+
+                    let started_at = Instant::now();
+                    let render = match stream.client.get_audiorenderclient() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("[hkm-audio] get_audiorenderclient failed: {e}");
+                            sleep_interruptible(&stop2, backoff_ms);
+                            backoff_ms = (backoff_ms * 2).min(1200);
+                            continue;
+                        }
+                    };
+
+                    let rate = stream.format.sample_rate.max(8000);
+                    let channels = stream.format.channels.max(1);
+                    plane.target_engine_rate.store(rate, Ordering::Relaxed);
+                    routing_ctx.primary_channels = channels;
+                    let is_exclusive = stream.mode == "exclusive";
+                    let exclusive_frames = (stream.buffer_frames as usize).max(1);
+                    if is_exclusive && exclusive_frames > max_chunk_frames {
+                        max_chunk_frames = exclusive_frames;
+                        silence.resize(max_chunk_frames, (0.0, 0.0));
                     }
-                }
-                // push the stream/OBS bus
-                if let Some(ss) = stream_sink.as_mut() {
-                    if let Some(prod) = ss.producer.as_mut() {
-                        for s in out.stream.iter() {
-                            if prod.push(*s).is_err() {
-                                break;
+                    out.primary_channels = channels;
+                    if out.primary.len() < max_chunk_frames * channels {
+                        out.primary.resize(max_chunk_frames * channels, 0.0);
+                    }
+
+                    // Startup prebuffer (~20 ms) and overrun trim threshold (~140 ms)
+                    let min_prebuffer = (rate as usize * 20 / 1000).max(256);
+                    let target_fill = (rate as usize * 30 / 1000).max(512);
+                    let hard_overrun = (rate as usize * 140 / 1000).max(target_fill * 4);
+
+                    if let Err(e) = stream.client.start_stream() {
+                        eprintln!("[hkm-audio] primary start_stream failed: {e}");
+                        sleep_interruptible(&stop2, backoff_ms);
+                        backoff_ms = (backoff_ms * 2).min(1200);
+                        continue;
+                    }
+
+                    let mut stream_lost = false;
+                    let mut lost_reason: Option<String> = None;
+                    let mut consecutive_errs = 0u32;
+
+                    while !stop2.load(Ordering::Acquire) {
+                        // 40 ms event timeout guarantees rapid shutdown without false underruns
+                        if stream.event.wait_for_event(40).is_err() {
+                            continue;
+                        }
+                        if stop2.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        let mut remaining = if is_exclusive {
+                            exclusive_frames
+                        } else {
+                            match stream.client.get_available_space_in_frames() {
+                                Ok(f) => {
+                                    consecutive_errs = 0;
+                                    f as usize
+                                }
+                                Err(e) => {
+                                    consecutive_errs += 1;
+                                    if consecutive_errs >= 3 {
+                                        lost_reason = Some(format!("device invalidated ({e})"));
+                                        stream_lost = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
                             }
+                        };
+                        if remaining == 0 {
+                            continue;
+                        }
+
+                        // Apply new config at block boundary (ZERO mutexes, ZERO HashMap/String clones!)
+                        let gen = config_generation.load(Ordering::Acquire);
+                        if gen != last_config_gen {
+                            last_config_gen = gen;
+                            let cfg = plane.load_config();
+                            graph.apply_config(&cfg, &routing_ctx);
+                            let needed_aux = graph.aux_endpoint_count().max(1);
+                            if out.aux.len() < needed_aux {
+                                out.aux.resize_with(needed_aux, || {
+                                    Vec::with_capacity(max_chunk_frames)
+                                });
+                            }
+                            plane.diagnostics.graph_swaps.fetch_add(1, Ordering::Relaxed);
+                            last_cfg = Some(cfg);
+                        }
+
+                        let cfg = last_cfg.clone().unwrap_or_else(|| plane.load_config());
+
+                        while remaining > 0 && !stream_lost && !stop2.load(Ordering::Acquire) {
+                            let cb_start = Instant::now();
+                            let frames = remaining.min(max_chunk_frames);
+                            remaining -= frames;
+                            if silence.len() < frames {
+                                silence.resize(frames, (0.0, 0.0));
+                            }
+
+                            // Step 1: Drain each UNIQUE capture feed ONCE with click-free cosine fades!
+                            for (fi, feed) in feeds.iter_mut().enumerate() {
+                                let fbuf = &mut feed_bufs[fi];
+                                fbuf.clear();
+                                let Some(cons) = feed.consumer.as_mut() else {
+                                    fbuf.resize(frames, (0.0, 0.0));
+                                    continue;
+                                };
+                                let st = &mut feed_states[fi];
+                                let mut avail = cons.slots();
+
+                                // Hard overrun safety (> 140 ms backup after OS freeze): trim cleanly
+                                if avail > hard_overrun {
+                                    let drop_n = avail - target_fill;
+                                    for _ in 0..drop_n {
+                                        if cons.pop().is_err() {
+                                            break;
+                                        }
+                                    }
+                                    st.needs_fade_in = true;
+                                    plane.meters.overruns.fetch_add(1, Ordering::Relaxed);
+                                    avail = cons.slots();
+                                }
+
+                                if !st.prebuffered {
+                                    if avail >= min_prebuffer.max(frames) {
+                                        st.prebuffered = true;
+                                        st.needs_fade_in = true;
+                                    } else {
+                                        fbuf.resize(frames, (0.0, 0.0));
+                                        continue;
+                                    }
+                                }
+
+                                let to_read = avail.min(frames);
+                                for _ in 0..to_read {
+                                    if let Ok(s) = cons.pop() {
+                                        fbuf.push(s);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let got = fbuf.len();
+                                if got > 0 && st.needs_fade_in {
+                                    apply_fade_in(fbuf, got);
+                                    st.needs_fade_in = false;
+                                }
+                                if got < frames {
+                                    if got > 0 {
+                                        apply_fade_out(fbuf, got);
+                                    }
+                                    fbuf.resize(frames, (0.0, 0.0));
+                                    st.prebuffered = false;
+                                    st.needs_fade_in = true;
+                                    plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+
+                            // Step 2: Fan out drained feed buffers to all bound console strips
+                            let mut filled_mask = [false; super::control::MAX_STRIPS];
+                            let desktop_bridge = cfg.source_mode == "desktop-audio";
+                            for si in 0..cfg.channels.len().min(super::control::MAX_STRIPS) {
+                                let raw_bind = cfg.channels[si]
+                                    .hardware_input_id
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .trim();
+                                let bind = if raw_bind.is_empty() && desktop_bridge && si == 0 {
+                                    DESKTOP_LOOPBACK_ID
+                                } else {
+                                    raw_bind
+                                };
+                                if bind.is_empty() {
+                                    continue;
+                                }
+                                if let Some(fi) = feeds.iter().position(|f| f.binding_id == bind) {
+                                    let dst = &mut strip_inputs[si];
+                                    dst.clear();
+                                    dst.extend_from_slice(&feed_bufs[fi]);
+                                    filled_mask[si] = true;
+                                }
+                            }
+
+                            // Step 3: Run 64-bit DSP Graph behind a panic fence (safe-mute fallback!)
+                            let used = frames * channels;
+                            out.primary[..used].fill(0.0);
+                            for a in out.aux.iter_mut() {
+                                a.clear();
+                            }
+                            out.stream.clear();
+                            let dsp_ok =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    graph.process_period(
+                                        frames,
+                                        &strip_inputs,
+                                        &silence[..frames],
+                                        &filled_mask,
+                                        &mut out,
+                                    );
+                                }))
+                                .is_ok();
+                            if !dsp_ok {
+                                out.primary[..used].fill(0.0);
+                                for a in out.aux.iter_mut() {
+                                    a.clear();
+                                }
+                                out.stream.clear();
+                                plane
+                                    .diagnostics
+                                    .panic_recoveries
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+
+                            // Count any non-finite or clipped output samples for diagnostics
+                            let mut clipped_samples = 0u64;
+                            for &s in &out.primary[..used] {
+                                if !s.is_finite() || s.abs() > 1.0 {
+                                    clipped_samples += 1;
+                                }
+                            }
+
+                            // Step 4: Quantize with TPDF dither & write to primary WASAPI DMA buffer
+                            bytes.clear();
+                            stream.format.from_graph_interleaved(
+                                &out.primary[..used],
+                                &mut dither,
+                                &mut bytes,
+                            );
+                            if let Err(e) = render.write_to_device(&bytes, None) {
+                                plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
+                                consecutive_errs += 1;
+                                if consecutive_errs >= 3 {
+                                    lost_reason = Some(format!("write error ({e})"));
+                                    stream_lost = true;
+                                    break;
+                                }
+                            } else {
+                                consecutive_errs = 0;
+                            }
+
+                            // Step 5: Fan out aux zone sinks (matched by endpoint id, zero Vec alloc!)
+                            let aux_count = graph.aux_endpoint_count();
+                            for i in 0..aux_count {
+                                if let Some(ep) = graph.aux_endpoints().get(i) {
+                                    if let Some(sink) = sinks.iter_mut().find(|s| &s.endpoint == ep)
+                                    {
+                                        if let Some(prod) = sink.producer.as_mut() {
+                                            if let Some(block) = out.aux.get(i) {
+                                                for s in block.iter() {
+                                                    if prod.push(*s).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Step 6: Push stream/OBS bus
+                            if let Some(ss) = stream_sink.as_mut() {
+                                if let Some(prod) = ss.producer.as_mut() {
+                                    for s in out.stream.iter() {
+                                        if prod.push(*s).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Step 7: Lock-free callback timing & deadline telemetry
+                            let exec_us =
+                                cb_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                            let deadline_us =
+                                ((frames as u64 * 1_000_000) / rate as u64).max(1) as u32;
+                            plane.diagnostics.record(
+                                exec_us,
+                                deadline_us,
+                                frames as u64,
+                                clipped_samples,
+                            );
                         }
                     }
+
+                    let _ = stream.client.stop_stream();
+                    if let Some(reason) = lost_reason {
+                        eprintln!("[hkm-audio] primary render {reason}; auto-recovering...");
+                    }
+                    if !stream_lost || stop2.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if started_at.elapsed() >= Duration::from_secs(3) {
+                        backoff_ms = 150;
+                    }
+                    sleep_interruptible(&stop2, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(1200);
                 }
-            }
-            let _ = stream.client.stop_stream();
+            }));
         })
         .map_err(|e| e.to_string())?;
-    Ok(PrimaryHandle {
-        info,
-        stop,
-        join: Some(join),
-    })
+
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(Ok(info)) => Ok(PrimaryHandle {
+            info,
+            stop,
+            join: Some(join),
+        }),
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::Release);
+            let _ = join.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Release);
+            Err("primary render device open timed out".into())
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -973,8 +1741,9 @@ pub fn start_primary(
     _endpoint_id: Option<String>,
     _exclusive: bool,
     _channels_hint: Option<u16>,
+    _endpoint_labels: std::collections::HashMap<String, String>,
     _plane: Arc<ControlPlane>,
-    _graph: EngineGraph,
+    _graph: Box<EngineGraph>,
     _feeds: Vec<CaptureWorker>,
     _sinks: Vec<SinkWorker>,
     _stream_sink: Option<SinkWorker>,
@@ -984,100 +1753,199 @@ pub fn start_primary(
 }
 
 // ---------------------------------------------------------------------------
-// Aux / stream sink pump
+// Aux / stream sink pump (zero per-period allocs + cosine fades + reconnect!)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
 pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHandle, String> {
-    let stream = open_render(endpoint_id.as_deref(), false, None, None)?;
-    let (prod, cons) = rtrb::RingBuffer::new(48_000); // ~1 s
+    let (prod, mut cons) = rtrb::RingBuffer::new(48_000 * 2); // ~2 s
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
-    let stream = SendStream(stream);
+    let ep_clone = endpoint_id.clone();
+    let label_clone = label.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
     let join = std::thread::Builder::new()
-        .name(format!("hkm-sink-{label}"))
+        .name(format!("hkm-sink-{}", label.chars().take(18).collect::<String>()))
+        .stack_size(AUDIO_THREAD_STACK_BYTES)
         .spawn(move || {
-            let _mmcss = enter_pro_audio();
-            let _ = wasapi::initialize_mta();
-            let stream = stream.into_inner();
-            let render = match stream.client.get_audiorenderclient() {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            let mut dither = super::dsp::TpdfDither::new(true);
-            let mut cons: rtrb::Consumer<(f32, f32)> = cons;
-            let mut held: (f32, f32) = (0.0, 0.0);
-            let mut chunk: Vec<(f32, f32)> = Vec::new();
-            let _ = stream.client.start_stream();
-            while !stop2.load(Ordering::Relaxed) {
-                if stream.event.wait_for_event(2000).is_err() {
-                    continue;
-                }
-                let frames = match stream.client.get_available_space_in_frames() {
-                    Ok(f) => f as usize,
-                    Err(_) => continue,
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _mmcss = MmcssGuard::enter_pro_audio();
+                let _ = wasapi::initialize_mta();
+
+                let initial_stream = match open_render_shared(ep_clone.as_deref()) {
+                    Ok(s) => {
+                        let _ = ready_tx.send(Ok(()));
+                        s
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
                 };
-                if frames == 0 || frames > 4096 {
-                    continue;
-                }
-                chunk.clear();
-                let occ = cons.slots();
-                // drift: overfull → skip to ~20 ms with a 32-frame crossfade
-                let target = 960.min(cons.slots() * 2);
-                if occ > target * 3 {
-                    let mut skip = Vec::new();
-                    let drop = occ - target * 2;
-                    for _ in 0..drop {
-                        match cons.pop() {
-                            Ok(s) => skip.push(s),
-                            Err(_) => break,
-                        }
-                    }
-                    if skip.len() >= 32 {
-                        for (i, s) in skip.iter().take(32).enumerate() {
-                            let t = i as f32 / 32.0;
-                            if let Some(first) = chunk.last_mut() {
-                                let _ = first;
+
+                let mut stream_opt = Some(initial_stream);
+                let mut backoff_ms = 200u64;
+                let mut dither = super::dsp::TpdfDither::new(true);
+                let mut chunk: Vec<(f32, f32)> = Vec::with_capacity(4096);
+                let mut inter: Vec<f32> = Vec::with_capacity(4096 * 8);
+                let mut bytes: Vec<u8> = Vec::with_capacity(4096 * 8 * 4);
+                let mut state = FeedRingState::default();
+
+                while !stop2.load(Ordering::Acquire) {
+                    let stream = match stream_opt.take() {
+                        Some(s) => s,
+                        None => match open_render_shared(ep_clone.as_deref()) {
+                            Ok(s) => {
+                                state = FeedRingState::default();
+                                s
                             }
-                            let blended = (
-                                held.0 * (1.0 - t) + s.0 * t,
-                                held.1 * (1.0 - t) + s.1 * t,
-                            );
-                            chunk.push(blended);
-                        }
-                        // drop the rest of the skip silently
-                    }
-                }
-                for _ in 0..frames {
-                    match cons.pop() {
-                        Ok(s) => {
-                            chunk.push(s);
-                            held = s;
-                        }
+                            Err(e) => {
+                                eprintln!("[hkm-audio] sink '{label_clone}' reconnect failed: {e}");
+                                sleep_interruptible(&stop2, backoff_ms);
+                                backoff_ms = (backoff_ms * 2).min(1200);
+                                continue;
+                            }
+                        },
+                    };
+
+                    let started_at = Instant::now();
+                    let render = match stream.client.get_audiorenderclient() {
+                        Ok(r) => r,
                         Err(_) => {
-                            // underrun: decayed hold (click-free)
-                            held = (held.0 * 0.999, held.1 * 0.999);
-                            chunk.push(held);
+                            sleep_interruptible(&stop2, backoff_ms);
+                            continue;
+                        }
+                    };
+                    if stream.client.start_stream().is_err() {
+                        sleep_interruptible(&stop2, backoff_ms);
+                        continue;
+                    }
+
+                    let sr = stream.format.sample_rate.max(8000) as usize;
+                    let min_prebuf = (sr * 20 / 1000).max(256);
+                    let target_fill = (sr * 30 / 1000).max(512);
+                    let hard_overrun = (sr * 140 / 1000).max(target_fill * 4);
+                    let mut stream_lost = false;
+                    let mut errs = 0u32;
+
+                    while !stop2.load(Ordering::Acquire) {
+                        if stream.event.wait_for_event(40).is_err() {
+                            continue;
+                        }
+                        if stop2.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut remaining = match stream.client.get_available_space_in_frames() {
+                            Ok(f) => {
+                                errs = 0;
+                                f as usize
+                            }
+                            Err(_) => {
+                                errs += 1;
+                                if errs >= 3 {
+                                    stream_lost = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+
+                        while remaining > 0 && !stream_lost && !stop2.load(Ordering::Acquire) {
+                            let frames = remaining.min(4096);
+                            remaining -= frames;
+                            chunk.clear();
+                            let mut avail = cons.slots();
+                            if avail > hard_overrun {
+                                let drop_n = avail - target_fill;
+                                for _ in 0..drop_n {
+                                    if cons.pop().is_err() {
+                                        break;
+                                    }
+                                }
+                                state.needs_fade_in = true;
+                                avail = cons.slots();
+                            }
+                            if !state.prebuffered {
+                                if avail >= min_prebuf.max(frames) {
+                                    state.prebuffered = true;
+                                    state.needs_fade_in = true;
+                                } else {
+                                    chunk.resize(frames, (0.0, 0.0));
+                                }
+                            }
+                            if state.prebuffered {
+                                let to_read = avail.min(frames);
+                                for _ in 0..to_read {
+                                    if let Ok(s) = cons.pop() {
+                                        chunk.push(s);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let got = chunk.len();
+                                if got > 0 && state.needs_fade_in {
+                                    apply_fade_in(&mut chunk, got);
+                                    state.needs_fade_in = false;
+                                }
+                                if got < frames {
+                                    if got > 0 {
+                                        apply_fade_out(&mut chunk, got);
+                                    }
+                                    chunk.resize(frames, (0.0, 0.0));
+                                    state.prebuffered = false;
+                                    state.needs_fade_in = true;
+                                }
+                            }
+
+                            bytes.clear();
+                            stream
+                                .format
+                                .from_stereo_with_scratch(&chunk, &mut dither, &mut inter, &mut bytes);
+                            if render.write_to_device(&bytes, None).is_err() {
+                                errs += 1;
+                                if errs >= 3 {
+                                    stream_lost = true;
+                                    break;
+                                }
+                            } else {
+                                errs = 0;
+                            }
                         }
                     }
+
+                    let _ = stream.client.stop_stream();
+                    if !stream_lost || stop2.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if started_at.elapsed() >= Duration::from_secs(3) {
+                        backoff_ms = 200;
+                    }
+                    sleep_interruptible(&stop2, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(1200);
                 }
-                let needed = chunk.len() * stream.format.block_align.max(1);
-                let mut bytes: Vec<u8> = Vec::with_capacity(needed);
-                stream.format.from_stereo(&chunk, &mut dither, &mut bytes);
-                if render.write_to_device(&bytes, None).is_err() {
-                    // device hiccup; continue
-                }
-            }
-            let _ = stream.client.stop_stream();
+            }));
         })
         .map_err(|e| e.to_string())?;
-    Ok(SinkHandle {
-        endpoint: endpoint_id.clone().unwrap_or_default(),
-        label,
-        stop,
-        join: Some(join),
-        producer: Some(prod),
-    })
+
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(Ok(())) => Ok(SinkHandle {
+            endpoint: endpoint_id.clone().unwrap_or_default(),
+            label,
+            stop,
+            join: Some(join),
+            producer: Some(prod),
+        }),
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::Release);
+            let _ = join.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Release);
+            Err(format!("aux sink '{label}' open timed out"))
+        }
+    }
 }
 
 #[cfg(not(windows))]

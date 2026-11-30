@@ -34,6 +34,7 @@ import { appFetch, isDesktopApp } from '../utils/appApi.ts';
 import {
   listDesktopAudioSessions,
   listDesktopJackDescriptions,
+  listEngineDevices,
   NATIVE_DESKTOP_AUDIO_ID,
   getApoStatus,
   getDesktopAudioStatus,
@@ -190,9 +191,13 @@ export function useHardwareManager({
     logAudit,
   };
 
+  const lastAppliedOutputIdRef = useRef<string | null>(null);
+
   // Apply persisted standalone stereo output device selection without enabling loopback
+  // (deduplicated against manual handleSelectOutputDevice so an output swap NEVER fires twice!)
   useEffect(() => {
-    if (preferredOutputDeviceId) {
+    if (preferredOutputDeviceId && preferredOutputDeviceId !== lastAppliedOutputIdRef.current) {
+      lastAppliedOutputIdRef.current = preferredOutputDeviceId;
       void liveAudioEngine.setOutputDevice(preferredOutputDeviceId).then((applied) => {
         setOutputRouteError(
           applied
@@ -220,6 +225,7 @@ export function useHardwareManager({
   const handleSelectOutputDevice = useCallback(
     async (deviceId: string) => {
       const cleanId = (deviceId || '').split('::')[0];
+      lastAppliedOutputIdRef.current = cleanId;
       setPreferredOutputDeviceId(cleanId);
       try {
         window.localStorage.setItem('church_audio_output_device_id', cleanId);
@@ -297,20 +303,23 @@ export function useHardwareManager({
     }
   };
 
-  /** Open a throwaway AudioContext on the device and read its true channel count. */
+  /** Query endpoint channel count natively on desktop (zero throwaway AudioContext!). */
   const probeDeviceChannelCount = async (device: MediaDeviceInfo): Promise<number> => {
-    try {
-      const Ctor = window.AudioContext;
-      if (!Ctor || !device.deviceId || device.deviceId === 'default' || device.deviceId === 'communications') {
-        return 2;
+    if (isDesktopApp()) {
+      try {
+        const nativeDevs = await listEngineDevices();
+        const found = nativeDevs.find(
+          (d) => d.direction === 'render' && (d.id === device.deviceId || d.label === device.label)
+        );
+        if (found?.channels) {
+          return Math.max(2, Math.min(found.channels, 32));
+        }
+      } catch {
+        // fallback cleanly to 2ch
       }
-      const probeCtx = new Ctor({ sinkId: device.deviceId } as unknown as AudioContextOptions);
-      const max = probeCtx.destination?.maxChannelCount || 2;
-      void probeCtx.close().catch(() => {});
-      return Math.max(2, Math.min(max, 32));
-    } catch {
       return 2;
     }
+    return 2;
   };
 
   /**
@@ -610,6 +619,7 @@ export function useHardwareManager({
   const enumerateCleanPorts = useCallback(
     async (requestPermission = false, refreshNativeInfo = false) => {
       if (
+        !isDesktopApp() &&
         requestPermission &&
         typeof navigator !== 'undefined' &&
         navigator.mediaDevices?.getUserMedia

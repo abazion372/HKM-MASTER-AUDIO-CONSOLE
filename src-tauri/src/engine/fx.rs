@@ -51,8 +51,8 @@ impl FxGate {
             hold_samples: (0.01 * nominal_fs()) as i32,
             threshold: threshold_db,
             floor_lin: db_to_gain_f32(floor_db),
-            attack_step: 1.0 / (nominal_fs() * attack_ms / 1000.0),
-            release_step: 1.0 / (nominal_fs() * release_ms / 1000.0),
+            attack_step: 1.0 / (nominal_fs() * attack_ms.max(0.2) / 1000.0),
+            release_step: 1.0 / (nominal_fs() * release_ms.max(5.0) / 1000.0),
         }
     }
 
@@ -963,52 +963,198 @@ enum Engine {
     Reverb(FxReverb),
 }
 
+/// Copy-by-value flat parameter block extracted once on config update.
+/// Eliminates ALL `BTreeMap` cloning and string lookups on the real-time render thread!
+#[derive(Clone, Copy, Debug, Default)]
+struct FxFlatParams {
+    v: [f32; 8],
+}
+
+impl FxFlatParams {
+    fn from_slot(pedal_idx: usize, s: Option<&FxSlotState>) -> Self {
+        let p = |k: &str, d: f64| -> f32 {
+            s.map(|slot| slot.p(k, d)).unwrap_or(d) as f32
+        };
+        let v = match pedal_idx {
+            0 => [
+                p("threshold", -55.0),
+                p("floor", -40.0),
+                p("attack", 2.0),
+                p("release", 120.0),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            1 => [
+                p("mode", 0.0),
+                p("q", 6.0),
+                p("rate", 1.5),
+                p("sensitivity", 0.6),
+                p("mix", 1.0),
+                p("position", 0.5),
+                p("freqMin", 300.0),
+                p("freqMax", 1600.0),
+            ],
+            2 => [
+                p("lowpass", 8000.0),
+                p("dry", 0.8),
+                p("octUp1", 0.35),
+                p("octUp2", 0.0),
+                p("octDown1", 0.25),
+                0.0,
+                0.0,
+                0.0,
+            ],
+            3 => [
+                p("blend", 1.0),
+                p("threshold", -25.0),
+                p("ratio", 4.0),
+                p("attack", 10.0),
+                p("release", 250.0),
+                p("makeup", 6.0),
+                0.0,
+                0.0,
+            ],
+            4 => [
+                p("drive", 0.35),
+                p("tone", 0.5),
+                p("level", 0.0),
+                p("midHump", 4.0),
+                p("lowCut", 320.0),
+                p("character", 0.0),
+                0.0,
+                0.0,
+            ],
+            5 => [
+                p("drive", 0.5),
+                p("tone", 4500.0),
+                p("level", 0.0),
+                p("lowCut", 100.0),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            6 => [
+                p("rate", 0.4),
+                p("depth", 0.7),
+                p("feedback", 0.35),
+                p("mix", 0.5),
+                p("stages", 0.0),
+                0.0,
+                0.0,
+                0.0,
+            ],
+            7 => [
+                p("rate", 0.8),
+                p("depth", 0.35),
+                p("delayMs", 25.0),
+                p("mix", 0.5),
+                p("tone", 6000.0),
+                0.0,
+                0.0,
+                0.0,
+            ],
+            8 => [
+                p("rate", 0.25),
+                p("depth", 0.5),
+                p("feedback", 0.5),
+                p("mix", 0.5),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            9 => [
+                p("rate", 4.0),
+                p("depth", 0.5),
+                p("waveform", 0.0),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            10 => [
+                p("mode", 0.0),
+                p("subdivision", 2.0),
+                p("bpm", 100.0),
+                p("feedback", 0.35),
+                p("mix", 0.35),
+                p("tone", 3500.0),
+                0.0,
+                0.0,
+            ],
+            11 => [
+                p("type", 1.0),
+                p("decay", 2.4),
+                p("predelay", 20.0),
+                p("mix", 0.3),
+                p("lowCut", 140.0),
+                p("highCut", 8000.0),
+                0.0,
+                0.0,
+            ],
+            _ => [0.0; 8],
+        };
+        FxFlatParams { v }
+    }
+}
+
 impl Engine {
-    fn process(&mut self, block: &mut [(f32, f32)], slot: &FxSlotState, dt: f32) {
+    fn process(
+        &mut self,
+        block: &mut [(f32, f32)],
+        comp_scratch: &mut Vec<(f32, f32)>,
+        p: &FxFlatParams,
+        dt: f32,
+    ) {
         match self {
             Engine::Gate(g) => {
                 let fs = nominal_fs();
-                g.threshold = slot.p("threshold", -55.0) as f32;
-                g.floor_lin = db_to_gain_f32(slot.p("floor", -40.0) as f32);
-                g.attack_step = 1.0 / (fs * slot.p("attack", 2.0) as f32 / 1000.0);
-                g.release_step = 1.0 / (fs * slot.p("release", 120.0) as f32 / 1000.0);
+                g.threshold = p.v[0];
+                g.floor_lin = db_to_gain_f32(p.v[1]);
+                g.attack_step = 1.0 / (fs * p.v[2].max(0.2) / 1000.0);
+                g.release_step = 1.0 / (fs * p.v[3].max(5.0) / 1000.0);
                 g.process(block);
             }
             Engine::Wah(w) => {
-                w.mode = slot.p("mode", 0.0) as u8;
-                w.q = slot.p("q", 6.0) as f32;
-                w.lfo_rate = slot.p("rate", 1.5) as f32;
-                w.sensitivity = slot.p("sensitivity", 0.6) as f32;
-                w.mix = slot.p("mix", 1.0) as f32;
-                w.position = slot.p("position", 0.5) as f32;
-                w.freq_min = slot.p("freqMin", 300.0) as f32;
-                w.range = (slot.p("freqMax", 1600.0) as f32 - w.freq_min).max(0.0);
+                w.mode = p.v[0] as u8;
+                w.q = p.v[1];
+                w.lfo_rate = p.v[2];
+                w.sensitivity = p.v[3];
+                w.mix = p.v[4];
+                w.position = p.v[5];
+                w.freq_min = p.v[6];
+                w.range = (p.v[7] - w.freq_min).max(0.0);
                 w.process(block);
             }
             Engine::Octaver(o) => {
-                o.dry = slot.p("dry", 0.8) as f32;
-                o.up1 = slot.p("octUp1", 0.35) as f32;
-                o.up2 = slot.p("octUp2", 0.0) as f32;
-                o.down1 = slot.p("octDown1", 0.25) as f32;
+                o.dry = p.v[1];
+                o.up1 = p.v[2];
+                o.up2 = p.v[3];
+                o.down1 = p.v[4];
                 o.process(block);
             }
             Engine::Comp(c) => {
-                let blend = slot.p("blend", 1.0).clamp(0.0, 1.0) as f32;
+                let blend = p.v[0].clamp(0.0, 1.0);
                 c.set_params(
-                    slot.p("threshold", -25.0) as f32,
+                    p.v[1],
                     12.0,
-                    slot.p("ratio", 4.0) as f32,
-                    slot.p("attack", 10.0) as f32 / 1000.0,
-                    slot.p("release", 250.0) as f32 / 1000.0,
+                    p.v[2],
+                    p.v[3] / 1000.0,
+                    p.v[4] / 1000.0,
                     RAMP_TAU,
                 );
                 c.set_enabled(true);
                 c.tick(dt);
-                let makeup = db_to_gain_f32(slot.p("makeup", 6.0) as f32);
-                // parallel blend: dry*(1-blend) + comped*makeup*blend
-                let mut wet: Vec<(f32, f32)> = block.to_vec();
-                c.process_block(&mut wet);
-                for (dst, src) in block.iter_mut().zip(wet.iter()) {
+                let makeup = db_to_gain_f32(p.v[5]);
+                // parallel blend: dry*(1-blend) + comped*makeup*blend (zero heap alloc!)
+                comp_scratch.clear();
+                comp_scratch.extend_from_slice(block);
+                c.process_block(comp_scratch);
+                for (dst, src) in block.iter_mut().zip(comp_scratch.iter()) {
                     let (dl, dr) = *dst;
                     *dst = (
                         dl * (1.0 - blend) + src.0 * makeup * blend,
@@ -1018,51 +1164,45 @@ impl Engine {
             }
             Engine::Overdrive(d) => d.process(block),
             Engine::Distortion(d) => d.process(block),
-            Engine::Phaser(p) => {
-                p.rate = slot.p("rate", 0.4) as f32;
-                p.depth = slot.p("depth", 0.7) as f32;
-                p.fb_gain = slot.p("feedback", 0.35) as f32 * 0.7;
-                p.mix = slot.p("mix", 0.5) as f32;
-                p.stages8 = slot.p("stages", 0.0) > 0.5;
-                p.process(block);
+            Engine::Phaser(ph) => {
+                ph.rate = p.v[0];
+                ph.depth = p.v[1];
+                ph.fb_gain = p.v[2] * 0.7;
+                ph.mix = p.v[3];
+                ph.stages8 = p.v[4] > 0.5;
+                ph.process(block);
             }
             Engine::Chorus(c) => {
-                c.rate = slot.p("rate", 0.8) as f32;
-                c.depth = slot.p("depth", 0.35) as f32;
-                c.base_sec = slot.p("delayMs", 25.0) as f32 / 1000.0;
-                c.mix = slot.p("mix", 0.5) as f32;
+                c.rate = p.v[0];
+                c.depth = p.v[1];
+                c.base_sec = p.v[2] / 1000.0;
+                c.mix = p.v[3];
                 c.process(block);
             }
             Engine::Flanger(f) => {
-                f.rate = slot.p("rate", 0.25) as f32;
-                f.depth = slot.p("depth", 0.5) as f32;
-                f.feedback = slot.p("feedback", 0.5) as f32;
-                f.mix = slot.p("mix", 0.5) as f32;
+                f.rate = p.v[0];
+                f.depth = p.v[1];
+                f.feedback = p.v[2];
+                f.mix = p.v[3];
                 f.process(block);
             }
             Engine::Tremolo(t) => {
-                t.rate = slot.p("rate", 4.0) as f32;
-                t.depth = slot.p("depth", 0.5) as f32;
-                t.waveform = slot.p("waveform", 0.0) as u8;
+                t.rate = p.v[0];
+                t.depth = p.v[1];
+                t.waveform = p.v[2] as u8;
                 t.process(block);
             }
             Engine::Delay(d) => {
-                d.feedback = slot.p("feedback", 0.35) as f32;
-                d.mix = slot.p("mix", 0.35) as f32;
+                d.feedback = p.v[3];
+                d.mix = p.v[4];
                 d.process(block);
             }
             Engine::Reverb(r) => {
-                let decay = slot.p("decay", 2.4) as f32;
-                let key = (slot.p("type", 1.0) as u8, (decay * 10.0).round() as u32);
+                let rtype = p.v[0] as u8;
+                let decay = p.v[1];
+                let key = (rtype, (decay * 10.0).round() as u32);
                 if key != r.ir_key {
-                    *r = FxReverb::new(
-                        slot.p("type", 1.0) as u8,
-                        decay,
-                        slot.p("predelay", 20.0) as f32,
-                        slot.p("mix", 0.3) as f32,
-                        slot.p("lowCut", 140.0) as f32,
-                        slot.p("highCut", 8000.0) as f32,
-                    );
+                    *r = FxReverb::new(rtype, decay, p.v[2], p.v[3], p.v[4], p.v[5]);
                 }
                 r.process(block, dt);
             }
@@ -1074,7 +1214,7 @@ struct Pedal {
     engaged: bool,
     wet: Smoother,
     engine: Option<Engine>,
-    slot: Option<FxSlotState>,
+    params: FxFlatParams,
 }
 
 pub struct FxRack {
@@ -1082,36 +1222,42 @@ pub struct FxRack {
     pedals: Vec<Pedal>,
     scratch: Vec<(f32, f32)>,
     dry: Vec<(f32, f32)>,
+    comp_scratch: Vec<(f32, f32)>,
 }
 
 impl FxRack {
     pub fn new() -> Self {
         FxRack {
             enabled: false,
-            pedals: FX_SLOT_IDS.iter().map(|_| Pedal {
-                engaged: false,
-                wet: Smoother::new(0.0, ENGAGE_TAU),
-                engine: None,
-                slot: None,
-            }).collect(),
-            scratch: Vec::new(),
-            dry: Vec::new(),
+            pedals: FX_SLOT_IDS
+                .iter()
+                .enumerate()
+                .map(|(i, _)| Pedal {
+                    engaged: false,
+                    wet: Smoother::new(0.0, ENGAGE_TAU),
+                    engine: None,
+                    params: FxFlatParams::from_slot(i, None),
+                })
+                .collect(),
+            scratch: Vec::with_capacity(256),
+            dry: Vec::with_capacity(256),
+            comp_scratch: Vec::with_capacity(256),
         }
     }
 
-    /// Apply a full rack state (control thread) — builds/updates engines.
+    /// Apply a full rack state (ZERO `BTreeMap` clones, ZERO String allocs!).
     pub fn apply_state(&mut self, state: &FxRackState) {
         self.enabled = state.enabled;
         for (i, id) in FX_SLOT_IDS.iter().enumerate() {
-            let slot = state.slots.get(*id).cloned();
-            let engaged = state.enabled && slot.as_ref().map(|s| s.engaged).unwrap_or(false);
+            let slot_ref = state.slots.get(*id);
+            let engaged = state.enabled && slot_ref.map(|s| s.engaged).unwrap_or(false);
             let pedal = &mut self.pedals[i];
-            pedal.slot = slot;
             pedal.engaged = engaged;
+            if engaged || pedal.engine.is_some() {
+                pedal.params = FxFlatParams::from_slot(i, slot_ref);
+            }
             if engaged && pedal.engine.is_none() {
-                if let Some(s) = pedal.slot.as_ref() {
-                    pedal.engine = build_engine(i, s);
-                }
+                pedal.engine = build_engine(i, &pedal.params);
             }
             if !engaged && pedal.wet.value() < 0.001 {
                 // engine retained while disengaging for the tail; drop after
@@ -1120,27 +1266,28 @@ impl FxRack {
         }
     }
 
-    /// Process one chunk through the rack (in place).
+    /// Process one chunk through the rack (in place, zero heap allocs, per-sample wet crossfade).
     pub fn process(&mut self, block: &mut [(f32, f32)], dt: f32) {
         if block.is_empty() || !self.enabled {
             return;
         }
+        let fs = nominal_fs() as f64;
         for pedal in self.pedals.iter_mut() {
             pedal.wet.set_target(if pedal.engaged { 1.0 } else { 0.0 });
-            pedal.wet.tick(dt);
-            let wet = pedal.wet.value();
-            if wet <= 0.001 {
+            if !pedal.engaged && pedal.wet.value_f64() <= 1e-4 {
                 continue;
             }
             if let Some(engine) = pedal.engine.as_mut() {
-                let slot = pedal.slot.clone().unwrap_or_default();
+                let params = pedal.params;
                 self.dry.clear();
                 self.dry.extend_from_slice(block);
                 self.scratch.clear();
                 self.scratch.extend_from_slice(block);
-                engine.process(&mut self.scratch, &slot, dt);
-                let inv = 1.0 - wet;
+                engine.process(&mut self.scratch, &mut self.comp_scratch, &params, dt);
+                let alpha = pedal.wet.sample_alpha(fs);
                 for (k, dst) in block.iter_mut().enumerate() {
+                    let wet = pedal.wet.next_sample(alpha) as f32;
+                    let inv = 1.0 - wet;
                     let (dl, dr) = self.dry[k];
                     let (sl, sr) = self.scratch[k];
                     *dst = (dl * inv + sl * wet, dr * inv + sr * wet);
@@ -1150,97 +1297,64 @@ impl FxRack {
     }
 }
 
-fn build_engine(i: usize, s: &FxSlotState) -> Option<Engine> {
+fn build_engine(i: usize, p: &FxFlatParams) -> Option<Engine> {
     Some(match i {
-        0 => Engine::Gate(FxGate::new(
-            s.p("threshold", -55.0) as f32,
-            s.p("floor", -40.0) as f32,
-            s.p("attack", 2.0) as f32,
-            s.p("release", 120.0) as f32,
-        )),
+        0 => Engine::Gate(FxGate::new(p.v[0], p.v[1], p.v[2], p.v[3])),
         1 => Engine::Wah(FxWah::new(
-            s.p("mode", 0.0) as u8,
-            s.p("freqMin", 300.0) as f32,
-            s.p("freqMax", 1600.0) as f32,
-            s.p("q", 6.0) as f32,
-            s.p("rate", 1.5) as f32,
-            s.p("sensitivity", 0.6) as f32,
-            s.p("mix", 1.0) as f32,
+            p.v[0] as u8,
+            p.v[6],
+            p.v[7],
+            p.v[1],
+            p.v[2],
+            p.v[3],
+            p.v[4],
         )),
-        2 => Engine::Octaver(FxOctaver::new(
-            s.p("lowpass", 8000.0) as f32,
-            s.p("dry", 0.8) as f32,
-            s.p("octUp1", 0.35) as f32,
-            s.p("octUp2", 0.0) as f32,
-            s.p("octDown1", 0.25) as f32,
-        )),
+        2 => Engine::Octaver(FxOctaver::new(p.v[0], p.v[1], p.v[2], p.v[3], p.v[4])),
         3 => {
             let mut c = Compressor::new(nominal_fs());
             c.set_params(
-                s.p("threshold", -25.0) as f32,
+                p.v[1],
                 12.0,
-                s.p("ratio", 4.0) as f32,
-                s.p("attack", 10.0) as f32 / 1000.0,
-                s.p("release", 250.0) as f32 / 1000.0,
+                p.v[2],
+                p.v[3] / 1000.0,
+                p.v[4] / 1000.0,
                 RAMP_TAU,
             );
             Engine::Comp(c)
         }
         4 => Engine::Overdrive(FxDrive::overdrive(
-            s.p("drive", 0.35) as f32,
-            s.p("tone", 0.5) as f32,
-            s.p("level", 0.0) as f32,
-            s.p("midHump", 4.0) as f32,
-            s.p("lowCut", 320.0) as f32,
-            s.p("character", 0.0) > 0.5,
+            p.v[0],
+            p.v[1],
+            p.v[2],
+            p.v[3],
+            p.v[4],
+            p.v[5] > 0.5,
         )),
-        5 => Engine::Distortion(FxDrive::distortion(
-            s.p("drive", 0.5) as f32,
-            s.p("tone", 4500.0) as f32,
-            s.p("level", 0.0) as f32,
-            s.p("lowCut", 100.0) as f32,
-        )),
-        6 => Engine::Phaser(FxPhaser::new(
-            s.p("stages", 0.0) > 0.5,
-            s.p("rate", 0.4) as f32,
-            s.p("depth", 0.7) as f32,
-            s.p("feedback", 0.35) as f32,
-            s.p("mix", 0.5) as f32,
-        )),
-        7 => Engine::Chorus(FxChorus::new(
-            s.p("rate", 0.8) as f32,
-            s.p("depth", 0.35) as f32,
-            s.p("delayMs", 25.0) as f32,
-            s.p("mix", 0.5) as f32,
-            s.p("tone", 6000.0) as f32,
-        )),
-        8 => Engine::Flanger(FxFlanger::new(
-            s.p("rate", 0.25) as f32,
-            s.p("depth", 0.5) as f32,
-            s.p("feedback", 0.5) as f32,
-            s.p("mix", 0.5) as f32,
-        )),
+        5 => Engine::Distortion(FxDrive::distortion(p.v[0], p.v[1], p.v[2], p.v[3])),
+        6 => Engine::Phaser(FxPhaser::new(p.v[4] > 0.5, p.v[0], p.v[1], p.v[2], p.v[3])),
+        7 => Engine::Chorus(FxChorus::new(p.v[0], p.v[1], p.v[2], p.v[3], p.v[4])),
+        8 => Engine::Flanger(FxFlanger::new(p.v[0], p.v[1], p.v[2], p.v[3])),
         9 => Engine::Tremolo(FxTremolo {
             phase: 0.0,
-            rate: s.p("rate", 4.0) as f32,
-            depth: s.p("depth", 0.5) as f32,
-            waveform: s.p("waveform", 0.0) as u8,
+            rate: p.v[0],
+            depth: p.v[1],
+            waveform: p.v[2] as u8,
         }),
         10 => Engine::Delay(FxDelay::new(
-            s.p("mode", 0.0) as u8,
-            s.p("subdivision", 2.0) as u8,
-            s.p("bpm", 100.0) as f32,
-            s.p("feedback", 0.35) as f32,
-            s.p("mix", 0.35) as f32,
-            s.p("tone", 3500.0) as f32,
+            p.v[0] as u8,
+            p.v[1] as u8,
+            p.v[2],
+            p.v[3],
+            p.v[4],
+            p.v[5],
         )),
         11 => Engine::Reverb(FxReverb::new(
-            s.p("type", 1.0) as u8,
-            s.p("decay", 2.4) as f32,
-            s.p("predelay", 20.0) as f32,
-            s.p("mix", 0.3) as f32,
-            s.p("lowCut", 140.0) as f32,
-            s.p("highCut", 8000.0) as f32,
+            p.v[0] as u8,
+            p.v[1],
+            p.v[2],
+            p.v[3],
+            p.v[4],
+            p.v[5],
         )),
         _ => return None,
     })

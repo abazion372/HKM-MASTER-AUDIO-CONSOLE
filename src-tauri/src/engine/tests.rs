@@ -1,0 +1,1703 @@
+//! Regression & mathematical audio-quality verification suite for `crate::engine`.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+use super::analyzer::Analyzer;
+use super::backend::{capability_matrix, AudioBackend, BackendKind, WasapiBackend};
+use super::control::{ControlPlane, MAX_RAILS, MAX_STRIPS};
+use super::dsp::*;
+use super::graph::{
+    EngineGraph, GraphOutputs, GraphValidator, OfflineRenderer, RoutingCtx,
+};
+use super::io::{DeviceFormat, DeviceSample, ResamplerFeed};
+use super::master::{AdaptiveTargets, MasterChain};
+use super::params::*;
+use super::rail::OutputRail;
+
+#[test]
+fn delay_line_at_zero_ms_has_zero_sample_latency() {
+    set_nominal_fs(48_000.0);
+    let mut dl = DelayLine::new(48_000.0, 0.5);
+    dl.set_delay_sec(0.0, 0.02);
+
+    let mut block = vec![(0.0_f32, 0.0_f32); 128];
+    block[0] = (1.0, -0.75);
+    block[17] = (0.5, 0.25);
+    let expected = block.clone();
+    dl.process_block(&mut block);
+
+    for (i, (&got, &exp)) in block.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (got.0 - exp.0).abs() < 1e-6 && (got.1 - exp.1).abs() < 1e-6,
+            "DelayLine at 0 ms shifted/corrupted sample {i}: got={got:?}, expected={exp:?}"
+        );
+    }
+}
+
+#[test]
+fn notch_filter_actually_attenuates_center_frequency() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let mut notch = Biquad::new(BiquadCoeffs::design(
+        BiquadKind::Notch,
+        sr,
+        60.0,
+        10.0,
+        0.0,
+        false,
+    ));
+
+    let n = 48_000usize;
+    let mut out_sq = 0.0_f64;
+    let mut in_sq = 0.0_f64;
+    for i in 0..n {
+        let x = (2.0 * PI * 60.0 * i as f64 / sr as f64).sin() as f32;
+        let (mut l, mut r) = (x, x);
+        notch.process(&mut l, &mut r);
+        if i >= 24_000 {
+            in_sq += (x as f64) * (x as f64);
+            out_sq += (l as f64) * (l as f64);
+        }
+    }
+    let atten_db = 20.0 * ((out_sq / in_sq).sqrt().max(1e-9)).log10();
+    assert!(
+        atten_db < -40.0,
+        "Notch filter failed to reject 60 Hz (got {atten_db:.2} dB, expected < -40 dB)"
+    );
+}
+
+#[test]
+fn true_peak_limiter_has_ultra_low_thd_under_plus_6db_overdrive() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    for &freq in &[60.0_f64, 120.0, 1000.0] {
+        let mut lim = TruePeakLimiter::new(sr);
+        lim.configure(true, -1.0, 80.0);
+
+        let drive = db_to_gain_f64(6.0);
+        let period = (sr as f64 / freq).round() as usize;
+        let settle = (period * 10).max(24_000);
+        let measure = period * 12;
+        let total = settle + measure;
+
+        let mut samples = Vec::with_capacity(measure);
+        let ceil_alpha = 1.0; // ceiling settled
+        for i in 0..total {
+            let x = drive * (2.0 * PI * freq * i as f64 / sr as f64).sin();
+            let (y, _) = lim.process_sample(x, x, ceil_alpha);
+            assert!(y.abs() <= db_to_gain_f64(-0.98), "Limiter exceeded ceiling!");
+            if i >= settle {
+                samples.push(y);
+            }
+        }
+
+        let m = samples.len() as f64;
+        let mut c_sin = 0.0_f64;
+        let mut c_cos = 0.0_f64;
+        let mut total_sq = 0.0_f64;
+        for (k, &y) in samples.iter().enumerate() {
+            let ang = 2.0 * PI * freq * (k as f64) / sr as f64;
+            c_sin += y * ang.sin();
+            c_cos += y * ang.cos();
+            total_sq += y * y;
+        }
+        let a_sin = (2.0 / m) * c_sin;
+        let a_cos = (2.0 / m) * c_cos;
+        let fund_sq = 0.5 * (a_sin * a_sin + a_cos * a_cos);
+        let harm_sq = ((total_sq / m) - fund_sq).max(0.0);
+        let thd_pct = (harm_sq / fund_sq.max(1e-12)).sqrt() * 100.0;
+        assert!(
+            thd_pct < 0.05,
+            "Limiter THD too high at {freq} Hz (+6 dB overdrive): {thd_pct:.4}% (expected < 0.05%)"
+        );
+    }
+}
+
+#[test]
+fn output_rail_post_amp_gain_limiter_never_clips_dac_on_plus_6db_boost() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let mut rail = OutputRail::new("zone-front-main".into());
+    let zone = SpeakerZone {
+        id: "zone-front-main".into(),
+        name: "Main".into(),
+        role: "main-lr".into(),
+        level_db: 6.0, // hot +6 dB amp boost!
+        amp: Some(OutputAmpConfig {
+            standby: false,
+            limiter_enabled: true,
+            limiter_ceiling_db: -1.0,
+        }),
+        ..Default::default()
+    };
+    rail.apply(&zone);
+
+    let ceiling = db_to_gain_f32(-0.95);
+    let mut max_peak = 0.0_f32;
+    for blk in 0..80 {
+        let mut block = Vec::with_capacity(128);
+        for i in 0..128 {
+            let idx = blk * 128 + i;
+            let s = 0.85 * (2.0 * PI * 440.0 * idx as f64 / sr as f64).sin() as f32;
+            block.push((s, s));
+        }
+        rail.process(&mut block, 128.0 / sr, false);
+        for &(l, r) in &block {
+            max_peak = max_peak.max(l.abs()).max(r.abs());
+        }
+    }
+    assert!(
+        max_peak <= ceiling,
+        "OutputRail clipped DAC despite limiter (peak={max_peak:.4} > ceiling={ceiling:.4})"
+    );
+}
+
+#[test]
+fn wire_bypass_is_clean_even_with_hot_gains_eq_and_crossover() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let plane = Arc::new(ControlPlane::new());
+    let mut cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 36.0, // +12 dB preamp!
+            fader_db: 6.0, // +6 dB fader!
+            eq_low_db: 12.0,
+            hpf_hz: 200.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: true,
+            hpf_enabled: true,
+            hpf_hz: 150.0,
+            input_trim_db: 9.0,
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-front-main".into(),
+            role: "main-lr".into(),
+            level_db: 6.0,
+            crossover: Some(OutputCrossoverConfig {
+                enabled: true,
+                hpf_enabled: true,
+                hpf_hz: 120.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 6.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    plane.store_config(cfg.clone());
+
+    let mut graph = EngineGraph::new(plane.clone());
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let mut out = GraphOutputs {
+        primary: vec![0.0; 128 * 2],
+        primary_channels: 2,
+        aux: vec![Vec::new()],
+        stream: Vec::new(),
+    };
+    let silence = vec![(0.0_f32, 0.0_f32); 128];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+
+    // Run 60 chunks (~160 ms) so bypass crossfade settles completely, then verify exact unity!
+    let mut max_err = 0.0_f32;
+    for blk in 0..80 {
+        let mut inp = vec![Vec::new(); MAX_STRIPS];
+        inp[0].reserve(128);
+        for i in 0..128 {
+            let idx = blk * 128 + i;
+            let l = 0.45 * (2.0 * PI * 50.0 * idx as f64 / sr as f64).sin() as f32;
+            let r = -0.35 * (2.0 * PI * 1200.0 * idx as f64 / sr as f64).sin() as f32;
+            inp[0].push((l, r));
+        }
+        out.primary.fill(0.0);
+        graph.process_period(128, &inp, &silence, &filled, &mut out);
+        if blk >= 65 {
+            for i in 0..128 {
+                let err_l = (out.primary[i * 2] - inp[0][i].0).abs();
+                let err_r = (out.primary[i * 2 + 1] - inp[0][i].1).abs();
+                max_err = max_err.max(err_l).max(err_r);
+            }
+        }
+    }
+    let _ = &mut cfg;
+    assert!(
+        max_err < 1e-4,
+        "Wire bypass residual too high (max_err={max_err:.6}, expected < 1e-4)"
+    );
+}
+
+#[test]
+fn live_fader_and_eq_sweeps_have_zero_clicks_or_dropouts() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let plane = Arc::new(ControlPlane::new());
+    let mut cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0,
+            fader_db: 0.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: false,
+            eq_bands: vec![EqBand {
+                enabled: true,
+                type_: EqFilterType::Peaking,
+                frequency: 400.0,
+                gain_db: 0.0,
+                q: 2.0,
+            }],
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-front-main".into(),
+            role: "main-lr".into(),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let mut out = GraphOutputs {
+        primary: vec![0.0; 128 * 2],
+        primary_channels: 2,
+        aux: vec![Vec::new()],
+        stream: Vec::new(),
+    };
+    let silence = vec![(0.0_f32, 0.0_f32); 128];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+
+    let mut prev_l = 0.0_f32;
+    let mut max_step = 0.0_f32;
+    for blk in 0..100 {
+        // Sweep fader, EQ gain, EQ freq, pan, and monitor level aggressively every chunk!
+        let t = blk as f64 / 100.0;
+        cfg.channels[0].fader_db = -12.0 + 18.0 * t;
+        cfg.channels[0].pan = -50.0 + 100.0 * t;
+        cfg.channels[0].eq_mid_db = -6.0 + 12.0 * t;
+        cfg.channels[0].eq_mid_freq_hz = 250.0 + 2500.0 * t;
+        cfg.dsp.eq_bands[0].gain_db = -8.0 + 16.0 * t;
+        cfg.dsp.eq_bands[0].frequency = 150.0 + 3000.0 * t;
+        cfg.monitor.level_db = -6.0 + 6.0 * t;
+        plane.store_config(cfg.clone());
+        graph.apply_config(&cfg, &ctx);
+
+        let mut inp = vec![Vec::new(); MAX_STRIPS];
+        for i in 0..128 {
+            let idx = blk * 128 + i;
+            let s = 0.25 * (2.0 * PI * 220.0 * idx as f64 / sr as f64).sin() as f32;
+            inp[0].push((s, s));
+        }
+        out.primary.fill(0.0);
+        graph.process_period(128, &inp, &silence, &filled, &mut out);
+
+        for i in 0..128 {
+            let l = out.primary[i * 2];
+            let r = out.primary[i * 2 + 1];
+            assert!(l.is_finite() && r.is_finite(), "Non-finite output during live sweep!");
+            if blk > 5 {
+                let d = (l - prev_l).abs();
+                max_step = max_step.max(d);
+            }
+            prev_l = l;
+        }
+    }
+    // A 220 Hz sine at 48 kHz has max natural delta ~0.025/sample; a zipper step click is >0.25!
+    assert!(
+        max_step < 0.12,
+        "Audible zipper click detected during live knob sweep (max sample jump = {max_step:.4})"
+    );
+}
+
+#[test]
+fn resampler_pll_has_negative_feedback_and_exact_matched_passthrough() {
+    let plane = Arc::new(ControlPlane::new());
+    let cap = 48_000 * 2;
+    let mut feed = ResamplerFeed::new(48_000, 48_000, cap);
+
+    // Negative feedback check:
+    // High occupancy -> ratio < 1.0 (slows output production!)
+    let high_ratio = feed.negative_feedback_ratio(4000, 0.002);
+    assert!(high_ratio < 1.0, "High occupancy must slow output rate (< 1.0), got {high_ratio}");
+    // Low occupancy -> ratio > 1.0 (speeds output production!)
+    let low_ratio = feed.negative_feedback_ratio(100, 0.002);
+    assert!(low_ratio > 1.0, "Low occupancy must speed output rate (> 1.0), got {low_ratio}");
+    // Inside deadband (~30 ms = 1440 frames) -> exact 1.0!
+    let dead_ratio = feed.negative_feedback_ratio(1440, 0.002);
+    assert!((dead_ratio - 1.0).abs() < 1e-12, "Inside deadband must be exact 1.0");
+
+    // Matched 48k -> 48k inside deadband must be 1:1 bit-exact!
+    let (mut prod, mut cons) = rtrb::RingBuffer::new(cap);
+    let input: Vec<(f32, f32)> = (0..512)
+        .map(|i| ((i as f32 * 0.01).sin(), (i as f32 * 0.02).cos()))
+        .collect();
+    feed.push(&input, &mut prod, &plane);
+    assert_eq!(cons.slots(), 512);
+    for (i, &exp) in input.iter().enumerate() {
+        let got = cons.pop().unwrap();
+        assert_eq!(got, exp, "Matched-rate sample {i} was altered!");
+    }
+}
+
+#[test]
+fn device_format_24bit_and_24in32_sign_extension_is_exact() {
+    // 24-bit packed: -1.0 (0x800000), -0.5 (0xC00000), +0.5 (0x400000), 0.0 (0x000000)
+    let fmt24 = DeviceFormat {
+        sample: DeviceSample::I24,
+        channels: 2,
+        sample_rate: 48_000,
+        block_align: 6,
+    };
+    let bytes24: [u8; 12] = [
+        0x00, 0x00, 0x80, // L0 = -1.0
+        0x00, 0x00, 0x40, // R0 = +0.5
+        0x00, 0x00, 0xC0, // L1 = -0.5
+        0xFF, 0xFF, 0xFF, // R1 = -1 LSB (~0.0)
+    ];
+    let mut out = Vec::new();
+    fmt24.to_stereo(&bytes24, &mut out);
+    assert_eq!(out.len(), 2);
+    assert!((out[0].0 - (-1.0)).abs() < 1e-5, "24-bit -1.0 sign extension failed: {}", out[0].0);
+    assert!((out[0].1 - 0.5).abs() < 1e-5);
+    assert!((out[1].0 - (-0.5)).abs() < 1e-5, "24-bit -0.5 sign extension failed: {}", out[1].0);
+    assert!(out[1].1 < 0.0 && out[1].1 > -1e-5, "24-bit -1 LSB sign extension failed: {}", out[1].1);
+
+    // 24-in-32 roundtrip
+    let fmt32 = DeviceFormat {
+        sample: DeviceSample::I24In32,
+        channels: 2,
+        sample_rate: 48_000,
+        block_align: 8,
+    };
+    let mut dither = TpdfDither::new(false);
+    let mut wire = Vec::new();
+    fmt32.from_graph_interleaved(&[-0.75_f32, 0.5_f32], &mut dither, &mut wire);
+    assert_eq!(wire.len(), 8);
+    let mut decoded = Vec::new();
+    fmt32.to_stereo(&wire, &mut decoded);
+    assert!((decoded[0].0 - (-0.75)).abs() < 1e-4);
+    assert!((decoded[0].1 - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn analyzer_handles_short_and_mismatched_buffers_without_panicking() {
+    let plane = ControlPlane::new();
+    let cfg = EngineConfig::default();
+    let mut analyzer = Analyzer::new(48_000);
+
+    for (pre_n, post_n) in [
+        (0, 0),
+        (1, 0),
+        (0, 17),
+        (128, 128),
+        (2000, 1500),
+        (4095, 4096),
+        (4096, 4096),
+        (6000, 5000),
+    ] {
+        let pre = vec![0.1_f32; pre_n];
+        let post = vec![0.1_f32; post_n];
+        analyzer.tick(&plane, &cfg, 48_000, &pre, &post, Some("test-mic"));
+    }
+    let t = analyzer.telemetry();
+    assert!(t.pre_rms_db.is_finite() && t.post_rms_db.is_finite());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_process_loopback_activates_cleanly() {
+    let _ = wasapi::initialize_mta();
+    let pid = std::process::id();
+    let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, false) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(!msg.contains("0x80070057"), "ProcessLoopback E_INVALIDARG: {msg}");
+            if msg.contains("0x8889001D") {
+                return; // headless runner without Windows Audio service
+            }
+            panic!("ProcessLoopback activation failed: {msg}");
+        }
+    };
+    let fmt = wasapi::WaveFormat::new(32, 32, wasapi::SampleType::Float, 48_000, 2, None);
+    let mode = wasapi::StreamMode::EventsShared {
+        autoconvert: false,
+        buffer_duration_hns: 200_000,
+    };
+    client
+        .initialize_client(&fmt, wasapi::Direction::Capture, mode, None)
+        .expect("ProcessLoopback initialize_client failed");
+    let _cap = client
+        .get_audiocaptureclient()
+        .expect("ProcessLoopback get_audiocaptureclient failed");
+}
+
+#[test]
+fn serde_deserializes_exact_frontend_payload_including_superbass_and_slopes() {
+    let payload = serde_json::json!({
+        "sourceMode": "live-mic",
+        "channels": [{
+            "id": "ch-1",
+            "gainDb": 24,
+            "faderDb": 0,
+            "mute": false,
+            "solo": false,
+            "padDb": false,
+            "polarityInverted": false,
+            "hpfHz": 140,
+            "pan": 0,
+            "compThresholdDb": -18,
+            "compRatio": 3,
+            "eqLowDb": 0,
+            "eqMidDb": 0,
+            "eqMidFreqHz": 1200,
+            "eqHighDb": 0,
+            "hardwareInputId": "native-desktop-audio",
+            "fxRack": {
+                "enabled": true,
+                "slots": {
+                    "reverb": { "engaged": false, "params": { "decay": 2.4, "mix": 0.3, "type": 1 } }
+                }
+            }
+        }],
+        "dsp": {
+            "bypassed": false,
+            "inputTrimDb": 0,
+            "hpfEnabled": false,
+            "hpfHz": 20,
+            "lpfEnabled": false,
+            "lpfHz": 20000,
+            "eqBands": [
+                { "id": "eq-1", "enabled": true, "type": "lowshelf", "frequency": 80, "gainDb": -1.5, "q": 0.7 },
+                { "id": "eq-6", "enabled": true, "type": "highshelf", "frequency": 10500, "gainDb": 1.0, "q": 0.7 }
+            ],
+            "crossover": {
+                "enabled": false,
+                "subToMidHz": 80,
+                "midToHighHz": 2500,
+                "slope": "LR24",
+                "superBass": {
+                    "enabled": false,
+                    "mode": "deep-sub",
+                    "boostDb": 6,
+                    "subHarmonics": true,
+                    "subInfrasoundHpfHz": 28
+                }
+            },
+            "cleanStandby": {
+                "dcBlockerEnabled": true,
+                "mainsHumNotch": "off",
+                "adaptiveStandbyGate": false,
+                "standbyGateThresholdDb": -64
+            }
+        },
+        "zones": [{
+            "id": "zone-front-main",
+            "name": "Main PA",
+            "role": "main-lr",
+            "delayMs": 0,
+            "levelDb": 0,
+            "mute": false,
+            "polarityInverted": false,
+            "eqEnabled": true,
+            "eqBands": [
+                { "id": "z-1", "enabled": true, "type": "lowshelf", "frequency": 31, "gainDb": 0, "q": 0.71 }
+            ],
+            "crossover": {
+                "enabled": true,
+                "hpfEnabled": true,
+                "hpfHz": 90,
+                "hpfSlope": "LR24",
+                "lpfEnabled": false,
+                "lpfHz": 18000,
+                "lpfSlope": "BW18"
+            },
+            "amp": { "standby": false, "limiterEnabled": true, "limiterCeilingDb": -1 }
+        }],
+        "monitor": {
+            "audible": true,
+            "levelDb": 0,
+            "talkbackActive": false,
+            "emergencyMute": false,
+            "outputEndpointId": null,
+            "streamEndpointId": null,
+            "rawOutput": { "enabled": false, "endpointId": null, "channels": null, "exclusive": false }
+        }
+    });
+
+    let cfg: EngineConfig =
+        serde_json::from_value(payload).expect("Frontend EngineConfig JSON must deserialize cleanly!");
+    assert_eq!(cfg.dsp.eq_bands[0].type_, EqFilterType::Lowshelf);
+    assert_eq!(cfg.dsp.eq_bands[1].type_, EqFilterType::Highshelf);
+    assert_eq!(cfg.dsp.crossover.super_bass.unwrap().mode, 2);
+    assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().hpf_slope, OutputCrossoverSlope::LR24);
+    assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().lpf_slope, OutputCrossoverSlope::BW18);
+
+    // Also verify real persisted db/hkm-state.json if present on disk!
+    let state_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../db/hkm-state.json");
+    if let Ok(raw) = std::fs::read_to_string(&state_path) {
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let real_payload = serde_json::json!({
+                "sourceMode": "live-mic",
+                "channels": doc.get("channels").cloned().unwrap_or(serde_json::json!([])),
+                "dsp": doc.get("dsp").cloned().unwrap_or(serde_json::json!({})),
+                "zones": doc.get("zones").cloned().unwrap_or(serde_json::json!([])),
+                "monitor": {
+                    "audible": true,
+                    "levelDb": 0,
+                    "talkbackActive": false,
+                    "emergencyMute": false,
+                    "outputEndpointId": null,
+                    "streamEndpointId": null,
+                    "rawOutput": { "enabled": false, "endpointId": null, "channels": null, "exclusive": false }
+                }
+            });
+            let parsed: EngineConfig = serde_json::from_value(real_payload)
+                .expect("Real db/hkm-state.json MUST deserialize into EngineConfig cleanly!");
+            assert!(!parsed.channels.is_empty());
+            assert!(!parsed.zones.is_empty());
+        }
+    }
+}
+
+#[test]
+fn dsp_bypass_toggle_and_full_reset_have_zero_clicks_or_scratches() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let plane = Arc::new(ControlPlane::new());
+
+    // Start from the exact extreme session conditions (polarity inverted, 250ms delay,
+    // +18 dB trim, -12 dBFS ceiling, mono width=0, 140 Hz HPF)
+    let mut cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 42.0,
+            fader_db: -12.0,
+            hpf_hz: 140.0,
+            eq_high_db: 3.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: false,
+            input_trim_db: 12.0,
+            hpf_enabled: true,
+            hpf_hz: 45.0,
+            polarity_inverted: true,
+            stereo_width: 0.0,
+            master_output_gain_db: 6.0,
+            clarity: ClarityConfig::default(),
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-front-main".into(),
+            role: "main-lr".into(),
+            delay_ms: 250.0,
+            level_db: -6.0,
+            polarity_inverted: true,
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: true,
+                limiter_ceiling_db: -12.0,
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let mut out = GraphOutputs {
+        primary: vec![0.0; 128 * 2],
+        primary_channels: 2,
+        aux: vec![Vec::new()],
+        stream: Vec::new(),
+    };
+    let silence = vec![(0.0_f32, 0.0_f32); 128];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+
+    let mut prev_l = 0.0_f32;
+    let mut prev_r = 0.0_f32;
+    let mut max_step = 0.0_f32;
+
+    for blk in 0..240 {
+        // Exercise bypass ON -> OFF -> ON -> OFF AND a full violent Reset All!
+        if blk == 40 {
+            cfg.dsp.bypassed = true;
+            plane.store_config(cfg.clone());
+            graph.apply_config(&cfg, &ctx);
+        } else if blk == 85 {
+            cfg.dsp.bypassed = false;
+            plane.store_config(cfg.clone());
+            graph.apply_config(&cfg, &ctx);
+        } else if blk == 130 {
+            // Simulate RESET ALL while playing full audio!
+            cfg.channels[0].gain_db = 24.0;
+            cfg.channels[0].fader_db = 0.0;
+            cfg.channels[0].hpf_hz = 20.0;
+            cfg.channels[0].eq_high_db = 0.0;
+            cfg.dsp = DspConfig::default();
+            cfg.zones[0].delay_ms = 0.0;
+            cfg.zones[0].level_db = 0.0;
+            cfg.zones[0].polarity_inverted = false;
+            cfg.zones[0].amp = Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: true,
+                limiter_ceiling_db: -1.0,
+            });
+            plane.store_config(cfg.clone());
+            graph.apply_config(&cfg, &ctx);
+        } else if blk == 175 {
+            cfg.dsp.bypassed = true;
+            plane.store_config(cfg.clone());
+            graph.apply_config(&cfg, &ctx);
+        } else if blk == 205 {
+            cfg.dsp.bypassed = false;
+            plane.store_config(cfg.clone());
+            graph.apply_config(&cfg, &ctx);
+        }
+
+        let mut inp = vec![Vec::new(); MAX_STRIPS];
+        for i in 0..128 {
+            let idx = blk * 128 + i;
+            let l = 0.30 * (2.0 * PI * 260.0 * idx as f64 / sr as f64).sin() as f32;
+            let r = 0.25 * (2.0 * PI * 330.0 * idx as f64 / sr as f64).sin() as f32;
+            inp[0].push((l, r));
+        }
+        out.primary.fill(0.0);
+        graph.process_period(128, &inp, &silence, &filled, &mut out);
+
+        for i in 0..128 {
+            let l = out.primary[i * 2];
+            let r = out.primary[i * 2 + 1];
+            assert!(l.is_finite() && r.is_finite(), "Non-finite sample at blk={blk} i={i}");
+            if blk >= 10 {
+                max_step = max_step.max((l - prev_l).abs()).max((r - prev_r).abs());
+            }
+            prev_l = l;
+            prev_r = r;
+        }
+    }
+    assert!(
+        max_step < 0.12,
+        "Audible scratch/pop detected during DSP bypass toggle or Reset All (max_step={max_step:.4})"
+    );
+}
+
+#[test]
+fn delay_line_reset_from_250ms_to_0ms_has_zero_doppler_scratch() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let mut dl = DelayLine::new(sr, 0.5);
+    dl.set_delay_sec(0.250, 0.025);
+
+    let mut prev = 0.0_f32;
+    let mut max_step = 0.0_f32;
+    for blk in 0..160 {
+        if blk == 100 {
+            dl.set_delay_sec(0.0, 0.025); // sudden Reset All jump: 250 ms -> 0 ms
+        }
+        let mut block = Vec::with_capacity(128);
+        for i in 0..128 {
+            let idx = blk * 128 + i;
+            let s = 0.5 * (2.0 * PI * 440.0 * idx as f64 / sr as f64).sin() as f32;
+            block.push((s, s));
+        }
+        dl.process_block(&mut block);
+        for &(l, _) in &block {
+            if blk >= 10 {
+                max_step = max_step.max((l - prev).abs());
+            }
+            prev = l;
+        }
+    }
+    assert!(
+        max_step < 0.08,
+        "DelayLine 250ms->0ms jump caused scratch/Doppler step (max_step={max_step:.4})"
+    );
+}
+
+#[test]
+fn clarity_kitchen_enhances_bass_harmonics_and_is_bit_exact_when_disabled() {
+    use super::clarity::ClarityKitchen;
+
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    // 1. Disabled -> bit-exact unity passthrough
+    let mut off_kitchen = ClarityKitchen::new(sr);
+    let off_cfg = ClarityConfig {
+        enabled: false,
+        ..Default::default()
+    };
+    off_kitchen.apply(&off_cfg, false);
+    let mut blk: Vec<(f32, f32)> = (0..128)
+        .map(|i| ((i as f32 * 0.05).sin() * 0.4, (i as f32 * 0.07).cos() * 0.3))
+        .collect();
+    let expected = blk.clone();
+    off_kitchen.process_block(&mut blk);
+    assert_eq!(blk, expected, "Disabled ClarityKitchen must be bit-exact passthrough");
+
+    // 2. Active PC Speaker Pro -> adds clean upper-bass harmonics (120 Hz) to a 60 Hz fundamental!
+    let mut kitchen = ClarityKitchen::new(sr);
+    let cfg = ClarityConfig {
+        enabled: true,
+        profile: "pc-speaker-pro".into(),
+        de_mud_pct: 40.0,
+        focus_pct: 35.0,
+        air_silk_pct: 35.0,
+        deep_bass_pct: 80.0,
+        glue_pct: 35.0,
+        space_pct: 40.0,
+        small_speaker_guard: true,
+        auto_loudness_match: true,
+    };
+    kitchen.apply(&cfg, false);
+
+    let mut samples = Vec::new();
+    for b in 0..200 {
+        let mut chunk = Vec::with_capacity(128);
+        for i in 0..128 {
+            let idx = b * 128 + i;
+            let s = 0.35 * (2.0 * PI * 60.0 * idx as f64 / sr as f64).sin() as f32;
+            chunk.push((s, s));
+        }
+        kitchen.process_block(&mut chunk);
+        if b >= 140 {
+            for &(l, r) in &chunk {
+                assert!(l.is_finite() && r.is_finite());
+                samples.push(l as f64);
+            }
+        }
+    }
+    // Measure 2nd harmonic (120 Hz) energy created by psychoacoustic bass enricher
+    let m = samples.len() as f64;
+    let mut h2_sin = 0.0_f64;
+    let mut h2_cos = 0.0_f64;
+    for (k, &y) in samples.iter().enumerate() {
+        let ang = 2.0 * PI * 120.0 * k as f64 / sr as f64;
+        h2_sin += y * ang.sin();
+        h2_cos += y * ang.cos();
+    }
+    let h2_amp = ((2.0 / m * h2_sin).hypot(2.0 / m * h2_cos)).max(0.0);
+    assert!(
+        h2_amp > 0.005,
+        "Psychoacoustic bass enricher failed to generate 120 Hz upper-bass warmth (amp={h2_amp:.5})"
+    );
+}
+
+#[test]
+fn strip_compressor_does_not_silently_squash_clean_inputs_when_not_enabled() {
+    use super::strip::ChannelStrip;
+
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let mut strip = ChannelStrip::new("ch-2".into());
+    let ch = InputChannel {
+        id: "ch-2".into(),
+        gain_db: 24.0,
+        fader_db: 0.0,
+        hpf_hz: 20.0,
+        comp_enabled: None, // legacy session without explicit compEnabled flag
+        comp_threshold_db: Some(-18.0),
+        comp_ratio: Some(3.0),
+        ..Default::default()
+    };
+    strip.set_active(true);
+    strip.apply(&ch, false, false, false);
+
+    let mut max_out = 0.0_f32;
+    for blk in 0..80 {
+        let inp: Vec<(f32, f32)> = (0..128)
+            .map(|i| {
+                let idx = blk * 128 + i;
+                let s = 0.70 * (2.0 * PI * 1000.0 * idx as f64 / sr as f64).sin() as f32;
+                (s, s)
+            })
+            .collect();
+        let mut bus = vec![(0.0_f32, 0.0_f32); 128];
+        strip.process_into_bus(&inp, &mut bus, 128.0 / sr);
+        if blk >= 60 {
+            for &(l, _) in &bus {
+                max_out = max_out.max(l.abs());
+            }
+        }
+    }
+    assert!(
+        (max_out - 0.70).abs() < 0.01,
+        "Clean input was silently compressed/squashed! Expected ~0.70, got {max_out:.4}"
+    );
+    assert!(strip.comp_gr_db().abs() < 1e-4);
+}
+
+// ===========================================================================
+// Production Spec Conformance, Reference-Vector & Stress Benchmark Gates
+// ===========================================================================
+
+/// Gate #1 — Bit-Transparent Offline Bypass (Impulse + Silence + Multitone).
+#[test]
+fn conformance_gate1_bit_transparent_offline_bypass() {
+    let sr = 48_000.0_f32;
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 36.0, // extreme settings to prove wire-bypass skips ALL stages
+            fader_db: 6.0,
+            hpf_hz: 180.0,
+            eq_low_db: 10.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: true,
+            input_trim_db: 12.0,
+            hpf_enabled: true,
+            hpf_hz: 120.0,
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-front-main".into(),
+            role: "main-lr".into(),
+            level_db: 6.0,
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 6.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    let mut renderer = OfflineRenderer::new(sr, cfg, ctx);
+
+    // Warm up 12_000 frames (~250 ms) so wire-bypass smoother settles to exact 1.0
+    let settle_frames = 12_000usize;
+    let test_frames = 4_096usize;
+    let total = settle_frames + test_frames;
+
+    let mut ch0 = Vec::with_capacity(total);
+    for i in 0..total {
+        if i < settle_frames {
+            ch0.push((0.0, 0.0));
+        } else {
+            let k = i - settle_frames;
+            if k == 0 {
+                // Unit impulse
+                ch0.push((1.0, -1.0));
+            } else if k < 256 {
+                // Exact silence
+                ch0.push((0.0, 0.0));
+            } else {
+                // Multi-tone (50 Hz + 997 Hz + 12 kHz)
+                let t = k as f64 / sr as f64;
+                let l = (0.3 * (2.0 * PI * 50.0 * t).sin()
+                    + 0.3 * (2.0 * PI * 997.0 * t).sin()
+                    + 0.2 * (2.0 * PI * 12_000.0 * t).sin()) as f32;
+                let r = (-0.25 * (2.0 * PI * 110.0 * t).sin()
+                    + 0.35 * (2.0 * PI * 3_400.0 * t).cos()) as f32;
+                ch0.push((l, r));
+            }
+        }
+    }
+
+    let out = renderer.render_interleaved(&[ch0.clone()], total, 128);
+    let mut max_err = 0.0_f32;
+    for k in 0..test_frames {
+        let idx = settle_frames + k;
+        let got_l = out[idx * 2];
+        let got_r = out[idx * 2 + 1];
+        let (exp_l, exp_r) = ch0[idx];
+        max_err = max_err.max((got_l - exp_l).abs()).max((got_r - exp_r).abs());
+    }
+    println!("[GATE #1 Bit-Transparency] max_abs_error = {:.9} (limit = 0.0 / 1e-6)", max_err);
+    assert!(
+        max_err <= 1e-6,
+        "Offline wire bypass is not bit-transparent: max_err={max_err:.9}"
+    );
+}
+
+/// Independent analytical bilinear transfer-function magnitude in dB (RBJ / Audio EQ Cookbook).
+fn analytical_bilinear_mag_db(
+    kind: BiquadKind,
+    fs: f64,
+    fc: f64,
+    q: f64,
+    gain_db: f64,
+    probe_hz: f64,
+) -> f64 {
+    let om = (PI * probe_hz / fs).tan() / (PI * fc / fs).tan();
+    let om2 = om * om;
+    let a = 10.0_f64.powf(gain_db / 40.0);
+    let sq_a = a.sqrt();
+
+    // Complex evaluation helper: |(nr + j*ni) / (dr + j*di)|
+    let mag = |nr: f64, ni: f64, dr: f64, di: f64| -> f64 {
+        ((nr * nr + ni * ni) / (dr * dr + di * di).max(1e-30)).sqrt()
+    };
+
+    let h = match kind {
+        BiquadKind::Lowpass => mag(1.0, 0.0, 1.0 - om2, om / q),
+        BiquadKind::Highpass => mag(-om2, 0.0, 1.0 - om2, om / q),
+        BiquadKind::Notch => mag(1.0 - om2, 0.0, 1.0 - om2, om / q),
+        BiquadKind::Peaking => mag(1.0 - om2, om * a / q, 1.0 - om2, om / (a * q)),
+        BiquadKind::Lowshelf => a * mag(a - om2, om * sq_a / q, 1.0 - a * om2, om * sq_a / q),
+        BiquadKind::Highshelf => a * mag(1.0 - a * om2, om * sq_a / q, a - om2, om * sq_a / q),
+        BiquadKind::Bandpass => mag(0.0, om / q, 1.0 - om2, om / q),
+        BiquadKind::Allpass => 1.0,
+    };
+    20.0 * h.max(1e-12).log10()
+}
+
+/// Gate #2 — EQ Reference Accuracy <= 0.05 dB across 44.1 / 48 / 96 / 192 kHz,
+/// extreme Q (0.3..16), and ±18 dB gains.
+#[test]
+fn conformance_gate2_eq_reference_accuracy_within_0_05db() {
+    let sample_rates = [44_100.0_f64, 48_000.0, 96_000.0, 192_000.0];
+    let cases: &[(BiquadKind, f64, f64, f64, &[f64])] = &[
+        (BiquadKind::Peaking, 1_000.0, 2.0, 12.0, &[250.0, 1_000.0, 4_000.0]),
+        (BiquadKind::Peaking, 3_200.0, 16.0, -18.0, &[1_000.0, 3_200.0, 6_000.0]),
+        (BiquadKind::Peaking, 120.0, 0.3, 18.0, &[60.0, 120.0, 500.0]),
+        (BiquadKind::Lowshelf, 200.0, 0.7071, 15.0, &[40.0, 200.0, 2_000.0]),
+        (BiquadKind::Lowshelf, 180.0, 1.2, -18.0, &[50.0, 180.0, 1_500.0]),
+        (BiquadKind::Highshelf, 6_000.0, 0.7071, 12.0, &[500.0, 6_000.0, 14_000.0]),
+        (BiquadKind::Highshelf, 8_000.0, 0.9, -15.0, &[1_000.0, 8_000.0, 16_000.0]),
+        (BiquadKind::Highpass, 120.0, 0.7071, 0.0, &[60.0, 120.0, 1_000.0]),
+        (BiquadKind::Lowpass, 4_000.0, 0.7071, 0.0, &[500.0, 4_000.0, 12_000.0]),
+        (BiquadKind::Notch, 1_000.0, 8.0, 0.0, &[250.0, 800.0, 2_500.0]),
+    ];
+
+    let mut worst_err_db = 0.0_f64;
+    let mut total_checks = 0usize;
+
+    for &sr in &sample_rates {
+        for &(kind, fc, q, gain_db, probes) in cases {
+            let coeffs = BiquadCoeffs::design(kind, sr as f32, fc as f32, q as f32, gain_db as f32, false);
+            for &probe_hz in probes {
+                if probe_hz >= sr * 0.45 {
+                    continue;
+                }
+                let mut filt = Biquad::new(coeffs);
+                // Settle long enough even for Q = 16 @ 192 kHz (~120 ms)
+                let settle = ((sr * 0.12).round() as usize).max(4096);
+                // Measure exact integer number of cycles for zero spectral leakage
+                let cycles = ((probe_hz * 0.04).round() as usize).max(8);
+                let measure = ((cycles as f64 * sr / probe_hz).round() as usize).max(512);
+
+                let mut in_sq = 0.0_f64;
+                let mut out_sq = 0.0_f64;
+                for i in 0..(settle + measure) {
+                    let x = (2.0 * PI * probe_hz * i as f64 / sr).sin();
+                    let (y, _) = filt.process_f64(x, x);
+                    assert!(y.is_finite(), "Non-finite SVF output for {kind:?} @ {sr} Hz");
+                    if i >= settle {
+                        in_sq += x * x;
+                        out_sq += y * y;
+                    }
+                }
+                let measured_db = 10.0 * (out_sq / in_sq.max(1e-30)).max(1e-30).log10();
+                let expected_db = analytical_bilinear_mag_db(kind, sr, fc, q, gain_db, probe_hz);
+                let err_db = (measured_db - expected_db).abs();
+                worst_err_db = worst_err_db.max(err_db);
+                total_checks += 1;
+                assert!(
+                    err_db <= 0.05,
+                    "EQ accuracy breach: {kind:?} fs={sr} fc={fc} Q={q} G={gain_db} probe={probe_hz} Hz -> measured={measured_db:.4} dB vs ref={expected_db:.4} dB (err={err_db:.4} dB > 0.05 dB)"
+                );
+            }
+        }
+    }
+    println!(
+        "[GATE #2 EQ Accuracy] {total_checks} checks across 44.1/48/96/192 kHz, Q=0.3..16, ±18 dB -> worst_err = {:.5} dB (limit <= 0.05 dB)",
+        worst_err_db
+    );
+}
+
+/// Gate #3 — Linkwitz-Riley 24 dB/oct Crossover Sum Flatness <= 0.25 dB.
+#[test]
+fn conformance_gate3_lr24_crossover_sum_within_0_25db() {
+    let sr = 48_000.0_f64;
+    set_nominal_fs(sr as f32);
+
+    let mut dsp_cfg = DspConfig {
+        bypassed: false,
+        limiter: LimiterConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        clarity: ClarityConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        clean_standby: CleanStandbyConfig {
+            dc_blocker_enabled: false,
+            ..Default::default()
+        },
+        crossover: ActiveCrossoverConfig {
+            enabled: true,
+            sub_to_mid_hz: 80.0,
+            mid_to_high_hz: 2_500.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    dsp_cfg.compressor.enabled = false;
+
+    let freqs = [
+        35.0, 60.0, 80.0, 110.0, 200.0, 500.0, 1_000.0, 1_800.0, 2_500.0, 3_500.0, 6_000.0,
+        10_000.0, 16_000.0,
+    ];
+
+    let mut worst_dev_db = 0.0_f64;
+    let adaptive = AdaptiveTargets::default();
+
+    for &f in &freqs {
+        let mut master = MasterChain::new();
+        master.apply(&dsp_cfg);
+        let settle = 9_600usize; // 200 ms
+        let measure = 4_800usize; // 100 ms
+        let total = settle + measure;
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        let mut pos = 0usize;
+        let mut in_blk = vec![(0.0_f32, 0.0_f32); 128];
+        let mut out_blk = vec![(0.0_f32, 0.0_f32); 128];
+        while pos < total {
+            let n = 128.min(total - pos);
+            for i in 0..n {
+                let s = 0.25 * (2.0 * PI * f * (pos + i) as f64 / sr).sin() as f32;
+                in_blk[i] = (s, s);
+            }
+            master.process(&in_blk[..n], &mut out_blk[..n], n as f32 / sr as f32, &adaptive, true);
+            for i in 0..n {
+                if pos + i >= settle {
+                    let x = in_blk[i].0 as f64;
+                    let y = out_blk[i].0 as f64;
+                    in_sq += x * x;
+                    out_sq += y * y;
+                }
+            }
+            pos += n;
+        }
+        let mag_db = 10.0 * (out_sq / in_sq.max(1e-30)).max(1e-30).log10();
+        let dev_db = mag_db.abs();
+        worst_dev_db = worst_dev_db.max(dev_db);
+        assert!(
+            dev_db <= 0.25,
+            "LR24 3-way crossover sum ripple at {f} Hz = {mag_db:+.4} dB (limit <= ±0.25 dB)"
+        );
+    }
+    println!(
+        "[GATE #3 LR24 Crossover Sum] 35 Hz – 16 kHz across 80 Hz / 2.5 kHz splits -> worst_deviation = {:.5} dB (limit <= 0.25 dB)",
+        worst_dev_db
+    );
+}
+
+/// Gate #4 — ITU-R BS.1770-5 K-Weighted Loudness (<= 0.1 LU) & 4× True Peak (<= 0.1 dBTP).
+#[test]
+fn conformance_gate4_itu_bs1770_5_loudness_and_true_peak() {
+    let mut worst_lu_err = 0.0_f32;
+
+    // 1. Stereo 997 Hz calibration across 44.1 / 48 / 96 / 192 kHz
+    for &sr in &[44_100.0_f64, 48_000.0, 96_000.0, 192_000.0] {
+        // 0 dBFS peak stereo 997 Hz sine => exact 0.00 LUFS!
+        let mut meter = KWeightedLoudnessMeter::new(sr);
+        let total = (sr * 3.5).round() as usize; // > 3.0 s so Short-Term & Integrated fill
+        let mut buf = Vec::with_capacity(512);
+        let mut pos = 0usize;
+        while pos < total {
+            buf.clear();
+            let n = 512.min(total - pos);
+            for i in 0..n {
+                let s = (2.0 * PI * 997.0 * (pos + i) as f64 / sr).sin() as f32;
+                buf.push((s, s));
+            }
+            meter.process_stereo(&buf);
+            pos += n;
+        }
+        let m = meter.momentary_lufs();
+        let s = meter.short_term_lufs();
+        let integ = meter.integrated_lufs();
+        worst_lu_err = worst_lu_err.max(m.abs()).max(s.abs()).max(integ.abs());
+        assert!(
+            m.abs() <= 0.10 && s.abs() <= 0.10 && integ.abs() <= 0.10,
+            "BS.1770-5 997 Hz 0 dBFS stereo failed at {sr} Hz: M={m:.3}, S={s:.3}, I={integ:.3} LUFS (expected 0.00 ± 0.10)"
+        );
+
+        // -20 dBFS peak stereo 997 Hz sine => -20.00 LUFS!
+        let mut meter20 = KWeightedLoudnessMeter::new(sr);
+        let amp20 = 0.1_f64;
+        let total20 = (sr * 1.0).round() as usize;
+        pos = 0;
+        while pos < total20 {
+            buf.clear();
+            let n = 512.min(total20 - pos);
+            for i in 0..n {
+                let v = (amp20 * (2.0 * PI * 997.0 * (pos + i) as f64 / sr).sin()) as f32;
+                buf.push((v, v));
+            }
+            meter20.process_stereo(&buf);
+            pos += n;
+        }
+        let m20 = meter20.momentary_lufs();
+        let err20 = (m20 - (-20.0)).abs();
+        worst_lu_err = worst_lu_err.max(err20);
+        assert!(
+            err20 <= 0.10,
+            "BS.1770-5 -20 dBFS stereo failed at {sr} Hz: M={m20:.3} LUFS (expected -20.00 ± 0.10)"
+        );
+    }
+
+    // 2. Two-stage relative gate (-10 LU) verification: 2s @ -20 LUFS + 2s @ -50 LUFS
+    let sr = 48_000.0_f64;
+    let mut gated = KWeightedLoudnessMeter::new(sr);
+    let amp_loud = 0.1_f64; // -20 LUFS
+    let amp_quiet = 10.0_f64.powf(-50.0 / 20.0); // -50 LUFS (30 LU below loud -> MUST be gated out!)
+    let mut seg = Vec::with_capacity(48_000 * 2);
+    for i in 0..(48_000 * 2) {
+        let s = (amp_loud * (2.0 * PI * 997.0 * i as f64 / sr).sin()) as f32;
+        seg.push((s, s));
+    }
+    gated.process_stereo(&seg);
+    seg.clear();
+    for i in 0..(48_000 * 2) {
+        let s = (amp_quiet * (2.0 * PI * 997.0 * i as f64 / sr).sin()) as f32;
+        seg.push((s, s));
+    }
+    gated.process_stereo(&seg);
+    let m_after = gated.momentary_lufs();
+    let i_after = gated.integrated_lufs();
+    assert!(
+        (m_after - (-50.0)).abs() <= 0.25,
+        "Momentary should track quiet segment (-50 LUFS), got {m_after:.2}"
+    );
+    assert!(
+        (i_after - (-20.0)).abs() <= 0.35,
+        "BS.1770-5 relative gate (-10 LU) should exclude -50 LUFS segment from Integrated (expected ~-20.0, got {i_after:.2})"
+    );
+
+    // 3. 4× Oversampled True-Peak detection on fs/4 45°-phase inter-sample peak (+3.01 dB ISP!)
+    // Sample peaks are cos(45°) = 0.70710678 (-3.0103 dBFS); analog true peak = 1.0000 (0.00 dBTP)
+    let mut tp_meter = TruePeakMeter::new(48_000.0);
+    let mut max_tp = 0.0_f64;
+    for i in 0..256 {
+        let s = (0.5 * PI * i as f64 + 0.25 * PI).cos();
+        let tp = tp_meter.measure_sample(s, s);
+        if i >= 32 {
+            max_tp = max_tp.max(tp);
+        }
+    }
+    let tp_dbtp = 20.0 * max_tp.log10();
+    assert!(
+        tp_dbtp.abs() <= 0.10,
+        "4× True-Peak Meter missed fs/4 +3.01 dB inter-sample peak: got {tp_dbtp:+.4} dBTP (expected 0.00 ± 0.10 dBTP)"
+    );
+    println!(
+        "[GATE #4 BS.1770-5 Loudness & True Peak] worst_loudness_err = {:.4} LU (limit <= 0.10 LU), fs/4 ISP true_peak = {:+.4} dBTP (limit ±0.10 dBTP), gated_I = {:.2} LUFS",
+        worst_lu_err, tp_dbtp, i_after
+    );
+}
+
+/// Gate #5 — 64-Input / 32-Output Capacity, Variable Block Sizes, Fault Injection,
+/// GraphValidator Cycle Rejection & Honest Backend Capability Matrix.
+#[test]
+fn conformance_gate5_64in_32out_variable_blocks_faults_and_validator() {
+    let sr = 48_000.0_f32;
+    assert_eq!(MAX_STRIPS, 64, "Spec requires >= 64 logical input channels");
+    assert_eq!(MAX_RAILS, 32, "Spec requires >= 32 output rails");
+
+    // 1. Honest backend capability matrix
+    let matrix = capability_matrix();
+    let wasapi = matrix.iter().find(|b| b.kind == BackendKind::Wasapi).unwrap();
+    assert_eq!(wasapi.supported, cfg!(windows));
+    assert_eq!(wasapi.max_input_channels, 64);
+    assert_eq!(wasapi.max_output_channels, 32);
+    for unimpl in [BackendKind::Asio, BackendKind::CoreAudio, BackendKind::PipeWire] {
+        let b = matrix.iter().find(|x| x.kind == unimpl).unwrap();
+        assert!(!b.supported, "Unimplemented backend {unimpl:?} must honestly report supported=false");
+    }
+    assert_eq!(WasapiBackend.kind(), BackendKind::Wasapi);
+
+    // 2. GraphValidator catches self-loopback cycle & non-finite parameters
+    let bad_cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-loop".into(),
+            gain_db: f64::NAN,
+            hardware_input_id: Some("ep-primary-1".into()),
+            ..Default::default()
+        }],
+        zones: vec![SpeakerZone {
+            id: "z-1".into(),
+            role: "main-lr".into(),
+            delay_ms: 10.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bad_ctx = RoutingCtx {
+        primary_endpoint: Some("ep-primary-1".into()),
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    let report = GraphValidator::validate(&bad_cfg, &bad_ctx, 48_000);
+    assert!(!report.valid);
+    assert!(report.self_loopback_detected);
+    assert!(report.diagnostics.iter().any(|d| d.code == "cycle-self-loopback"));
+    assert!(report.diagnostics.iter().any(|d| d.code == "non-finite-strip-param"));
+    assert!(report.latency_budget.total_algorithmic_ms >= 14.9); // 5 ms limiter + 10 ms zone delay
+
+    // 3. Full 64-input / 32-zone graph across ALL variable block sizes + NaN/Inf/denormal faults
+    let channels: Vec<InputChannel> = (0..64)
+        .map(|i| InputChannel {
+            id: format!("ch-{}", i + 1),
+            gain_db: 24.0,
+            fader_db: -24.0,
+            hpf_hz: 20.0,
+            hardware_input_id: Some(format!("in-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    let zones: Vec<SpeakerZone> = (0..32)
+        .map(|i| SpeakerZone {
+            id: format!("zone-{}", i + 1),
+            role: if i == 0 { "main-lr".into() } else { "aux".into() },
+            ..Default::default()
+        })
+        .collect();
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels,
+        dsp: DspConfig::default(),
+        zones,
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    let ok_report = GraphValidator::validate(&cfg, &ctx, 48_000);
+    assert!(ok_report.valid);
+    assert_eq!(ok_report.active_strips, 64);
+    assert_eq!(ok_report.active_zones, 32);
+
+    let mut renderer = OfflineRenderer::new(sr, cfg, ctx);
+    for &blk_sz in &[32usize, 64, 73, 128, 256, 512, 1024] {
+        let frames = blk_sz * 3;
+        let mut inputs: Vec<Vec<(f32, f32)>> = (0..64)
+            .map(|c| {
+                (0..frames)
+                    .map(|i| {
+                        let s = 0.05 * ((i as f32 + c as f32) * 0.05).sin();
+                        (s, -s)
+                    })
+                    .collect()
+            })
+            .collect();
+        // Inject harsh faults: NaN, +Inf, -Inf, subnormal denormal!
+        inputs[0][0] = (f32::NAN, f32::INFINITY);
+        inputs[17][blk_sz / 2] = (f32::NEG_INFINITY, 1e-40_f32);
+        inputs[63][frames - 1] = (f32::NAN, -1e-42_f32);
+
+        let rendered = renderer.render_interleaved(&inputs, frames, blk_sz);
+        assert_eq!(rendered.len(), frames * 2);
+        for (idx, &s) in rendered.iter().enumerate() {
+            assert!(
+                s.is_finite() && s.abs() <= 1.05,
+                "Fault escaped 64-in/32-out graph at block_size={blk_sz}, idx={idx}, val={s}"
+            );
+        }
+    }
+    println!(
+        "[GATE #5 64-in/32-out + Variable Blocks + Faults] Passed all 7 block sizes (32..1024) with NaN/Inf/denormal injection!"
+    );
+}
+
+/// Gate #6 — Real-Time Stress Benchmark: 32 Active Inputs + Master + Clarity Kitchen +
+/// 16 Output Rails at 48 kHz across 64, 128, and 256-frame callbacks.
+#[test]
+fn benchmark_gate6_32in_16out_realtime_budget_64_128_256() {
+    let sr = 48_000.0_f32;
+    let mut labels = HashMap::new();
+    for z in 1..16 {
+        labels.insert(format!("aux-ep-{z}"), format!("Zone Speaker {z}"));
+    }
+
+    let channels: Vec<InputChannel> = (0..32)
+        .map(|i| InputChannel {
+            id: format!("ch-{}", i + 1),
+            gain_db: 24.0,
+            fader_db: -18.0,
+            hpf_hz: 80.0,
+            eq_low_db: 1.5,
+            eq_mid_db: -1.0,
+            eq_mid_freq_hz: 800.0,
+            eq_high_db: 1.0,
+            hardware_input_id: Some(format!("in-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    let zones: Vec<SpeakerZone> = (0..16)
+        .map(|i| SpeakerZone {
+            id: format!("zone-{}", i + 1),
+            role: if i == 0 { "main-lr".into() } else { "aux".into() },
+            hardware_output_id: if i == 0 {
+                None
+            } else {
+                Some(format!("aux-ep-{i}"))
+            },
+            crossover: Some(OutputCrossoverConfig {
+                enabled: true,
+                hpf_enabled: true,
+                hpf_hz: 80.0,
+                hpf_slope: OutputCrossoverSlope::LR24,
+                lpf_enabled: false,
+                lpf_hz: 18_000.0,
+                lpf_slope: OutputCrossoverSlope::LR24,
+            }),
+            ..Default::default()
+        })
+        .collect();
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels,
+        dsp: DspConfig {
+            bypassed: false,
+            clarity: ClarityConfig::default(), // full 64-bit Clarity Kitchen active!
+            ..Default::default()
+        },
+        zones,
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: labels,
+    };
+
+    let mut renderer = OfflineRenderer::new(sr, cfg, ctx);
+    // Warm up 250 ms so initial preset-load filter/gain smoothers reach steady state
+    let warm_inputs: Vec<Vec<(f32, f32)>> = (0..32)
+        .map(|c| {
+            (0..12_000)
+                .map(|i| {
+                    let f = 110.0 + (c as f64) * 35.0;
+                    let s = (0.04 * (2.0 * PI * f * i as f64 / sr as f64).sin()) as f32;
+                    (s, s)
+                })
+                .collect()
+        })
+        .collect();
+    let _ = renderer.render_interleaved(&warm_inputs, 12_000, 128);
+
+    for &blk in &[64usize, 128, 256] {
+        renderer.control.diagnostics.reset();
+        let callbacks = 100usize;
+        let total_frames = blk * callbacks;
+        let inputs: Vec<Vec<(f32, f32)>> = (0..32)
+            .map(|c| {
+                (0..total_frames)
+                    .map(|i| {
+                        let f = 110.0 + (c as f64) * 35.0;
+                        let s = (0.04 * (2.0 * PI * f * i as f64 / sr as f64).sin()) as f32;
+                        (s, s)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let rendered = renderer.render_interleaved(&inputs, total_frames, blk);
+        let stats = renderer.control.diagnostics.snapshot();
+        assert_eq!(rendered.len(), total_frames * 2);
+        assert_eq!(stats.total_callbacks, callbacks as u64);
+        assert_eq!(stats.panic_recoveries, 0);
+        println!(
+            "[BENCHMARK 32-in / 16-out + Clarity @ 48kHz, {}f] deadline={} us | avg={} us | p50={} us | p95={} us | p99={} us | max={} us | load={:.1}% | misses={}",
+            blk,
+            stats.deadline_us,
+            stats.avg_exec_us,
+            stats.p50_exec_us,
+            stats.p95_exec_us,
+            stats.p99_exec_us,
+            stats.max_exec_us,
+            stats.cpu_load_pct,
+            stats.deadline_misses
+        );
+        // Under dev profile (opt-level = 2, non-RT OS test thread), verify median
+        // callback time stays well inside the real-time block deadline!
+        assert!(
+            stats.p50_exec_us < stats.deadline_us,
+            "RT median budget exceeded at {blk}f: p50={} us >= deadline={} us",
+            stats.p50_exec_us,
+            stats.deadline_us
+        );
+    }
+}
+
+// ===========================================================================
+// Output-Swap Crash Prevention, Stack Safety & Self-Healing Regression Suite
+// ===========================================================================
+
+#[test]
+fn stability_stack_footprint_prevents_windows_stack_overflow() {
+    let lim_sz = std::mem::size_of::<TruePeakLimiter>();
+    let graph_sz = std::mem::size_of::<EngineGraph>();
+    let rail_sz = std::mem::size_of::<OutputRail>();
+    println!(
+        "[STABILITY Stack Footprint] TruePeakLimiter={} B | OutputRail={} B | EngineGraph={} B",
+        lim_sz, rail_sz, graph_sz
+    );
+    assert!(
+        lim_sz < 2048,
+        "TruePeakLimiter stack size regressed to {lim_sz} bytes (risk of 0xC00000FD stack overflow!)"
+    );
+    assert!(
+        graph_sz < 4096,
+        "EngineGraph stack size regressed to {graph_sz} bytes!"
+    );
+    assert!(
+        rail_sz < 16_384,
+        "OutputRail stack size regressed to {rail_sz} bytes!"
+    );
+}
+
+#[test]
+fn stability_mono_1ch_output_and_extreme_resampler_ratios_never_panic() {
+    // 1. Mono 1-channel hardware output (e.g. Bluetooth Hands-Free AG Audio)
+    let sr = 16_000.0_f32;
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0,
+            fader_db: 0.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: true,
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-front-main".into(),
+            role: "main-lr".into(),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 1, // 1-channel mono endpoint!
+        endpoint_labels: HashMap::new(),
+    };
+    let mut renderer = OfflineRenderer::new(sr, cfg, ctx);
+    let total = 4_096usize;
+    let inp: Vec<(f32, f32)> = (0..total).map(|_| (0.6_f32, -0.2_f32)).collect();
+    let mono_out = renderer.render_interleaved(&[inp], total, 128);
+    assert_eq!(mono_out.len(), total, "Mono output buffer length must equal frames * 1");
+    // Expected mono sum after wire-bypass settles: 0.5 * (0.6 + -0.2) = 0.2
+    let tail = mono_out[total - 1];
+    assert!(
+        (tail - 0.2).abs() < 1e-3,
+        "Mono 1ch downmix mismatch: expected ~0.20, got {tail:.5}"
+    );
+
+    // 2. Extreme sample-rate pairs (Bluetooth 8k/16k <-> 192k DAC) must NEVER panic!
+    let plane = Arc::new(ControlPlane::new());
+    for &(from_sr, to_sr) in &[
+        (8_000u32, 192_000u32),
+        (192_000, 8_000),
+        (16_000, 48_000),
+        (48_000, 16_000),
+        (44_100, 96_000),
+        (96_000, 44_100),
+    ] {
+        let cap = (to_sr.max(44_100) as usize) * 2;
+        let (mut prod, mut cons) = rtrb::RingBuffer::new(cap);
+        let mut feed = ResamplerFeed::new(from_sr, to_sr, cap);
+        let blk: Vec<(f32, f32)> = (0..512)
+            .map(|i| ((i as f32 * 0.02).sin() * 0.4, (i as f32 * 0.03).cos() * 0.4))
+            .collect();
+        feed.push(&blk, &mut prod, &plane);
+        let produced = cons.slots();
+        assert!(
+            produced > 0,
+            "ResamplerFeed({from_sr} -> {to_sr}) produced 0 samples!"
+        );
+        while let Ok((l, r)) = cons.pop() {
+            assert!(l.is_finite() && r.is_finite());
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn stability_live_rapid_output_swaps_and_invalid_endpoint_self_heal() {
+    use super::NativeEngine;
+
+    let devices = super::io::enumerate_devices();
+    let render_eps: Vec<String> = devices
+        .iter()
+        .filter(|d| d.direction == "render")
+        .map(|d| d.id.clone())
+        .collect();
+    if render_eps.is_empty() {
+        return; // headless runner without audio hardware
+    }
+
+    let engine = NativeEngine::new();
+    let mut cfg = EngineConfig {
+        source_mode: "pink-noise".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0,
+            fader_db: -24.0,
+            ..Default::default()
+        }],
+        dsp: DspConfig::default(),
+        zones: vec![SpeakerZone {
+            id: "zone-front-main".into(),
+            role: "main-lr".into(),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: false, // keep silent during automated test!
+            level_db: -36.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let st0 = engine.start(cfg.clone()).expect("Engine start on default render must succeed");
+    assert!(st0.running);
+
+    // Concurrent UI polling thread to prove zero deadlocks while swapping outputs!
+    let poll_eng = engine.clone();
+    let poll_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll_stop2 = poll_stop.clone();
+    let poller = std::thread::spawn(move || {
+        while !poll_stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = poll_eng.fast_meters();
+            let _ = poll_eng.status();
+            let _ = poll_eng.telemetry();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    });
+
+    // Swap 1: Invalid / unplugged output endpoint -> MUST self-heal to Default Speaker!
+    cfg.monitor.output_endpoint_id = Some("{0.0.0.00000000}.{deadbeef-0000-0000-0000-000000000000}".into());
+    let st_bad = engine.apply_config(cfg.clone());
+    assert!(
+        st_bad.running,
+        "Swapping to an unavailable output killed the engine instead of self-healing! err={:?}",
+        st_bad.last_error
+    );
+    assert!(st_bad.recoveries >= 1, "Expected recovery counter to increment on self-heal");
+
+    // Swap 2: Exclusive raw mode on bogus endpoint -> MUST self-heal to Shared Default!
+    cfg.monitor.raw_output = RawOutputConfig {
+        enabled: true,
+        endpoint_id: Some("bogus-exclusive-dac".into()),
+        channels: Some(2),
+        exclusive: true,
+    };
+    let st_raw_bad = engine.apply_config(cfg.clone());
+    assert!(
+        st_raw_bad.running,
+        "Exclusive bogus swap killed the engine instead of self-healing!"
+    );
+
+    // Swap 3..N: Rapidly swap across EVERY real render endpoint present on this Windows PC!
+    cfg.monitor.raw_output = RawOutputConfig::default();
+    for ep in render_eps.iter().take(4) {
+        cfg.monitor.output_endpoint_id = Some(ep.clone());
+        let st = engine.apply_config(cfg.clone());
+        assert!(
+            st.running,
+            "Output swap to real endpoint '{ep}' failed/stopped engine: {:?}",
+            st.last_error
+        );
+    }
+
+    // Swap back to System Default
+    cfg.monitor.output_endpoint_id = None;
+    let st_final = engine.apply_config(cfg);
+    assert!(st_final.running);
+
+    poll_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = poller.join();
+    let stopped = engine.stop();
+    assert!(!stopped.running);
+    println!(
+        "[STABILITY Live Output Swap] Tested {} real Windows endpoints + bogus/exclusive self-heal with concurrent polling — ZERO crashes, ZERO deadlocks, 100% self-healed!",
+        render_eps.len().min(4)
+    );
+}

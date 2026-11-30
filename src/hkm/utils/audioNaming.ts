@@ -262,10 +262,11 @@ export function createOpenChannelSlot(index: number, authority: InputChannel['au
     phantom48v: false,
     padDb: false,
     polarityInverted: false,
-    hpfHz: 80,
+    hpfHz: 20,
     pan: 0,
     noiseFloorDb: -96,
     gateThresholdDb: -48,
+    compEnabled: false,
     compThresholdDb: -18,
     compRatio: 3.0,
     eqLowDb: 0,
@@ -600,12 +601,15 @@ export function reconcileLiveInputsToChannels(
 
     const slot = nextChannels[openIdx];
     const derived = deriveAutoChannelNameAndRole(cleanLabel, slot.index);
+    const isMicRole = derived.role.toLowerCase().includes('mic');
     nextChannels[openIdx] = {
       ...slot,
       name: derived.name,
       role: derived.role,
       gainDb: 24,
       faderDb: 0,
+      hpfHz: isMicRole ? 80 : 20,
+      compEnabled: false,
       mute: false,
       solo: false,
       stereoLinked: false,

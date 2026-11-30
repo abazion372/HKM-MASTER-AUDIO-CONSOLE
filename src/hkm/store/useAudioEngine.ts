@@ -72,6 +72,20 @@ interface UseAudioEngineProps {
   onInputsUnlocked?: () => void;
 }
 
+function formatEngineError(err: unknown, fallback: string): string {
+  if (typeof err === 'string' && err.trim().length > 0) {
+    return err.trim();
+  }
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim();
+  }
+  if (err && typeof err === 'object' && 'message' in err) {
+    const m = (err as { message?: unknown }).message;
+    if (typeof m === 'string' && m.trim().length > 0) return m.trim();
+  }
+  return fallback;
+}
+
 function prepareChannelsForSource(
   currentChannels: InputChannel[],
   source: AudioSourceSimulation
@@ -536,9 +550,7 @@ export function useAudioEngine({
         lastSyncedBindingsRef.current = null;
         setEngineRunning(false);
         setAudioError(
-          err instanceof Error
-            ? `Audio device access failed: ${err.message}`
-            : 'Unable to initialize Web Audio device.'
+          `Native audio engine start failed: ${formatEngineError(err, 'Unable to initialize native audio device.')}`
         );
       }
     }
@@ -576,7 +588,7 @@ export function useAudioEngine({
             sampleRate: liveAudioEngine.getSampleRate(),
           });
           setSpectrum(INITIAL_SPECTRUM);
-          setAudioError(err instanceof Error ? err.message : 'Failed to switch audio source.');
+          setAudioError(formatEngineError(err, 'Failed to switch audio source.'));
         }
       }
     },
@@ -608,7 +620,7 @@ export function useAudioEngine({
           liveAudioEngine.stop();
           setEngineRunning(false);
           setAudioError(
-            err instanceof Error ? err.message : 'Failed to activate System Audio Input Bridge.'
+            formatEngineError(err, 'Failed to activate System Audio Input Bridge.')
           );
         }
       }
@@ -644,7 +656,7 @@ export function useAudioEngine({
           liveAudioEngine.stop();
           setEngineRunning(false);
           setAudioError(
-            err instanceof Error ? err.message : 'Failed to open specialized desktop audio interface.'
+            formatEngineError(err, 'Failed to open specialized desktop audio interface.')
           );
         }
       }
@@ -706,9 +718,7 @@ export function useAudioEngine({
         lastSyncedBindingsRef.current = null;
         setEngineRunning(false);
         setAudioError(
-          err instanceof Error
-            ? `Audio device access failed: ${err.message}`
-            : 'Unable to initialize Web Audio device.'
+          `Native audio engine start failed: ${formatEngineError(err, 'Unable to initialize native audio device.')}`
         );
         return false;
       }

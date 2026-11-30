@@ -85,7 +85,10 @@ pub async fn ensure_server(app: &AppHandle) -> Result<String, String> {
             state.set_base_url(url.clone());
             return Ok(url);
         }
-        if is_healthy_blocking(DEV_URL) {
+        // If Next.js dev server is listening on port 3000, wait up to 12 seconds for
+        // its cold Turbopack compile instead of timing out at 800 ms and falling back
+        // to an older standalone bundle!
+        if is_dev_server_ready(DEV_URL) {
             state.set_base_url(DEV_URL.to_string());
             return Ok(DEV_URL.to_string());
         }
@@ -235,7 +238,197 @@ fn spawn_server_child(cfg: &ServerSpawnConfig) -> Result<Child, String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn().map_err(|e| e.to_string())
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    attach_child_to_kill_on_close_job(&child);
+    Ok(child)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Job Object — guarantees `hkm-server.exe` can NEVER be orphaned even
+// if `hkm-audio-system.exe` is force-killed via Task Manager / Stop-Process!
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *const c_void,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct KillOnCloseJob {
+        handle: *mut c_void,
+    }
+
+    // SAFETY: Win32 kernel Job Object handles are process-global kernel handles
+    // safe to share across threads for `AssignProcessToJobObject`.
+    unsafe impl Send for KillOnCloseJob {}
+    unsafe impl Sync for KillOnCloseJob {}
+
+    impl KillOnCloseJob {
+        pub(super) fn create() -> Option<Self> {
+            // SAFETY: null security attributes and null name create an anonymous
+            // private Job Object owned by this process.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `handle` is valid and `info` has exact Win32 ABI layout/size.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: `handle` is non-null and not yet owned elsewhere.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(KillOnCloseJob { handle })
+        }
+
+        pub(super) fn assign(&self, child: &Child) -> bool {
+            let proc_handle = child.as_raw_handle();
+            if proc_handle.is_null() {
+                return false;
+            }
+            // SAFETY: Both `self.handle` and `child`'s process handle are live kernel handles.
+            unsafe { AssignProcessToJobObject(self.handle, proc_handle) != 0 }
+        }
+    }
+
+    impl Drop for KillOnCloseJob {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is closed exactly once on Drop, causing Windows
+                // to immediately terminate every process assigned to this Job Object.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    static PROCESS_JOB: OnceLock<Option<KillOnCloseJob>> = OnceLock::new();
+
+    pub(super) fn attach_child(child: &Child) {
+        if let Some(job) = PROCESS_JOB.get_or_init(KillOnCloseJob::create).as_ref() {
+            let _ = job.assign(child);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_child_to_kill_on_close_job(child: &Child) {
+    win_job::attach_child(child);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_job::{JobObjectExtendedLimitInformation, KillOnCloseJob};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    #[test]
+    fn win32_job_object_terminates_child_immediately_on_close() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 144);
+
+        let job = KillOnCloseJob::create().expect("CreateJobObjectW + KILL_ON_JOB_CLOSE must succeed");
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn dummy child");
+        assert!(job.assign(&child), "AssignProcessToJobObject must succeed");
+
+        // Closing the job handle simulates parent process crash / Task Manager End Task!
+        drop(job);
+
+        let mut exited = false;
+        for _ in 0..30 {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            exited,
+            "Child process was NOT terminated when Win32 KillOnCloseJob handle closed!"
+        );
+    }
 }
 
 /// Self-healing watchdog: if `hkm-server.exe` ever crashes or is killed by Windows low-memory
@@ -307,58 +500,85 @@ fn kill_stale_server_processes() {
 }
 
 fn pick_free_port(preferred: u16) -> u16 {
-    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
-        return preferred;
+    // Always stay inside the allowlisted local-server capability port range (37741..=37750)
+    // so Tauri 2 ACL NEVER blocks IPC commands on an unpermitted ephemeral port!
+    for port in preferred..=(preferred + 9) {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
     }
-    TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|s| s.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(preferred)
+    preferred
+}
+
+/// Returns true if a local Next.js dev server is listening on port 3000 (IPv4 or IPv6)
+/// and responds to HTTP within 12 seconds (allowing cold Turbopack first-route compilation).
+fn is_dev_server_ready(url: &str) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    let addrs: [SocketAddr; 2] = [
+        "127.0.0.1:3000".parse().unwrap(),
+        "[::1]:3000".parse().unwrap(),
+    ];
+    let port_open = addrs
+        .iter()
+        .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(250)).is_ok());
+    if !port_open {
+        return false;
+    }
+    is_healthy_with_timeout(url, Duration::from_secs(12))
 }
 
 /// Fast synchronous TCP + HTTP probe that does not depend on Tokio worker thread scheduling.
 fn is_healthy_blocking(url: &str) -> bool {
+    is_healthy_with_timeout(url, Duration::from_millis(1500))
+}
+
+fn is_healthy_with_timeout(url: &str, read_timeout: Duration) -> bool {
     let parsed = match url.strip_prefix("http://") {
         Some(rest) => rest.split('/').next().unwrap_or("127.0.0.1:37741"),
         None => "127.0.0.1:37741",
     };
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
-    let addr: SocketAddr = match parsed.parse() {
-        Ok(a) => a,
-        Err(_) => {
-            if parsed == "localhost:3000" {
-                match "127.0.0.1:3000".parse() {
-                    Ok(a) => a,
-                    Err(_) => return false,
-                }
-            } else {
-                return false;
-            }
-        }
-    };
 
-    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-    let req = format!(
-        "HEAD / HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        parsed
-    );
-    if stream.write_all(req.as_bytes()).is_err() {
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(2);
+    if let Ok(a) = parsed.parse::<SocketAddr>() {
+        targets.push(a);
+    } else if parsed == "localhost:3000" {
+        if let Ok(v4) = "127.0.0.1:3000".parse() {
+            targets.push(v4);
+        }
+        if let Ok(v6) = "[::1]:3000".parse() {
+            targets.push(v6);
+        }
+    } else {
         return false;
     }
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) if n >= 12 => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            head.starts_with("HTTP/1.1 ") || head.starts_with("HTTP/1.0 ")
+
+    for addr in targets {
+        let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let req = format!(
+            "HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            parsed
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
         }
-        _ => false,
+        let mut buf = [0u8; 64];
+        if let Ok(n) = stream.read(&mut buf) {
+            if n >= 12 {
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("HTTP/1.1 ") || head.starts_with("HTTP/1.0 ") {
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 fn wait_healthy_with_child(
@@ -381,6 +601,20 @@ fn wait_healthy_with_child(
 
 fn locate_server_js(app: &AppHandle) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    // In debug builds, check the workspace's freshest `.next/standalone/server.js` FIRST
+    // so an outdated copy left inside `target/debug/next-server` never shadows a newer build!
+    if cfg!(debug_assertions) {
+        if let Ok(cwd) = std::env::current_dir() {
+            for ancestor in cwd.ancestors().take(4) {
+                candidates.push(ancestor.join(".next").join("standalone").join("server.js"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().take(5) {
+                candidates.push(ancestor.join(".next").join("standalone").join("server.js"));
+            }
+        }
+    }
     if let Ok(res) = app.path().resource_dir() {
         candidates.push(res.join("next-server").join("server.js"));
         candidates.push(res.join(".next").join("standalone").join("server.js"));
@@ -391,10 +625,11 @@ fn locate_server_js(app: &AppHandle) -> Option<PathBuf> {
             candidates.push(dir.join("resources").join("next-server").join("server.js"));
         }
     }
-    // Dev convenience: walk up from current_dir looking for `.next/standalone/server.js`.
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(3) {
-            candidates.push(ancestor.join(".next").join("standalone").join("server.js"));
+    if !cfg!(debug_assertions) {
+        if let Ok(cwd) = std::env::current_dir() {
+            for ancestor in cwd.ancestors().take(3) {
+                candidates.push(ancestor.join(".next").join("standalone").join("server.js"));
+            }
         }
     }
     candidates.into_iter().find(|p| p.is_file())

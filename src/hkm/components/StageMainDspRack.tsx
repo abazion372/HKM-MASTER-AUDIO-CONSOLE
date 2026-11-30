@@ -3,14 +3,25 @@
 import React from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Cpu,
   Power,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Sparkles,
+  Speaker,
 } from 'lucide-react';
-import type { DspConfig, SignalTelemetry, SpeakerZone } from '../types/audio.ts';
+import type {
+  ClarityConfig,
+  ClarityProfileId,
+  DspConfig,
+  SignalTelemetry,
+  SpeakerZone,
+} from '../types/audio.ts';
+import { CLARITY_PROFILES, DEFAULT_CLARITY_CONFIG } from '../data/hardwareCatalog.ts';
 import { ConsolePushButton, RotaryKnob } from './StudioControls.tsx';
 
 export interface StageMainDspRackProps {
@@ -20,9 +31,18 @@ export interface StageMainDspRackProps {
   engineRunning: boolean;
   locked: boolean;
   onUpdateDsp: (updater: (prev: DspConfig) => DspConfig) => void;
+  onResetCleanUnity?: () => void;
   onOpenFeedbackAnalyzer: () => void;
   onNextStage: () => void;
 }
+
+const CLARITY_PROFILE_ORDER: Exclude<ClarityProfileId, 'custom'>[] = [
+  'reference-pure',
+  'studio-clarity',
+  'pc-speaker-pro',
+  'broadcast-voice',
+  'live-worship',
+];
 
 export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
   dsp,
@@ -31,6 +51,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
   engineRunning,
   locked,
   onUpdateDsp,
+  onResetCleanUnity,
   onOpenFeedbackAnalyzer,
   onNextStage,
 }) => {
@@ -38,18 +59,64 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
   const postRms = Number.isFinite(telemetry.postRmsDb) ? telemetry.postRmsDb : -96;
   const grDb = Number.isFinite(telemetry.gainReductionDb) ? telemetry.gainReductionDb : 0;
 
+  const clarity: ClarityConfig = {
+    ...DEFAULT_CLARITY_CONFIG,
+    ...(dsp.clarity ?? {}),
+  };
+
+  const patchClarity = (patch: Partial<ClarityConfig>, markCustom = true) => {
+    onUpdateDsp((prev) => {
+      const cur: ClarityConfig = { ...DEFAULT_CLARITY_CONFIG, ...(prev.clarity ?? {}) };
+      const next: ClarityConfig = {
+        ...cur,
+        ...patch,
+        ...(markCustom && patch.profile === undefined ? { profile: 'custom' } : {}),
+      };
+      return { ...prev, clarity: next };
+    });
+  };
+
+  const applyClarityProfile = (id: Exclude<ClarityProfileId, 'custom'>) => {
+    const preset = CLARITY_PROFILES[id];
+    onUpdateDsp((prev) => ({
+      ...prev,
+      bypassed: false,
+      clarity: { ...preset.config },
+    }));
+  };
+
+  // Detect quality-hurting gain-staging traps so the operator can fix them in 1 click!
+  const mainZone = zones.find((z) => z.role === 'main-lr') ?? zones[0];
+  const mainCeiling = mainZone?.amp?.limiterCeilingDb ?? mainZone?.limiterDb ?? -1;
+  const stagingIssues: string[] = [];
+  if (Number.isFinite(dsp.stereoWidth) && dsp.stereoWidth < 0.25) {
+    stagingIssues.push(`Stereo Width collapsed to ${Math.round(dsp.stereoWidth * 100)}% (MONO)`);
+  }
+  if (Number.isFinite(dsp.inputTrimDb) && Math.abs(dsp.inputTrimDb) > 9) {
+    stagingIssues.push(`Input Trim at ${dsp.inputTrimDb > 0 ? '+' : ''}${dsp.inputTrimDb.toFixed(1)} dB`);
+  }
+  if (Number.isFinite(dsp.masterOutputGainDb) && (dsp.masterOutputGainDb ?? 0) > 6) {
+    stagingIssues.push(`Bus Out at +${(dsp.masterOutputGainDb ?? 0).toFixed(1)} dB`);
+  }
+  if (mainCeiling < -4) {
+    stagingIssues.push(`Output 1 Limiter Ceiling squashing at ${mainCeiling.toFixed(1)} dBFS`);
+  }
+  if (mainZone && mainZone.delayMs > 40) {
+    stagingIssues.push(`Output 1 Delay at ${mainZone.delayMs.toFixed(0)} ms`);
+  }
+
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#060B14]">
-      {/* Stage 3 Header */}
+      {/* Stage 2 Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-indigo-500/40 bg-[#0B1226]">
         <div className="flex items-center gap-2.5">
           <Cpu className="w-5 h-5 text-indigo-400" />
           <div>
             <div className="font-mono text-[10px] font-bold uppercase tracking-widest text-indigo-300">
-              STAGE 2 OF 6 · MAIN DSP PROCESSOR (SIGNAL MANAGEMENT)
+              STAGE 2 OF 6 · MAIN DSP PROCESSOR & CLARITY KITCHEN
             </div>
             <h2 className="font-mono text-base font-black text-white">
-              Master Bus Dynamics, Clean Standby, Feedback Guard & Distribution
+              64-Bit Studio Clarity Engine, Dynamics, Feedback Guard & Distribution
             </h2>
           </div>
         </div>
@@ -92,6 +159,182 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
         </div>
       </div>
 
+      {/* Gain-Staging Health Guard Banner (catches stereo=0, -12 dBFS ceilings, +18 dB trim traps!) */}
+      {stagingIssues.length > 0 && !dsp.bypassed && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl border border-amber-400/50 bg-amber-950/35">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="font-mono text-[10.5px] text-amber-100">
+              <div className="font-black uppercase tracking-wider text-amber-300">
+                Gain-Staging Alert — Current Settings Are Degrading Clarity
+              </div>
+              <div className="text-amber-200/85 mt-0.5">{stagingIssues.join(' · ')}</div>
+            </div>
+          </div>
+          {onResetCleanUnity && (
+            <button
+              type="button"
+              disabled={locked}
+              onClick={onResetCleanUnity}
+              className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-mono text-[10px] font-black uppercase tracking-wider cursor-pointer disabled:opacity-40 shadow-[0_0_12px_rgba(245,158,11,0.35)]"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Fix Clean Studio Unity
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Flagship Module: HKM CLARITY KITCHEN (64-Bit Studio & Broadcast Enhancer) */}
+      <div className="rounded-xl border border-cyan-500/40 bg-gradient-to-br from-[#0A1628] via-[#0B1222] to-[#0E1025] p-4 space-y-3.5 shadow-[0_0_24px_rgba(6,182,212,0.08)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-500/20 pb-2.5">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-cyan-300" />
+            <div>
+              <div className="font-mono text-xs font-black uppercase tracking-wider text-cyan-200">
+                HKM CLARITY KITCHEN · 64-BIT STUDIO ENHANCER
+              </div>
+              <div className="font-mono text-[10px] text-slate-400">
+                {clarity.profile !== 'custom'
+                  ? CLARITY_PROFILES[clarity.profile].subtitle
+                  : 'Custom studio recipe — 4-band dynamic EQ, transient focus, 2× OS harmonics, 3-band LR24 glue & guarded space'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <ConsolePushButton
+              label={clarity.smallSpeakerGuard ? 'PC SPEAKER GUARD ON' : 'PC GUARD OFF'}
+              active={clarity.smallSpeakerGuard}
+              tone="amber"
+              disabled={locked || !clarity.enabled}
+              onClick={() => patchClarity({ smallSpeakerGuard: !clarity.smallSpeakerGuard })}
+            />
+            <ConsolePushButton
+              label={clarity.autoLoudnessMatch ? 'LOUDNESS MATCH' : 'MATCH OFF'}
+              active={clarity.autoLoudnessMatch}
+              tone="sky"
+              disabled={locked || !clarity.enabled}
+              onClick={() => patchClarity({ autoLoudnessMatch: !clarity.autoLoudnessMatch })}
+            />
+            <ConsolePushButton
+              label={clarity.enabled ? 'CLARITY ON' : 'BYPASSED'}
+              active={clarity.enabled}
+              tone="emerald"
+              disabled={locked}
+              onClick={() => patchClarity({ enabled: !clarity.enabled }, false)}
+            />
+          </div>
+        </div>
+
+        {/* 1-Click Studio Kitchen Profiles */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {CLARITY_PROFILE_ORDER.map((pid) => {
+            const p = CLARITY_PROFILES[pid];
+            const isSelected = clarity.profile === pid && (pid === 'reference-pure' ? !clarity.enabled : clarity.enabled);
+            return (
+              <button
+                key={pid}
+                type="button"
+                disabled={locked}
+                onClick={() => applyClarityProfile(pid)}
+                title={p.subtitle}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-mono text-[10px] font-bold uppercase tracking-wider cursor-pointer disabled:opacity-40 transition-all ${
+                  isSelected
+                    ? 'bg-cyan-500/25 border-cyan-300 text-cyan-100 shadow-[0_0_10px_rgba(34,211,238,0.25)]'
+                    : 'bg-[#070D19] border-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                }`}
+              >
+                {pid === 'pc-speaker-pro' && <Speaker className="w-3 h-3 text-amber-300" />}
+                {p.name}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* 6 Precision Studio Clarity Macro Knobs */}
+        <div className="grid grid-cols-3 md:grid-cols-6 gap-2 place-items-center pt-1">
+          <RotaryKnob
+            label="DE-MUD"
+            value={Number.isFinite(clarity.deMudPct) ? clarity.deMudPct : 45}
+            min={0}
+            max={100}
+            step={1}
+            defaultValue={45}
+            size={52}
+            accent="emerald"
+            disabled={locked || !clarity.enabled}
+            formatValue={(v) => `${Math.round(v)}%`}
+            onChange={(next) => patchClarity({ deMudPct: next })}
+          />
+          <RotaryKnob
+            label="FOCUS"
+            value={Number.isFinite(clarity.focusPct) ? clarity.focusPct : 38}
+            min={0}
+            max={100}
+            step={1}
+            defaultValue={38}
+            size={52}
+            accent="sky"
+            disabled={locked || !clarity.enabled}
+            formatValue={(v) => `${Math.round(v)}%`}
+            onChange={(next) => patchClarity({ focusPct: next })}
+          />
+          <RotaryKnob
+            label="AIR & SILK"
+            value={Number.isFinite(clarity.airSilkPct) ? clarity.airSilkPct : 35}
+            min={0}
+            max={100}
+            step={1}
+            defaultValue={35}
+            size={52}
+            accent="sky"
+            disabled={locked || !clarity.enabled}
+            formatValue={(v) => `${Math.round(v)}%`}
+            onChange={(next) => patchClarity({ airSilkPct: next })}
+          />
+          <RotaryKnob
+            label="DEEP BASS"
+            value={Number.isFinite(clarity.deepBassPct) ? clarity.deepBassPct : 30}
+            min={0}
+            max={100}
+            step={1}
+            defaultValue={30}
+            size={52}
+            accent="amber"
+            disabled={locked || !clarity.enabled}
+            formatValue={(v) => `${Math.round(v)}%`}
+            onChange={(next) => patchClarity({ deepBassPct: next })}
+          />
+          <RotaryKnob
+            label="3-BAND GLUE"
+            value={Number.isFinite(clarity.gluePct) ? clarity.gluePct : 35}
+            min={0}
+            max={100}
+            step={1}
+            defaultValue={35}
+            size={52}
+            accent="fuchsia"
+            disabled={locked || !clarity.enabled}
+            formatValue={(v) => `${Math.round(v)}%`}
+            onChange={(next) => patchClarity({ gluePct: next })}
+          />
+          <RotaryKnob
+            label="SPACE"
+            value={Number.isFinite(clarity.spacePct) ? clarity.spacePct : 35}
+            min={0}
+            max={100}
+            step={1}
+            defaultValue={35}
+            size={52}
+            accent="emerald"
+            disabled={locked || !clarity.enabled}
+            formatValue={(v) => `${Math.round(v)}%`}
+            onChange={(next) => patchClarity({ spacePct: next })}
+          />
+        </div>
+      </div>
+
       {/* 6 Hardware Rack Modules (2 Rows x 3 Cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
         {/* 1. INPUT TRIM, STEREO WIDTH & MASTER GAIN */}
@@ -101,15 +344,29 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
               <Sliders className="w-3.5 h-3.5" />
               1 · Bus Trim & Imaging
             </span>
-            <ConsolePushButton
-              label="Ø POLARITY"
-              active={dsp.polarityInverted}
-              tone="amber"
-              disabled={locked}
-              onClick={() =>
-                onUpdateDsp((prev) => ({ ...prev, polarityInverted: !prev.polarityInverted }))
-              }
-            />
+            <div className="flex items-center gap-1.5">
+              <ConsolePushButton
+                label={(dsp.stereoWidth ?? 1) <= 0.05 ? 'MONO' : 'STEREO'}
+                active={(dsp.stereoWidth ?? 1) <= 0.05}
+                tone="amber"
+                disabled={locked}
+                onClick={() =>
+                  onUpdateDsp((prev) => ({
+                    ...prev,
+                    stereoWidth: (prev.stereoWidth ?? 1) <= 0.05 ? 1.0 : 0.0,
+                  }))
+                }
+              />
+              <ConsolePushButton
+                label="Ø POLARITY"
+                active={dsp.polarityInverted}
+                tone="amber"
+                disabled={locked}
+                onClick={() =>
+                  onUpdateDsp((prev) => ({ ...prev, polarityInverted: !prev.polarityInverted }))
+                }
+              />
+            </div>
           </div>
           <div className="flex items-center justify-around pt-1">
             <RotaryKnob
@@ -133,9 +390,15 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
               step={0.05}
               defaultValue={1}
               size={54}
-              accent="emerald"
+              accent={(dsp.stereoWidth ?? 1) <= 0.05 ? 'amber' : 'emerald'}
               disabled={locked}
-              formatValue={(v) => `${Math.round(v * 100)}%`}
+              formatValue={(v) =>
+                v <= 0.02
+                  ? 'MONO'
+                  : Math.abs(v - 1.0) < 0.025
+                    ? '100% ST'
+                    : `${Math.round(v * 100)}%`
+              }
               onChange={(next) => onUpdateDsp((prev) => ({ ...prev, stereoWidth: next }))}
             />
             <RotaryKnob
