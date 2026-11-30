@@ -1,20 +1,54 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "local-server",
-  "description": "Grants Tauri IPC and updater access to the embedded local Next.js console server ports",
-  "windows": ["main"],
+  "description": "Grants full Tauri IPC, native audio engine commands, and updater access to the local Next.js console server ports (dev & embedded production)",
+  "windows": [
+    "main"
+  ],
   "remote": {
     "urls": [
       "http://localhost:3000/*",
       "http://127.0.0.1:3000/*",
       "http://127.0.0.1:37741/*",
       "http://127.0.0.1:37742/*",
-      "http://127.0.0.1:37743/*"
+      "http://127.0.0.1:37743/*",
+      "http://127.0.0.1:37744/*",
+      "http://127.0.0.1:37745/*",
+      "http://127.0.0.1:37746/*",
+      "http://127.0.0.1:37747/*",
+      "http://127.0.0.1:37748/*",
+      "http://127.0.0.1:37749/*",
+      "http://127.0.0.1:37750/*"
     ]
   },
   "permissions": [
     "core:default",
     "core:window:allow-close",
-    "updater:default"
+    "updater:default",
+    "opener:default",
+    "allow-desktop-api-request",
+    "allow-desktop-audio-status",
+    "allow-list-desktop-audio-sessions",
+    "allow-native-engine-list-devices",
+    "allow-native-engine-start",
+    "allow-native-engine-stop",
+    "allow-native-engine-update-channels",
+    "allow-native-engine-update-dsp",
+    "allow-native-engine-update-zones",
+    "allow-native-engine-update-monitor",
+    "allow-native-engine-set-output-device",
+    "allow-native-engine-status",
+    "allow-native-engine-telemetry",
+    "allow-set-desktop-audio-source-isolation",
+    "allow-get-apo-status",
+    "allow-set-apo-dry-suppression",
+    "allow-install-system-apo",
+    "allow-uninstall-system-apo",
+    "allow-list-jack-descriptions",
+    "allow-open-windows-sound-settings",
+    "allow-system-cpu-usage",
+    "allow-prepare-for-update",
+    "allow-finish-update-and-exit",
+    "allow-restart-app"
   ]
 }
