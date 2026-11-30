@@ -145,13 +145,23 @@ mod win {
         AVRT.get_or_init(|| unsafe {
             let dll: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
             let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
-            let set_ptr =
-                GetProcAddress(hmod, PCSTR(b"AvSetMmThreadCharacteristicsW\0".as_ptr()))?;
-            let rev_ptr =
-                GetProcAddress(hmod, PCSTR(b"AvRevertMmThreadCharacteristics\0".as_ptr()))?;
+            let set_ptr = GetProcAddress(
+                hmod,
+                PCSTR(c"AvSetMmThreadCharacteristicsW".as_ptr().cast::<u8>()),
+            )?;
+            let rev_ptr = GetProcAddress(
+                hmod,
+                PCSTR(c"AvRevertMmThreadCharacteristics".as_ptr().cast::<u8>()),
+            )?;
             Some(AvrtFns {
-                set: std::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_ptr),
-                revert: std::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(rev_ptr),
+                set: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    AvSetMmThreadCharacteristicsWFn,
+                >(set_ptr),
+                revert: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    AvRevertMmThreadCharacteristicsFn,
+                >(rev_ptr),
             })
         })
         .as_ref()
@@ -698,20 +708,10 @@ mod win {
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flags, 200_000, 0, &wf_i16, None)
             }
             .is_ok()
-            {
-                (
-                    CaptureFormat {
-                        channels: 2,
-                        sample_rate: dst_sr,
-                        bits_per_sample: 16,
-                        is_float: false,
-                    },
-                    true,
-                )
-            } else if unsafe {
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flags, 0, 0, &wf_i16, None)
-            }
-            .is_ok()
+                || unsafe {
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flags, 0, 0, &wf_i16, None)
+                }
+                .is_ok()
             {
                 (
                     CaptureFormat {

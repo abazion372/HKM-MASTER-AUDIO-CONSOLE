@@ -72,7 +72,7 @@ pub enum EngineCommand {
         channels: Vec<NativeChannelParam>,
         source_mode: String,
     },
-    UpdateDsp(NativeDspConfig),
+    UpdateDsp(Box<NativeDspConfig>),
     UpdateZones(Vec<NativeSpeakerZone>),
     UpdateMonitor(NativeMonitorState),
     SetSourceMode(String),

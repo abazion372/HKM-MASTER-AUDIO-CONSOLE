@@ -85,7 +85,7 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
                         <span
                           className={`w-2.5 h-2.5 rounded-full ${
                             clipping
-                              ? 'bg-rose-500 animate-ping'
+                              ? 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.9)]'
                               : amp.standby
                                 ? 'bg-amber-400'
                                 : z.mute

@@ -357,7 +357,7 @@ mod win64_asio {
         meta: Arc<Mutex<ActiveStreamMeta>>,
         counters: Arc<RealtimeCounters>,
         mut res: AsioPipelineResources,
-    ) -> Result<(), (String, AsioPipelineResources)> {
+    ) -> Result<(), Box<(String, AsioPipelineResources)>> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -366,7 +366,7 @@ mod win64_asio {
             Ok(c) => c,
             Err(e) => {
                 unsafe { CoUninitialize() };
-                return Err((format!("Invalid ASIO CLSID '{}': {}", clsid_str, e), res));
+                return Err(Box::new((format!("Invalid ASIO CLSID '{}': {}", clsid_str, e), res)));
             }
         };
 
@@ -387,10 +387,10 @@ mod win64_asio {
                 }
                 Err(e) => {
                     CoUninitialize();
-                    return Err((
+                    return Err(Box::new((
                         format!("CoCreateInstance(ASIO '{}') failed: {}", driver_name, e),
                         res,
-                    ));
+                    )));
                 }
             }
             unk
@@ -398,10 +398,10 @@ mod win64_asio {
 
         if raw_ptr.is_null() {
             unsafe { CoUninitialize() };
-            return Err((
+            return Err(Box::new((
                 format!("ASIO driver '{}' failed QI for IASIO", driver_name),
                 res,
-            ));
+            )));
         }
 
         let driver = raw_ptr as *mut IAsio;
@@ -412,10 +412,10 @@ mod win64_asio {
                 (vtbl.Release)(driver);
                 CoUninitialize();
             }
-            return Err((
+            return Err(Box::new((
                 format!("ASIO '{}' init() returned false (hardware unplugged?)", driver_name),
                 res,
-            ));
+            )));
         }
 
         let mut num_in = 0i32;
@@ -427,10 +427,10 @@ mod win64_asio {
                 (vtbl.Release)(driver);
                 CoUninitialize();
             }
-            return Err((
+            return Err(Box::new((
                 format!("ASIO '{}' reported no output channels", driver_name),
                 res,
-            ));
+            )));
         }
 
         let use_in = (num_in.max(0) as usize).min(MAX_CHANNELS * 2);
@@ -516,10 +516,10 @@ mod win64_asio {
                 (vtbl.Release)(driver);
                 CoUninitialize();
             }
-            return Err((
+            return Err(Box::new((
                 format!("ASIO '{}' createBuffers failed ({})", driver_name, cb_res),
                 res,
-            ));
+            )));
         }
 
         let mut in_lat = 0i32;
@@ -598,10 +598,10 @@ mod win64_asio {
         };
 
         if start_res != ASE_OK && start_res != ASE_SUCCESS {
-            Err((
+            Err(Box::new((
                 format!("ASIO '{}' start() failed ({})", driver_name, start_res),
                 recovered,
-            ))
+            )))
         } else {
             Ok(())
         }
@@ -622,6 +622,6 @@ pub fn run_asio_session(
     _meta: Arc<Mutex<ActiveStreamMeta>>,
     _counters: Arc<RealtimeCounters>,
     res: AsioPipelineResources,
-) -> Result<(), (String, AsioPipelineResources)> {
-    Err(("ASIO requires Windows x64.".to_string(), res))
+) -> Result<(), Box<(String, AsioPipelineResources)>> {
+    Err(Box::new(("ASIO requires Windows x64.".to_string(), res)))
 }

@@ -31,6 +31,9 @@ pub fn lin_to_db(lin: f64) -> f64 {
     }
 }
 
+/// Digital-silence floor (-140 dBFS) for zero-CPU idle fast paths & dither blackout.
+pub const SILENCE_THRESH_F64: f64 = 1e-7;
+
 /// Flush IEEE-754 subnormals/denormals and sanitize NaN/Infinity on the audio thread
 /// so an IIR state variable can NEVER poison a live bus or cause CPU spikes.
 #[inline(always)]
@@ -86,6 +89,11 @@ impl SmoothParam {
     }
 
     #[inline(always)]
+    pub fn is_settled(&self) -> bool {
+        (self.target - self.current).abs() < 1e-9
+    }
+
+    #[inline(always)]
     pub fn next(&mut self) -> f64 {
         let diff = self.target - self.current;
         if diff.abs() < 1e-12 {
@@ -99,10 +107,12 @@ impl SmoothParam {
 
 /// Fast, allocation-free Triangular Probability Density Function (TPDF) dither
 /// generator for bit-accurate 16-bit and 24-bit integer DAC quantization.
-/// Eliminates low-level harmonic quantization distortion completely.
+/// Automatically blacks out to exact digital `0` during sustained digital silence
+/// (>= 64 samples below -140 dBFS) so high-gain PA amps emit ZERO idle hiss!
 #[derive(Clone, Debug)]
 pub struct TpdfDither {
     state: u64,
+    silent_streak: u32,
 }
 
 impl TpdfDither {
@@ -113,6 +123,18 @@ impl TpdfDither {
             } else {
                 seed
             },
+            silent_streak: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_blackout_silence(&mut self, sample: f64) -> bool {
+        if !sample.is_finite() || sample.abs() < SILENCE_THRESH_F64 {
+            self.silent_streak = self.silent_streak.saturating_add(1);
+            self.silent_streak >= 64
+        } else {
+            self.silent_streak = 0;
+            false
         }
     }
 
@@ -131,6 +153,9 @@ impl TpdfDither {
     /// Quantize `f64` in `[-1.0, 1.0]` to signed 16-bit PCM with 1 LSB TPDF dither.
     #[inline(always)]
     pub fn quantize_i16(&mut self, sample: f64) -> i16 {
+        if self.is_blackout_silence(sample) {
+            return 0;
+        }
         let tpdf = self.next_uniform() + self.next_uniform(); // [-1.0, 1.0] triangular
         let scaled = (sample.clamp(-1.0, 1.0) * 32767.0 + tpdf).round();
         scaled.clamp(-32768.0, 32767.0) as i16
@@ -140,6 +165,9 @@ impl TpdfDither {
     /// in an `i32` container (standard WASAPI 24-in-32 / ASIO Int32LSB) with 1 LSB TPDF dither.
     #[inline(always)]
     pub fn quantize_i24_in_i32(&mut self, sample: f64) -> i32 {
+        if self.is_blackout_silence(sample) {
+            return 0;
+        }
         let tpdf = self.next_uniform() + self.next_uniform();
         let scaled = (sample.clamp(-1.0, 1.0) * 8_388_607.0 + tpdf).round();
         let i24 = scaled.clamp(-8_388_608.0, 8_388_607.0) as i32;
@@ -149,6 +177,9 @@ impl TpdfDither {
     /// Quantize `f64` in `[-1.0, 1.0]` to packed 3-byte signed 24-bit little-endian PCM.
     #[inline(always)]
     pub fn quantize_i24_le(&mut self, sample: f64) -> [u8; 3] {
+        if self.is_blackout_silence(sample) {
+            return [0, 0, 0];
+        }
         let tpdf = self.next_uniform() + self.next_uniform();
         let scaled = (sample.clamp(-1.0, 1.0) * 8_388_607.0 + tpdf).round();
         let i24 = scaled.clamp(-8_388_608.0, 8_388_607.0) as i32;

@@ -177,7 +177,10 @@ mod windows_impl {
                 Ok(module) => module,
                 Err(_) => return 0,
             };
-            GetProcAddress(module, PCSTR(b"ActivateAudioInterfaceAsync\0".as_ptr()))
+            GetProcAddress(
+                module,
+                PCSTR(c"ActivateAudioInterfaceAsync".as_ptr().cast::<u8>()),
+            )
                 .map(|f| f as usize)
                 .unwrap_or(0)
         });

@@ -45,6 +45,8 @@ pub struct OutputRail64 {
     peak_lin: f64,
     true_peak_lin: f64,
     limiter_gr_db: f64,
+    silent_samples: usize,
+    sleeping: bool,
 }
 
 impl OutputRail64 {
@@ -67,6 +69,8 @@ impl OutputRail64 {
             peak_lin: 0.0,
             true_peak_lin: 0.0,
             limiter_gr_db: 0.0,
+            silent_samples: 0,
+            sleeping: false,
         }
     }
 
@@ -106,16 +110,16 @@ impl OutputRail64 {
         self.eq_enabled = zone.eq_enabled.unwrap_or(true);
         if self.eq_enabled {
             if let Some(bands) = &zone.eq_bands {
-                for i in 0..MAX_EQ_BANDS {
+                for (i, eq_band) in self.eq_bands.iter_mut().enumerate().take(MAX_EQ_BANDS) {
                     if let Some(b) = bands.get(i) {
                         if b.enabled && b.gain_db.abs() >= 0.01 {
                             let mode = SvfMode::from_str_type(&b.filter_type);
-                            self.eq_bands[i].set_params(mode, b.frequency, b.q, b.gain_db);
+                            eq_band.set_params(mode, b.frequency, b.q, b.gain_db);
                         } else {
-                            self.eq_bands[i].set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
+                            eq_band.set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
                         }
                     } else {
-                        self.eq_bands[i].set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
+                        eq_band.set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
                     }
                 }
             }
@@ -189,6 +193,29 @@ impl OutputRail64 {
 
         let mut l = sanitize(in_l);
         let mut r = sanitize(in_r);
+
+        // Zero-CPU digital-silence fast path (waits until delay + limiter + EQ tails decay!)
+        if l.abs() < super::SILENCE_THRESH_F64 && r.abs() < super::SILENCE_THRESH_F64 {
+            self.silent_samples = self.silent_samples.saturating_add(1);
+            let tail_samples = self.delay.delay_samples() + (0.25 * self.sample_rate) as usize;
+            if self.silent_samples > tail_samples && self.amp_gain.is_settled() {
+                if !self.sleeping {
+                    for b in &mut self.eq_bands {
+                        b.reset();
+                    }
+                    self.hpf.reset();
+                    self.lpf.reset();
+                    self.delay.reset();
+                    self.limiter.reset();
+                    self.sleeping = true;
+                }
+                self.accumulate_meters(0.0, 0.0, 0.0, 0.0);
+                return (0.0, 0.0);
+            }
+        } else {
+            self.silent_samples = 0;
+            self.sleeping = false;
+        }
 
         if self.eq_enabled {
             for b in &mut self.eq_bands {

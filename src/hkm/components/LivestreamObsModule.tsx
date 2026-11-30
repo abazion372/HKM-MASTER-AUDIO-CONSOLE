@@ -160,11 +160,13 @@ export const LivestreamObsModule: React.FC<LivestreamObsModuleProps> = ({
 
       const amp = streamRms > -90 ? Math.max(0.03, Math.min(1, (streamRms + 54) / 54)) : 0.02;
       const hist = waveformHistoryRef.current;
+      const wasFlatSilence = hist.length >= 96 && hist.every((v) => v <= 0.021);
       hist.push(amp);
       if (hist.length > 96) hist.shift();
+      const isFlatSilence = amp <= 0.021 && wasFlatSilence;
 
       const canvas = scopeCanvasRef.current;
-      if (canvas) {
+      if (canvas && !isFlatSilence) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
           const w = canvas.width;
@@ -195,7 +197,7 @@ export const LivestreamObsModule: React.FC<LivestreamObsModuleProps> = ({
         }
       }
 
-      if (!cancelled) timerId = window.setTimeout(renderScope, 33);
+      if (!cancelled) timerId = window.setTimeout(renderScope, isFlatSilence ? 200 : 80);
     };
 
     const onVis = () => {
@@ -310,7 +312,7 @@ export const LivestreamObsModule: React.FC<LivestreamObsModuleProps> = ({
       <div className="rounded-lg border border-slate-800 bg-gradient-to-b from-[#161D29] to-[#0E131C] p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div
-            className={`hw-lamp ${obsState.telemetry.streaming ? 'animate-pulse' : ''}`}
+            className="hw-lamp"
             style={{ width: 8, height: 30 }}
             data-on={
               obsState.telemetry.streaming ? 'red' : obsState.connected ? 'green' : 'cyan'
@@ -327,12 +329,12 @@ export const LivestreamObsModule: React.FC<LivestreamObsModuleProps> = ({
                 <span>LIVESTREAM · OBS CONSOLE</span>
                 {obsState.connected ? (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                    <span className="hw-lamp animate-pulse" style={{ width: 5, height: 5 }} data-on="green" aria-hidden="true" />
+                    <span className="hw-lamp" style={{ width: 5, height: 5 }} data-on="green" aria-hidden="true" />
                     CONNECTED
                   </span>
                 ) : obsState.connecting ? (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-amber-500/15 border border-amber-500/30 text-amber-300">
-                    <span className="hw-lamp animate-pulse" style={{ width: 5, height: 5 }} data-on="amber" aria-hidden="true" />
+                    <span className="hw-lamp" style={{ width: 5, height: 5 }} data-on="amber" aria-hidden="true" />
                     CONNECTING...
                   </span>
                 ) : (
@@ -525,7 +527,6 @@ export const LivestreamObsModule: React.FC<LivestreamObsModuleProps> = ({
         <div className="px-3 py-2 rounded-lg border border-slate-800 bg-[#0C101A] flex items-center justify-between gap-3 shadow-md">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="relative flex items-center justify-center shrink-0" title="OBS WebSocket: disconnected">
-              <span className="absolute w-3.5 h-3.5 rounded-full bg-sky-500/30 animate-ping" />
               <span
                 className="hw-lamp"
                 style={{ width: 8, height: 8 }}
@@ -922,7 +923,7 @@ export const LivestreamObsModule: React.FC<LivestreamObsModuleProps> = ({
           <div className="p-2.5 rounded bg-[#05080E] border border-emerald-500/25 space-y-1.5">
             <div className="flex items-center justify-between font-mono text-[10px]">
               <span className="text-emerald-300 font-bold uppercase flex items-center gap-1.5 hw-engraved !text-emerald-300">
-                <span className="hw-lamp animate-pulse" style={{ width: 6, height: 6 }} data-on="green" aria-hidden="true" />
+                <span className="hw-lamp" style={{ width: 6, height: 6 }} data-on="green" aria-hidden="true" />
                 STREAM SCOPE
               </span>
               <span className="text-slate-400 tabular-nums">
@@ -1010,7 +1011,7 @@ export const LivestreamObsModule: React.FC<LivestreamObsModuleProps> = ({
               title={`OBS record — ${obsState.telemetry.recording ? 'stop' : 'start'} remote record in OBS Studio`}
               className={`py-2 px-2.5 rounded border font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 hw-key ${
                 obsState.telemetry.recording
-                  ? '!bg-none !border-rose-400 !bg-rose-600 !text-white animate-pulse'
+                  ? '!bg-none !border-rose-400 !bg-rose-600 !text-white shadow-[0_0_10px_rgba(244,63,94,0.5)]'
                   : ''
               }`}
             >

@@ -15,7 +15,7 @@ mod tests;
 pub mod wasapi_io;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use rtrb::{Producer, RingBuffer};
@@ -37,6 +37,7 @@ use self::wasapi_io::{
 
 struct ActiveSession {
     stop: Arc<AtomicBool>,
+    telemetry_stop: Arc<(Mutex<bool>, Condvar)>,
     render_join: Option<JoinHandle<()>>,
     telemetry_join: Option<JoinHandle<()>>,
     cmd_tx: Producer<EngineCommand>,
@@ -56,6 +57,11 @@ struct ActiveSession {
 impl ActiveSession {
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.telemetry_stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+        }
+        cvar.notify_all();
         if let Ok(mut workers) = self.capture_workers.lock() {
             for w_opt in workers.iter_mut() {
                 if let Some(mut w) = w_opt.take() {
@@ -157,6 +163,7 @@ impl NativeAudioEngine {
 
         let requested_sr = req.sample_rate.clamp(44_100, 192_000);
         let stop = Arc::new(AtomicBool::new(false));
+        let telemetry_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let counters = Arc::new(RealtimeCounters::default());
         let meta = Arc::new(Mutex::new(ActiveStreamMeta {
             sample_rate: requested_sr,
@@ -187,7 +194,7 @@ impl NativeAudioEngine {
         core.snap_smoothers();
 
         let telemetry_join = spawn_telemetry_worker(
-            stop.clone(),
+            telemetry_stop.clone(),
             target_rate.clone(),
             telemetry.clone(),
             meter_rx,
@@ -274,97 +281,102 @@ impl NativeAudioEngine {
 
         let render_join = thread::Builder::new()
             .name("hkm-native-render".to_string())
+            .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-                let wasapi_resources = if let Some((clsid, drv_name)) = asio_clsid {
-                    let res = AsioPipelineResources {
-                        engine: core,
-                        cmd_rx,
-                        fft_tx,
-                        meter_tx,
-                    };
-                    match asio_io::run_asio_session(
-                        &clsid,
-                        &drv_name,
-                        requested_sr,
-                        stop_r.clone(),
-                        rate_r.clone(),
-                        meta_r.clone(),
-                        counters_r.clone(),
-                        res,
-                    ) {
-                        Ok(()) => return,
-                        Err((err, recovered)) => {
-                            eprintln!(
-                                "[HKM Native Audio] ASIO failed ({}); failing over seamlessly to WASAPI Exclusive/RAW.",
-                                err
-                            );
-                            asio_flag_r.store(false, Ordering::Relaxed);
-                            if let Ok(mut m) = meta_r.lock() {
-                                m.last_error = Some(format!("ASIO unavailable ({}) — running WASAPI", err));
-                            }
-                            if stop_r.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            // Arm WASAPI capture workers for seamless failover
-                            if let Ok(mut w) = workers_r.lock() {
-                                let lbl = Self::reconcile_capture_workers(
-                                    &failover_src_mode,
-                                    &failover_channels,
-                                    &rate_r,
-                                    &slots_r,
-                                    &mut w,
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let wasapi_resources = if let Some((clsid, drv_name)) = asio_clsid {
+                        let res = AsioPipelineResources {
+                            engine: core,
+                            cmd_rx,
+                            fft_tx,
+                            meter_tx,
+                        };
+                        match asio_io::run_asio_session(
+                            &clsid,
+                            &drv_name,
+                            requested_sr,
+                            stop_r.clone(),
+                            rate_r.clone(),
+                            meta_r.clone(),
+                            counters_r.clone(),
+                            res,
+                        ) {
+                            Ok(()) => return,
+                            Err(err_box) => {
+                                let (err, recovered) = *err_box;
+                                eprintln!(
+                                    "[HKM Native Audio] ASIO failed ({}); failing over seamlessly to WASAPI Exclusive/RAW.",
+                                    err
                                 );
-                                if let Ok(mut l) = label_r.lock() {
-                                    *l = lbl;
+                                asio_flag_r.store(false, Ordering::Relaxed);
+                                if let Ok(mut m) = meta_r.lock() {
+                                    m.last_error = Some(format!("ASIO unavailable ({}) — running WASAPI", err));
                                 }
+                                if stop_r.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                // Arm WASAPI capture workers for seamless failover
+                                if let Ok(mut w) = workers_r.lock() {
+                                    let lbl = Self::reconcile_capture_workers(
+                                        &failover_src_mode,
+                                        &failover_channels,
+                                        &rate_r,
+                                        &slots_r,
+                                        &mut w,
+                                    );
+                                    if let Ok(mut l) = label_r.lock() {
+                                        *l = lbl;
+                                    }
+                                }
+                                Some(recovered)
                             }
-                            Some(recovered)
                         }
-                    }
-                } else {
-                    Some(AsioPipelineResources {
-                        engine: core,
-                        cmd_rx,
-                        fft_tx,
-                        meter_tx,
-                    })
-                };
-
-                if let Some(r) = wasapi_resources {
-                    // Strip any "asio:" prefix on failover so WASAPI opens the real OS default speaker
-                    let safe_out_id = out_id_r.filter(|id| !id.starts_with("asio:"));
-                    let safe_out_lbl = if safe_out_id.is_none()
-                        && out_lbl_r
-                            .as_deref()
-                            .map(|l| l.starts_with("ASIO"))
-                            .unwrap_or(false)
-                    {
-                        None
                     } else {
-                        out_lbl_r
+                        Some(AsioPipelineResources {
+                            engine: core,
+                            cmd_rx,
+                            fft_tx,
+                            meter_tx,
+                        })
                     };
-                    run_wasapi_render_loop(
-                        stop_r,
-                        safe_out_id,
-                        safe_out_lbl,
-                        prefer_exclusive,
-                        requested_sr,
-                        rate_r,
-                        meta_r,
-                        counters_r,
-                        params_r,
-                        r.engine,
-                        r.cmd_rx,
-                        slots_r,
-                        r.fft_tx,
-                        r.meter_tx,
-                    );
-                }
+
+                    if let Some(r) = wasapi_resources {
+                        // Strip any "asio:" prefix on failover so WASAPI opens the real OS default speaker
+                        let safe_out_id = out_id_r.filter(|id| !id.starts_with("asio:"));
+                        let safe_out_lbl = if safe_out_id.is_none()
+                            && out_lbl_r
+                                .as_deref()
+                                .map(|l| l.starts_with("ASIO"))
+                                .unwrap_or(false)
+                        {
+                            None
+                        } else {
+                            out_lbl_r
+                        };
+                        run_wasapi_render_loop(
+                            stop_r,
+                            safe_out_id,
+                            safe_out_lbl,
+                            prefer_exclusive,
+                            requested_sr,
+                            rate_r,
+                            meta_r,
+                            counters_r,
+                            params_r,
+                            r.engine,
+                            r.cmd_rx,
+                            slots_r,
+                            r.fft_tx,
+                            r.meter_tx,
+                        );
+                    }
+                }));
             })
             .map_err(|e| format!("Failed to spawn native audio render thread: {}", e))?;
 
         let session = ActiveSession {
             stop,
+            telemetry_stop,
             render_join: Some(render_join),
             telemetry_join: Some(telemetry_join),
             cmd_tx,
@@ -478,7 +490,7 @@ impl NativeAudioEngine {
             if let Some(sess) = guard.as_mut() {
                 sess.last_request.dsp = dsp.clone();
                 sess.latest_params.update(|s| s.dsp = dsp.clone());
-                let _ = sess.cmd_tx.push(EngineCommand::UpdateDsp(dsp));
+                let _ = sess.cmd_tx.push(EngineCommand::UpdateDsp(Box::new(dsp)));
             }
         }
     }
@@ -528,15 +540,23 @@ impl NativeAudioEngine {
         }
 
         let restart_req = {
-            let guard = self.session.lock().map_err(|e| e.to_string())?;
-            guard.as_ref().map(|sess| {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|sess| {
+                let same_id = sess.last_request.output_device_id == output_device_id;
+                let same_drv = driver_preference
+                    .as_deref()
+                    .map(|dp| dp.eq_ignore_ascii_case(&sess.last_request.driver_preference))
+                    .unwrap_or(true);
+                if same_id && same_drv {
+                    return None;
+                }
                 let mut r = sess.last_request.clone();
                 r.output_device_id = output_device_id.clone();
                 r.output_device_label = output_device_label.clone();
                 if let Some(dp) = driver_preference.clone() {
                     r.driver_preference = dp;
                 }
-                r
+                Some(r)
             })
         };
 

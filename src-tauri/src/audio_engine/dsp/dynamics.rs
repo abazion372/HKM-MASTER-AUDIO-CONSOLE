@@ -374,10 +374,10 @@ fn build_4x_sinc_phases() -> [[f64; TP_TAPS_PER_PHASE]; 4] {
     // Phase 0: exact identity at center tap (half - 1) for zero-error sample reading
     phases[0][TP_TAPS_PER_PHASE / 2 - 1] = 1.0;
 
-    for p in 1..4 {
+    for (p, phase) in phases.iter_mut().enumerate().skip(1) {
         let frac = (p as f64) * 0.25;
         let mut sum = 0.0;
-        for k in 0..TP_TAPS_PER_PHASE {
+        for (k, slot) in phase.iter_mut().enumerate().take(TP_TAPS_PER_PHASE) {
             let x = (k as f64) - (half - 1.0) - frac;
             let sinc = if x.abs() < 1e-12 {
                 1.0
@@ -390,20 +390,38 @@ fn build_4x_sinc_phases() -> [[f64; TP_TAPS_PER_PHASE]; 4] {
             let win = 0.35875 - 0.48829 * u.cos() + 0.14128 * (2.0 * u).cos()
                 - 0.01168 * (3.0 * u).cos();
             let c = sinc * win;
-            phases[p][k] = c;
+            *slot = c;
             sum += c;
         }
         if sum.abs() > 1e-12 {
-            for k in 0..TP_TAPS_PER_PHASE {
-                phases[p][k] /= sum;
+            for slot in phase.iter_mut().take(TP_TAPS_PER_PHASE) {
+                *slot /= sum;
             }
         }
     }
     phases
 }
 
+/// Heap-allocated fixed array helper so `TruePeakLimiter64` stays < 1 KB on the
+/// stack (eliminates Windows `STATUS_STACK_OVERFLOW` during audio thread moves!).
+#[inline]
+fn boxed_array_f64(val: f64) -> Box<[f64; MAX_LOOKAHEAD_SAMPLES]> {
+    vec![val; MAX_LOOKAHEAD_SAMPLES]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
+#[inline]
+fn boxed_array_u64(val: u64) -> Box<[u64; MAX_LOOKAHEAD_SAMPLES]> {
+    vec![val; MAX_LOOKAHEAD_SAMPLES]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
 /// Mastering-grade 64-bit 4× Oversampled Zero-Distortion True-Peak Limiter.
-/// Zero heap allocations after construction.
+/// Zero heap allocations after construction; < 1 KB stack footprint.
 #[derive(Clone, Debug)]
 pub struct TruePeakLimiter64 {
     sample_rate: f64,
@@ -416,13 +434,13 @@ pub struct TruePeakLimiter64 {
     hist_l: [f64; TP_TAPS_PER_PHASE],
     hist_r: [f64; TP_TAPS_PER_PHASE],
     hist_pos: usize,
-    // Pre-allocated lookahead stereo delay line
-    delay_l: [f64; MAX_LOOKAHEAD_SAMPLES],
-    delay_r: [f64; MAX_LOOKAHEAD_SAMPLES],
+    // Heap-boxed lookahead stereo delay line (zero runtime allocs, < 1 KB stack!)
+    delay_l: Box<[f64; MAX_LOOKAHEAD_SAMPLES]>,
+    delay_r: Box<[f64; MAX_LOOKAHEAD_SAMPLES]>,
     delay_pos: usize,
     // Fixed-capacity monotonic max deque over the lookahead window (zero alloc!)
-    deque_idx: [u64; MAX_LOOKAHEAD_SAMPLES],
-    deque_val: [f64; MAX_LOOKAHEAD_SAMPLES],
+    deque_idx: Box<[u64; MAX_LOOKAHEAD_SAMPLES]>,
+    deque_val: Box<[f64; MAX_LOOKAHEAD_SAMPLES]>,
     deque_head: usize,
     deque_tail: usize,
     deque_len: usize,
@@ -434,12 +452,13 @@ pub struct TruePeakLimiter64 {
     slow_release_coeff: f64,
     slow_gain: f64,
     // C1-smooth O(1) moving-average gain ramp aligned with the lookahead delay!
-    ma_buf: [f64; MAX_LOOKAHEAD_SAMPLES],
+    ma_buf: Box<[f64; MAX_LOOKAHEAD_SAMPLES]>,
     ma_pos: usize,
     ma_len: usize,
     ma_sum: f64,
     last_gr_db: f64,
     last_true_peak: f64,
+    silent_samples: usize,
 }
 
 impl TruePeakLimiter64 {
@@ -454,11 +473,11 @@ impl TruePeakLimiter64 {
             hist_l: [0.0; TP_TAPS_PER_PHASE],
             hist_r: [0.0; TP_TAPS_PER_PHASE],
             hist_pos: 0,
-            delay_l: [0.0; MAX_LOOKAHEAD_SAMPLES],
-            delay_r: [0.0; MAX_LOOKAHEAD_SAMPLES],
+            delay_l: boxed_array_f64(0.0),
+            delay_r: boxed_array_f64(0.0),
             delay_pos: 0,
-            deque_idx: [0; MAX_LOOKAHEAD_SAMPLES],
-            deque_val: [0.0; MAX_LOOKAHEAD_SAMPLES],
+            deque_idx: boxed_array_u64(0),
+            deque_val: boxed_array_f64(0.0),
             deque_head: 0,
             deque_tail: 0,
             deque_len: 0,
@@ -468,12 +487,13 @@ impl TruePeakLimiter64 {
             fast_release_coeff: 0.0,
             slow_release_coeff: 0.0,
             slow_gain: 1.0,
-            ma_buf: [1.0; MAX_LOOKAHEAD_SAMPLES],
+            ma_buf: boxed_array_f64(1.0),
             ma_pos: 0,
             ma_len: 120,
             ma_sum: 120.0,
             last_gr_db: 0.0,
             last_true_peak: 0.0,
+            silent_samples: 0,
         };
         lim.set_sample_rate(sample_rate);
         lim.configure(true, -1.0, 80.0);
@@ -499,8 +519,8 @@ impl TruePeakLimiter64 {
         self.hist_l = [0.0; TP_TAPS_PER_PHASE];
         self.hist_r = [0.0; TP_TAPS_PER_PHASE];
         self.hist_pos = 0;
-        self.delay_l = [0.0; MAX_LOOKAHEAD_SAMPLES];
-        self.delay_r = [0.0; MAX_LOOKAHEAD_SAMPLES];
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
         self.delay_pos = 0;
         self.deque_head = 0;
         self.deque_tail = 0;
@@ -509,11 +529,12 @@ impl TruePeakLimiter64 {
         self.held_gain = 1.0;
         self.hold_counter = 0;
         self.slow_gain = 1.0;
-        self.ma_buf = [1.0; MAX_LOOKAHEAD_SAMPLES];
+        self.ma_buf.fill(1.0);
         self.ma_pos = 0;
         self.ma_sum = self.ma_len as f64;
         self.last_gr_db = 0.0;
         self.last_true_peak = 0.0;
+        self.silent_samples = 0;
     }
 
     pub fn configure(&mut self, enabled: bool, ceiling_db: f64, release_ms: f64) {
@@ -556,8 +577,7 @@ impl TruePeakLimiter64 {
             let mut acc_l = 0.0_f64;
             let mut acc_r = 0.0_f64;
             let mut idx = self.hist_pos;
-            for k in 0..TP_TAPS_PER_PHASE {
-                let c = coeffs[k];
+            for &c in coeffs.iter().take(TP_TAPS_PER_PHASE) {
                 acc_l += self.hist_l[idx] * c;
                 acc_r += self.hist_r[idx] * c;
                 idx = if idx == 0 {
@@ -630,6 +650,24 @@ impl TruePeakLimiter64 {
 
     #[inline(always)]
     pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
+        // Zero-CPU digital-silence fast path: once lookahead + moving-average +
+        // FIR history have drained naturally to 0.0 and gain is unity, skip 4x
+        // 12-tap FIR oversampling completely (instant sample-0 wakeup!).
+        if l.abs() < super::SILENCE_THRESH_F64 && r.abs() < super::SILENCE_THRESH_F64 {
+            self.silent_samples = self.silent_samples.saturating_add(1);
+            let drain_needed = self.lookahead_len + self.ma_len + TP_TAPS_PER_PHASE + 64;
+            if self.silent_samples > drain_needed
+                && self.held_gain >= 0.999_99
+                && self.slow_gain >= 0.999_99
+            {
+                self.last_true_peak = 0.0;
+                self.last_gr_db = 0.0;
+                return (0.0, 0.0);
+            }
+        } else {
+            self.silent_samples = 0;
+        }
+
         let tp_in = self.measure_true_peak(l, r);
 
         if !self.enabled {

@@ -28,7 +28,7 @@ use tauri::{
 /// Single pure Native Rust 64-Bit Audio Engine — zero legacy WebAudio/IPC audio pumps.
 pub struct DesktopState {
     pub http: reqwest::Client,
-    pub native_engine: audio_engine::NativeAudioEngine,
+    pub native_engine: std::sync::Arc<audio_engine::NativeAudioEngine>,
 }
 
 #[derive(Serialize)]
@@ -129,25 +129,44 @@ fn list_desktop_audio_sessions() -> Vec<win_sessions::DesktopAudioSession> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn native_engine_list_devices(
+async fn native_engine_list_devices(
     state: tauri::State<'_, DesktopState>,
-) -> Vec<audio_engine::params::NativeAudioDeviceInfo> {
-    state.native_engine.list_devices()
+) -> Result<Vec<audio_engine::params::NativeAudioDeviceInfo>, String> {
+    let eng = state.native_engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || eng.list_devices()))
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| format!("Device list worker error: {e}"))
 }
 
 #[tauri::command]
-fn native_engine_start(
+async fn native_engine_start(
     state: tauri::State<'_, DesktopState>,
     request: audio_engine::params::NativeStartRequest,
 ) -> Result<audio_engine::params::NativeEngineStatus, String> {
-    apo::set_raw_output_active(true);
-    state.native_engine.start(request)
+    let eng = state.native_engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apo::set_raw_output_active(true);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || eng.start(request))) {
+            Ok(res) => res,
+            Err(_) => Err("Audio engine recovered from an internal start fault.".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Engine start worker error: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_stop(state: tauri::State<'_, DesktopState>) {
-    apo::set_raw_output_active(false);
-    state.native_engine.stop();
+async fn native_engine_stop(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
+    let eng = state.native_engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        apo::set_raw_output_active(false);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || eng.stop()));
+    })
+    .await
+    .map_err(|e| format!("Engine stop worker error: {e}"))
 }
 
 #[tauri::command]
@@ -184,15 +203,23 @@ fn native_engine_update_monitor(
 }
 
 #[tauri::command]
-fn native_engine_set_output_device(
+async fn native_engine_set_output_device(
     state: tauri::State<'_, DesktopState>,
     output_device_id: Option<String>,
     output_device_label: Option<String>,
     driver_preference: Option<String>,
 ) -> Result<audio_engine::params::NativeEngineStatus, String> {
-    state
-        .native_engine
-        .set_output_device(output_device_id, output_device_label, driver_preference)
+    let eng = state.native_engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            eng.set_output_device(output_device_id, output_device_label, driver_preference)
+        })) {
+            Ok(res) => res,
+            Err(_) => Err("Output device swap recovered from an internal driver fault.".to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Output swap worker error: {e}"))?
 }
 
 #[tauri::command]
@@ -345,7 +372,71 @@ fn crash_log_path() -> std::path::PathBuf {
     std::env::temp_dir().join("hkm-audio-system-crash.log")
 }
 
+/// Win32 Unhandled Exception Filter — writes SEH crash codes (such as
+/// `0xC00000FD` stack overflow or `0xC0000005` access violation inside a
+/// third-party audio driver) to `hkm-crash.log` before process termination.
+#[cfg(windows)]
+fn install_native_seh_logger() {
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *const ExceptionRecord,
+        exception_address: *const std::ffi::c_void,
+        number_parameters: u32,
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *const ExceptionRecord,
+        context_record: *const std::ffi::c_void,
+    }
+
+    type FilterFn = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+
+    extern "system" {
+        fn SetUnhandledExceptionFilter(filter: FilterFn) -> *const std::ffi::c_void;
+    }
+
+    unsafe extern "system" fn seh_handler(ptrs: *const ExceptionPointers) -> i32 {
+        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+        let (code, addr) = if !ptrs.is_null() {
+            let rec = (*ptrs).exception_record;
+            if !rec.is_null() {
+                ((*rec).exception_code, (*rec).exception_address as usize)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        let report = format!(
+            "---- native SEH exception {} ----\ncode: 0x{:08X}\naddress: 0x{:016X}\n\n",
+            chrono_local_timestamp(),
+            code,
+            addr
+        );
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crash_log_path())
+        {
+            use std::io::Write;
+            let _ = file.write_all(report.as_bytes());
+            let _ = file.flush();
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(seh_handler);
+    }
+}
+
 fn install_crash_hook() {
+    #[cfg(windows)]
+    install_native_seh_logger();
+
     std::panic::set_hook(Box::new(|info| {
         let timestamp = chrono_local_timestamp();
         eprintln!("[hkm-audio] panic: {}", info);
@@ -465,7 +556,7 @@ pub fn run() {
             let http = reqwest::Client::new();
             let state = DesktopState {
                 http,
-                native_engine: audio_engine::NativeAudioEngine::new(),
+                native_engine: std::sync::Arc::new(audio_engine::NativeAudioEngine::new()),
             };
             app.manage(state);
 

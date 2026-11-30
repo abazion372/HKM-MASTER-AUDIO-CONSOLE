@@ -59,6 +59,11 @@ impl StereoDelay64 {
         self.write_pos = 0;
     }
 
+    #[inline(always)]
+    pub fn delay_samples(&self) -> usize {
+        self.delay_samples
+    }
+
     pub fn set_delay_ms(&mut self, ms: f64) {
         let clamped_ms = ms.clamp(0.0, 500.0);
         if clamped_ms < 0.05 {
@@ -111,6 +116,8 @@ pub struct MasterDsp64 {
     bus_comp: Compressor64,
     delay: StereoDelay64,
     limiter: TruePeakLimiter64,
+    silent_samples: usize,
+    sleeping: bool,
 }
 
 impl MasterDsp64 {
@@ -140,6 +147,8 @@ impl MasterDsp64 {
             bus_comp: Compressor64::new(sr, Some(80.0)),
             delay: StereoDelay64::new(sr),
             limiter: TruePeakLimiter64::new(sr),
+            silent_samples: 0,
+            sleeping: false,
         }
     }
 
@@ -267,16 +276,16 @@ impl MasterDsp64 {
         }
 
         // 8-Band Parametric EQ
-        for i in 0..MAX_MASTER_PEQ_BANDS {
+        for (i, peq_band) in self.peq.iter_mut().enumerate().take(MAX_MASTER_PEQ_BANDS) {
             if let Some(band) = cfg.eq_bands.get(i) {
                 if band.enabled && band.gain_db.abs() >= 0.01 {
                     let mode = SvfMode::from_str_type(&band.filter_type);
-                    self.peq[i].set_params(mode, band.frequency, band.q, band.gain_db);
+                    peq_band.set_params(mode, band.frequency, band.q, band.gain_db);
                 } else {
-                    self.peq[i].set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
+                    peq_band.set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
                 }
             } else {
-                self.peq[i].set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
+                peq_band.set_params(SvfMode::Bypass, 1000.0, 1.0, 0.0);
             }
         }
 
@@ -353,6 +362,26 @@ impl MasterDsp64 {
         let trim = self.input_trim.next();
         let mut l = sanitize(in_l * trim);
         let mut r = sanitize(in_r * trim);
+
+        // Zero-CPU digital-silence fast path (waits until delay + limiter + EQ tails decay!)
+        if l.abs() < super::SILENCE_THRESH_F64 && r.abs() < super::SILENCE_THRESH_F64 {
+            self.silent_samples = self.silent_samples.saturating_add(1);
+            let tail_samples = self.delay.delay_samples() + (0.30 * self.sample_rate) as usize;
+            if self.silent_samples > tail_samples
+                && self.input_trim.is_settled()
+                && self.output_gain.is_settled()
+                && self.stereo_width.is_settled()
+            {
+                if !self.sleeping {
+                    self.reset_state();
+                    self.sleeping = true;
+                }
+                return (0.0, 0.0);
+            }
+        } else {
+            self.silent_samples = 0;
+            self.sleeping = false;
+        }
 
         (l, r) = self.dc_blocker.process_stereo(l, r);
 

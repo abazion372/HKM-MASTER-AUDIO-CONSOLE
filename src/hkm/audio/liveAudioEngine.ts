@@ -231,9 +231,13 @@ class LiveAudioEngine {
   }
 
   // -------------------------------------------------------------------------
-  // Low-Power Background Telemetry Polling (100 ms visible / 500 ms hidden)
-  // Auto-expires 4096-bin spectrum serialization when no RTA screen is open!
+  // Zero-Heatup Adaptive Telemetry Polling:
+  //   - Visible + live audio: 100 ms
+  //   - Visible + silent:     250 ms (60% less IPC while idle/prayer)
+  //   - Hidden / minimized:  2000 ms (no spectrum transfer; instant refresh on show!)
   // -------------------------------------------------------------------------
+
+  private visibilityHandler: (() => void) | null = null;
 
   private startTelemetryPolling(): void {
     this.stopTelemetryPolling();
@@ -241,10 +245,11 @@ class LiveAudioEngine {
 
     const tick = async () => {
       if (!this.isRunning) return;
+      const hidden = typeof document !== 'undefined' && document.hidden;
       if (!this.pollInFlight) {
         this.pollInFlight = true;
         try {
-          const wantSpectrum = Date.now() < this.spectrumDemandUntilMs;
+          const wantSpectrum = !hidden && Date.now() < this.spectrumDemandUntilMs;
           const snap = await nativeEngineTelemetry(wantSpectrum);
           if (snap) {
             this.latestNativeTelemetry = snap;
@@ -271,10 +276,25 @@ class LiveAudioEngine {
         }
       }
       if (this.isRunning) {
-        const delayMs = typeof document !== 'undefined' && document.hidden ? 500 : 100;
+        const t = this.latestNativeTelemetry;
+        const isSilent = !t || (t.preRmsDb <= -90 && t.postRmsDb <= -90 && t.postPeakDb <= -90);
+        const delayMs = hidden ? 2000 : isSilent ? 250 : 100;
         this.pollTimer = window.setTimeout(() => void tick(), delayMs);
       }
     };
+
+    if (typeof document !== 'undefined') {
+      this.visibilityHandler = () => {
+        if (!document.hidden && this.isRunning) {
+          if (this.pollTimer !== null) {
+            window.clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+          }
+          this.pollTimer = window.setTimeout(() => void tick(), 0);
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
+    }
 
     void tick();
   }
@@ -283,6 +303,10 @@ class LiveAudioEngine {
     if (this.pollTimer !== null) {
       window.clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
     }
     this.pollInFlight = false;
   }

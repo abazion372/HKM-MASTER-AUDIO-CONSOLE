@@ -7,8 +7,9 @@
 //! `FftSamplePair` and publishing immutable snapshots for the React console UI.
 
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -343,8 +344,8 @@ fn shoulder_avg(bins: &[f32], center: usize, inner: usize, outer: usize) -> f64 
     }
     let hi_start = (center + inner).min(bins.len().saturating_sub(1));
     let hi_end = (center + outer).min(bins.len().saturating_sub(1));
-    for b in hi_start..=hi_end {
-        sum += bins[b] as f64;
+    for &bin in bins.iter().take(hi_end + 1).skip(hi_start) {
+        sum += bin as f64;
         cnt += 1;
     }
     if cnt == 0 {
@@ -355,8 +356,10 @@ fn shoulder_avg(bins: &[f32], center: usize, inner: usize, outer: usize) -> f64 
 }
 
 /// Spawns the low-priority FFT + meter + spectral diagnostics aggregator thread.
+/// Uses a `Condvar` wakeup (`80 ms` idle cadence, `<1 ms` instant shutdown) and
+/// skips both 4096-point FFTs completely during settled digital silence!
 pub fn spawn_telemetry_worker(
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     target_rate: Arc<AtomicU32>,
     shared: Arc<TelemetrySharedState>,
     mut meter_rx: rtrb::Consumer<MeterFrame>,
@@ -364,121 +367,177 @@ pub fn spawn_telemetry_worker(
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("hkm-telemetry-fft".to_string())
+        .stack_size(2 * 1024 * 1024)
         .spawn(move || {
-            let mut planner = RealFftPlanner::<f32>::new();
-            let r2c = planner.plan_fft_forward(FFT_SIZE);
-            let mut scratch = r2c.make_scratch_vec();
-            let mut in_pre = vec![0.0_f32; FFT_SIZE];
-            let mut in_post = vec![0.0_f32; FFT_SIZE];
-            let mut out_pre = r2c.make_output_vec();
-            let mut out_post = r2c.make_output_vec();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut planner = RealFftPlanner::<f32>::new();
+                let r2c = planner.plan_fft_forward(FFT_SIZE);
+                let mut scratch = r2c.make_scratch_vec();
+                let mut in_pre = vec![0.0_f32; FFT_SIZE];
+                let mut in_post = vec![0.0_f32; FFT_SIZE];
+                let mut out_pre = r2c.make_output_vec();
+                let mut out_post = r2c.make_output_vec();
 
-            // Precompute Hann window + normalization scale (2 / sum(win))
-            let mut window = vec![0.0_f32; FFT_SIZE];
-            let mut win_sum = 0.0_f32;
-            for (i, w) in window.iter_mut().enumerate() {
-                let v = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE as f32 - 1.0)).cos());
-                *w = v;
-                win_sum += v;
-            }
-            let mag_norm = 2.0 / win_sum.max(1.0);
-
-            let mut ring_pre = vec![0.0_f32; FFT_SIZE];
-            let mut ring_post = vec![0.0_f32; FFT_SIZE];
-            let mut ring_pos = 0usize;
-            let mut samples_accum = 0usize;
-
-            let mut smooth_pre_db = vec![-96.0_f32; FFT_BINS];
-            let mut smooth_post_db = vec![-96.0_f32; FFT_BINS];
-            let mut noise_floor = -96.0_f64;
-            let mut spectral_analyzer = SpectralAnalyzerState::new();
-
-            while !stop.load(Ordering::Relaxed) {
-                // 1. Drain meter frames (keep freshest)
-                let mut newest: Option<MeterFrame> = None;
-                while let Ok(m) = meter_rx.pop() {
-                    newest = Some(m);
+                // Precompute Hann window + normalization scale (2 / sum(win))
+                let mut window = vec![0.0_f32; FFT_SIZE];
+                let mut win_sum = 0.0_f32;
+                for (i, w) in window.iter_mut().enumerate() {
+                    let v = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE as f32 - 1.0)).cos());
+                    *w = v;
+                    win_sum += v;
                 }
-                if let Some(m) = newest {
-                    if m.pre_rms_db > -95.0 {
-                        if noise_floor <= -95.0 {
-                            noise_floor = m.pre_rms_db;
-                        } else if m.pre_rms_db < noise_floor {
-                            noise_floor = 0.85 * noise_floor + 0.15 * m.pre_rms_db;
+                let mag_norm = 2.0 / win_sum.max(1.0);
+
+                let mut ring_pre = vec![0.0_f32; FFT_SIZE];
+                let mut ring_post = vec![0.0_f32; FFT_SIZE];
+                let mut ring_pos = 0usize;
+                let mut samples_accum = 0usize;
+
+                let mut smooth_pre_db = vec![-96.0_f32; FFT_BINS];
+                let mut smooth_post_db = vec![-96.0_f32; FFT_BINS];
+                let mut noise_floor = -96.0_f64;
+                let mut spectral_analyzer = SpectralAnalyzerState::new();
+                let mut idle_spectrum_settled = true;
+
+                let (stop_lock, stop_cvar) = &*stop;
+                let mut stop_guard = stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stop_guard {
+                    drop(stop_guard);
+
+                    // 1. Drain meter frames (keep freshest)
+                    let mut newest: Option<MeterFrame> = None;
+                    while let Ok(m) = meter_rx.pop() {
+                        newest = Some(m);
+                    }
+                    if let Some(m) = newest {
+                        if m.pre_rms_db > -95.0 {
+                            if noise_floor <= -95.0 {
+                                noise_floor = m.pre_rms_db;
+                            } else if m.pre_rms_db < noise_floor {
+                                noise_floor = 0.85 * noise_floor + 0.15 * m.pre_rms_db;
+                            } else {
+                                noise_floor = 0.995 * noise_floor + 0.005 * m.pre_rms_db;
+                            }
+                            if let Ok(mut nf) = shared.noise_floor_db.write() {
+                                *nf = noise_floor;
+                            }
+                        }
+                        if let Ok(mut guard) = shared.latest_meter.write() {
+                            *guard = Some(m);
+                        }
+                    }
+
+                    // 2. Drain FFT samples into rolling 4096-sample buffer
+                    let mut drained = 0usize;
+                    while let Ok(pair) = fft_rx.pop() {
+                        ring_pre[ring_pos] = pair.pre;
+                        ring_post[ring_pos] = pair.post;
+                        ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
+                        samples_accum += 1;
+                        drained += 1;
+                        if drained >= 8192 {
+                            break;
+                        }
+                    }
+
+                    // 3. Compute 4096-point RTA & spectral diagnostics ONLY when audio is present
+                    if samples_accum >= FFT_SIZE {
+                        samples_accum = 0;
+                        let mut ring_peak = 0.0_f32;
+                        for (&a, &b) in ring_pre.iter().zip(ring_post.iter()) {
+                            let m = a.abs().max(b.abs());
+                            if m > ring_peak {
+                                ring_peak = m;
+                            }
+                        }
+
+                        if ring_peak < 1e-6 {
+                            // Zero-CPU idle silence decay (skips both 4096-pt FFTs!)
+                            if !idle_spectrum_settled {
+                                let mut max_bin = -96.0_f32;
+                                for v in &mut smooth_pre_db {
+                                    *v = 0.65 * *v + 0.35 * (-96.0);
+                                    if *v > max_bin {
+                                        max_bin = *v;
+                                    }
+                                }
+                                for v in &mut smooth_post_db {
+                                    *v = 0.65 * *v + 0.35 * (-96.0);
+                                    if *v > max_bin {
+                                        max_bin = *v;
+                                    }
+                                }
+                                if max_bin <= -95.5 {
+                                    smooth_pre_db.fill(-96.0);
+                                    smooth_post_db.fill(-96.0);
+                                    idle_spectrum_settled = true;
+                                }
+                                if let Ok(mut g) = shared.pre_spectrum_db.write() {
+                                    g.copy_from_slice(&smooth_pre_db);
+                                }
+                                if let Ok(mut g) = shared.post_spectrum_db.write() {
+                                    g.copy_from_slice(&smooth_post_db);
+                                }
+                                if let Ok(mut d) = shared.diagnostics.write() {
+                                    *d = SpectralDiagnostics::default();
+                                }
+                            }
                         } else {
-                            noise_floor = 0.995 * noise_floor + 0.005 * m.pre_rms_db;
-                        }
-                        if let Ok(mut nf) = shared.noise_floor_db.write() {
-                            *nf = noise_floor;
+                            idle_spectrum_settled = false;
+                            for i in 0..FFT_SIZE {
+                                let idx = (ring_pos + i) & (FFT_SIZE - 1);
+                                let w = window[i];
+                                in_pre[i] = ring_pre[idx] * w;
+                                in_post[i] = ring_post[idx] * w;
+                            }
+                            if r2c
+                                .process_with_scratch(&mut in_pre, &mut out_pre, &mut scratch)
+                                .is_ok()
+                                && r2c
+                                    .process_with_scratch(&mut in_post, &mut out_post, &mut scratch)
+                                    .is_ok()
+                            {
+                                for k in 0..FFT_BINS {
+                                    let mag_pre = out_pre[k].norm() * mag_norm;
+                                    let mag_post = out_post[k].norm() * mag_norm;
+                                    let db_pre = if mag_pre > 1e-6 {
+                                        (20.0 * mag_pre.log10()).clamp(-100.0, 0.0)
+                                    } else {
+                                        -100.0
+                                    };
+                                    let db_post = if mag_post > 1e-6 {
+                                        (20.0 * mag_post.log10()).clamp(-100.0, 0.0)
+                                    } else {
+                                        -100.0
+                                    };
+                                    smooth_pre_db[k] = 0.65 * smooth_pre_db[k] + 0.35 * db_pre;
+                                    smooth_post_db[k] = 0.65 * smooth_post_db[k] + 0.35 * db_post;
+                                }
+                                if let Ok(mut g) = shared.pre_spectrum_db.write() {
+                                    g.copy_from_slice(&smooth_pre_db);
+                                }
+                                if let Ok(mut g) = shared.post_spectrum_db.write() {
+                                    g.copy_from_slice(&smooth_post_db);
+                                }
+                                let sr = target_rate.load(Ordering::Relaxed).max(8000) as f64;
+                                let diag = spectral_analyzer.analyze(&smooth_post_db, sr);
+                                if let Ok(mut d) = shared.diagnostics.write() {
+                                    *d = diag;
+                                }
+                            }
                         }
                     }
-                    if let Ok(mut guard) = shared.latest_meter.write() {
-                        *guard = Some(m);
-                    }
-                }
 
-                // 2. Drain FFT samples into rolling 4096-sample buffer
-                let mut drained = 0usize;
-                while let Ok(pair) = fft_rx.pop() {
-                    ring_pre[ring_pos] = pair.pre;
-                    ring_post[ring_pos] = pair.post;
-                    ring_pos = (ring_pos + 1) & (FFT_SIZE - 1);
-                    samples_accum += 1;
-                    drained += 1;
-                    if drained >= 8192 {
+                    stop_guard = stop_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *stop_guard {
                         break;
                     }
+                    let (g, _) = stop_cvar
+                        .wait_timeout(stop_guard, Duration::from_millis(80))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stop_guard = g;
                 }
-
-                // Compute 4096-point RTA & spectral diagnostics at ~10 Hz (4800 samples @ 48 kHz)
-                // — super smooth UI meters & hum/feedback protection with < 0.1% background CPU!
-                if samples_accum >= FFT_SIZE {
-                    samples_accum = 0;
-                    for i in 0..FFT_SIZE {
-                        let idx = (ring_pos + i) & (FFT_SIZE - 1);
-                        let w = window[i];
-                        in_pre[i] = ring_pre[idx] * w;
-                        in_post[i] = ring_post[idx] * w;
-                    }
-                    if r2c
-                        .process_with_scratch(&mut in_pre, &mut out_pre, &mut scratch)
-                        .is_ok()
-                        && r2c
-                            .process_with_scratch(&mut in_post, &mut out_post, &mut scratch)
-                            .is_ok()
-                    {
-                        for k in 0..FFT_BINS {
-                            let mag_pre = out_pre[k].norm() * mag_norm;
-                            let mag_post = out_post[k].norm() * mag_norm;
-                            let db_pre = if mag_pre > 1e-6 {
-                                (20.0 * mag_pre.log10()).clamp(-100.0, 0.0)
-                            } else {
-                                -100.0
-                            };
-                            let db_post = if mag_post > 1e-6 {
-                                (20.0 * mag_post.log10()).clamp(-100.0, 0.0)
-                            } else {
-                                -100.0
-                            };
-                            smooth_pre_db[k] = 0.65 * smooth_pre_db[k] + 0.35 * db_pre;
-                            smooth_post_db[k] = 0.65 * smooth_post_db[k] + 0.35 * db_post;
-                        }
-                        if let Ok(mut g) = shared.pre_spectrum_db.write() {
-                            g.copy_from_slice(&smooth_pre_db);
-                        }
-                        if let Ok(mut g) = shared.post_spectrum_db.write() {
-                            g.copy_from_slice(&smooth_post_db);
-                        }
-                        let sr = target_rate.load(Ordering::Relaxed).max(8000) as f64;
-                        let diag = spectral_analyzer.analyze(&smooth_post_db, sr);
-                        if let Ok(mut d) = shared.diagnostics.write() {
-                            *d = diag;
-                        }
-                    }
-                }
-
-                thread::sleep(Duration::from_millis(35));
-            }
+            }));
         })
         .expect("spawn hkm-telemetry-fft thread")
 }

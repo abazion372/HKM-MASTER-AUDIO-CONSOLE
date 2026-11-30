@@ -332,7 +332,7 @@ export const AppMenuBar: React.FC<AppMenuBarProps> = ({
           <button
             type="button"
             onClick={onOpenUpdateModal}
-            className="flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600/25 border border-emerald-400/60 text-emerald-200 hover:bg-emerald-600/40 font-bold cursor-pointer animate-pulse"
+            className="flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600/25 border border-emerald-400/60 text-emerald-200 hover:bg-emerald-600/40 font-bold cursor-pointer shadow-[0_0_8px_rgba(52,211,153,0.35)]"
           >
             <Download className="w-3 h-3 text-emerald-300" />
             Update v{updateState.version} Ready

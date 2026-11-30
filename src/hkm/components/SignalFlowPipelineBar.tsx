@@ -143,7 +143,7 @@ export const SignalFlowPipelineBar: React.FC<SignalFlowPipelineBarProps> = ({
                 </span>
               </div>
               {engineRunning && isActive && (
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.85)] shrink-0" />
               )}
             </button>
           );
