@@ -117,7 +117,7 @@ impl CallbackDiagnostics {
         let sum = self.sum_exec_us.load(Ordering::Relaxed);
         let peak = self.peak_exec_us.load(Ordering::Relaxed);
         let deadline = self.last_deadline_us.load(Ordering::Relaxed);
-        let avg = if total > 0 { (sum / total) as u32 } else { 0 };
+        let avg = sum.checked_div(total).unwrap_or(0) as u32;
 
         let mut counts = [0u64; HIST_BUCKETS];
         let mut hist_total = 0u64;

@@ -281,7 +281,7 @@ impl FxDrive {
         (0..n)
             .map(|i| {
                 let x = i as f32 / (n - 1) as f32 * 2.0 - 1.0;
-                (((k * (x + bias)).tanh() - (k * bias).tanh()) / denom) as f32
+                ((k * (x + bias)).tanh() - (k * bias).tanh()) / denom
             })
             .collect()
     }
@@ -292,7 +292,7 @@ impl FxDrive {
         (0..n)
             .map(|i| {
                 let x = i as f32 / (n - 1) as f32 * 2.0 - 1.0;
-                ((k * x).tanh() / denom) as f32
+                (k * x).tanh() / denom
             })
             .collect()
     }
@@ -805,9 +805,9 @@ impl FftConvolver {
                 }
             }
             let scale = 1.0 / (CONV_PART * 2) as f32;
-            for ch in 0..2 {
+            for ch_buf in &mut acc {
                 self.ifft
-                    .process_with_scratch(&mut acc[ch], &mut self.scratch);
+                    .process_with_scratch(ch_buf, &mut self.scratch);
             }
             // overlap-add into the output ring
             let base = (self.out_written + CONV_PART) % self.out_acc.len();
@@ -891,20 +891,19 @@ fn synthesize_ir(reverb_type: u8, decay_sec: f32) -> Vec<(f32, f32)> {
     let exp = [2.2f32, 2.8, 1.3, 3.2][reverb_type.min(3) as usize];
     let mut rng = SmallRng::new(0x5eed_0002 + reverb_type as u64 + ((len as u64) << 8));
     let mut ir = vec![(0.0f32, 0.0f32); len];
-    for i in 0..len {
+    for (i, sample) in ir.iter_mut().enumerate().take(len) {
         let noise = rng.next_f32() * 2.0 - 1.0;
         let env = (1.0 - i as f32 / len as f32).powf(exp);
-        ir[i].0 = noise * env;
-        ir[i].1 = rng.next_f32() * 2.0 - 1.0 * env; // decorrelated channel
-        ir[i].1 *= env;
+        sample.0 = noise * env;
+        sample.1 = (rng.next_f32() * 2.0 - 1.0 * env) * env; // decorrelated channel
     }
     match reverb_type {
         2 => {
             let e = (0.08 * fs) as usize;
-            for i in 0..e.min(len) {
+            for (i, sample) in ir.iter_mut().enumerate().take(e.min(len)) {
                 let boost = 1.0 + 2.0 * (1.0 - i as f32 / e as f32);
-                ir[i].0 *= boost;
-                ir[i].1 *= boost;
+                sample.0 *= boost;
+                sample.1 *= boost;
             }
         }
         3 => {
@@ -1294,6 +1293,22 @@ impl FxRack {
                 }
             }
         }
+    }
+
+    /// True if any FX pedal is currently engaged or finishing a wet crossfade tail.
+    #[inline]
+    pub fn has_active_tail(&self) -> bool {
+        self.enabled
+            && self
+                .pedals
+                .iter()
+                .any(|p| p.engaged || p.wet.value_f64() > 1e-4)
+    }
+}
+
+impl Default for FxRack {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

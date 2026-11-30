@@ -38,6 +38,8 @@ pub struct OutputRail {
     pub meter: Meter,
     clipping: bool,
     was_in_fast_bypass: bool,
+    silent_samples: usize,
+    sleeping: bool,
     dry_scratch: Vec<(f32, f32)>,
 }
 
@@ -56,10 +58,11 @@ impl OutputRail {
             };
             eq.push(mk(kind, *f, q, 0.0, false));
         }
-        let mut hpf_a = mk(BiquadKind::Highpass, 20.0, 0.7071, 0.0, false);
-        let mut hpf_b = mk(BiquadKind::Highpass, 20.0, 0.7071, 0.0, false);
-        let mut lpf_a = mk(BiquadKind::Lowpass, 20000.0, 0.7071, 0.0, false);
-        let mut lpf_b = mk(BiquadKind::Lowpass, 20000.0, 0.7071, 0.0, false);
+        let bw = std::f32::consts::FRAC_1_SQRT_2;
+        let mut hpf_a = mk(BiquadKind::Highpass, 20.0, bw, 0.0, false);
+        let mut hpf_b = mk(BiquadKind::Highpass, 20.0, bw, 0.0, false);
+        let mut lpf_a = mk(BiquadKind::Lowpass, 20000.0, bw, 0.0, false);
+        let mut lpf_b = mk(BiquadKind::Lowpass, 20000.0, bw, 0.0, false);
         hpf_a.snap_bypassed(true);
         hpf_b.snap_bypassed(true);
         lpf_a.snap_bypassed(true);
@@ -81,6 +84,8 @@ impl OutputRail {
             meter: Meter::with_window(256),
             clipping: false,
             was_in_fast_bypass: false,
+            silent_samples: 0,
+            sleeping: false,
             dry_scratch: Vec::with_capacity(256),
         }
     }
@@ -247,6 +252,38 @@ impl OutputRail {
         let a_bmute = self.bypass_mute_gain.sample_alpha(fs);
         let a_chain = self.chain_gate.sample_alpha(fs);
         let a_wire = self.bypass_wire.sample_alpha(fs);
+
+        // Zero-CPU digital-silence fast path (waits until delay + limiter + EQ tails decay!)
+        if block_peak_abs(block) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(block.len());
+            let tail_samples = ((0.25 + self.delay.max_active_delay_sec()) * fs) as usize;
+            if self.silent_samples > tail_samples
+                && self.amp_gain.is_settled()
+                && self.bypass_mute_gain.is_settled()
+                && self.chain_gate.is_settled()
+                && self.bypass_wire.is_settled()
+            {
+                if !self.sleeping {
+                    for band in self.eq.iter_mut() {
+                        band.reset_and_snap();
+                    }
+                    self.hpf_a.reset_and_snap();
+                    self.hpf_b.reset_and_snap();
+                    self.lpf_a.reset_and_snap();
+                    self.lpf_b.reset_and_snap();
+                    self.delay.reset();
+                    self.limiter.reset();
+                    self.sleeping = true;
+                }
+                block.fill((0.0, 0.0));
+                self.meter.feed_silence(block.len());
+                self.clipping = false;
+                return;
+            }
+        } else {
+            self.silent_samples = 0;
+            self.sleeping = false;
+        }
 
         // Fast bit-exact wire bypass once crossfade settles (zero EQ/xover/limiter CPU!)
         // Keeps delay & limiter lookahead rings continuously warm so un-bypass NEVER scratches!

@@ -201,7 +201,6 @@ fn spawn_server_child(cfg: &ServerSpawnConfig) -> Result<Child, String> {
 
     if let Ok(log_file) = OpenOptions::new()
         .create(true)
-        .write(true)
         .append(true)
         .open(&cfg.log_path)
     {

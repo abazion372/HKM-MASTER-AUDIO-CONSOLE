@@ -470,7 +470,8 @@ impl EngineGraph {
             self.monitor_feed.push((ml * mg, mr * mg));
         }
 
-        // 4. Zone Output Rails (process ONLY physically routed rails; light meter for virtual!)
+        // 4. Zone Output Rails (process ONLY physically routed rails; O(1) silence meter for virtual!)
+        let monitor_silent = block_peak_abs(&self.monitor_feed) < SILENCE_THRESH;
         let mut wrote_primary = false;
         for rail_idx in 0..self.active_rail_count {
             let route = self
@@ -480,7 +481,11 @@ impl EngineGraph {
                 .unwrap_or(ZoneRoute::Virtual);
             if matches!(route, ZoneRoute::Virtual) {
                 // Virtual zones do not drive hardware — keep meter alive without wasting FIR CPU!
-                self.rails[rail_idx].meter.feed(&self.monitor_feed);
+                if monitor_silent {
+                    self.rails[rail_idx].meter.feed_silence(n);
+                } else {
+                    self.rails[rail_idx].meter.feed(&self.monitor_feed);
+                }
                 continue;
             }
 

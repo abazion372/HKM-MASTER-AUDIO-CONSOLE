@@ -459,7 +459,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
         {armedSourceId ? (
           <>
             <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+              <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]" />
               <span>
                 <strong className="text-amber-300">STEP 2:</strong> Click any highlighted{' '}
                 <strong className="text-white">Hardware Port</strong>
@@ -567,16 +567,16 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                   strokeWidth={strokeWidth}
                   strokeLinecap="round"
                 />
-                {/* Live Signal Flow Dashes */}
+                {/* Live Signal Flow Dashes — animate ONLY while hovered/focused to keep WebView2 GPU at 0% idle */}
                 {w.isLive && (
                   <path
                     d={pathD}
                     fill="none"
                     stroke="#ffffff"
-                    strokeOpacity={0.55}
+                    strokeOpacity={isFocused ? 0.65 : 0.35}
                     strokeWidth={1.6}
                     strokeDasharray="5 7"
-                    className="hkm-wire-flow"
+                    className={isFocused ? 'hkm-wire-flow' : undefined}
                   />
                 )}
                 {/* Midpoint Unplug Button */}
@@ -858,7 +858,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                       }
                       className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[10px] font-bold transition-all ${
                         canAcceptArmed
-                          ? 'bg-amber-500 text-slate-950 border-amber-300 cursor-pointer animate-pulse'
+                          ? 'bg-amber-500 text-slate-950 border-amber-300 cursor-pointer shadow-[0_0_10px_rgba(245,158,11,0.45)]'
                           : armedSourceId
                             ? 'bg-slate-900 text-slate-600 border-slate-800 cursor-not-allowed'
                             : 'bg-[#091018] text-slate-300 border-slate-700'
@@ -915,7 +915,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                     onClick={() => handleConnectTarget('device', '__default__', 'System Default Output')}
                     className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[10px] font-bold transition-all ${
                       canAcceptArmed
-                        ? 'bg-emerald-500 text-slate-950 border-emerald-300 cursor-pointer animate-pulse'
+                        ? 'bg-emerald-500 text-slate-950 border-emerald-300 cursor-pointer shadow-[0_0_10px_rgba(16,185,129,0.45)]'
                         : 'bg-[#091018] text-emerald-300 border-emerald-500/40'
                     }`}
                   >
@@ -959,7 +959,7 @@ export const TraceableOutputPatchbay: React.FC<TraceableOutputPatchbayProps> = (
                     onClick={() => handleConnectTarget('device', dev.deviceId, label)}
                     className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[10px] font-bold transition-all ${
                       canAcceptArmed
-                        ? 'bg-cyan-400 text-slate-950 border-cyan-200 cursor-pointer animate-pulse'
+                        ? 'bg-cyan-400 text-slate-950 border-cyan-200 cursor-pointer shadow-[0_0_10px_rgba(34,211,238,0.45)]'
                         : 'bg-[#091018] text-cyan-300 border-cyan-500/40'
                     }`}
                   >

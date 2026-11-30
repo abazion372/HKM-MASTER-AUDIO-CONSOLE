@@ -35,11 +35,19 @@ struct BandComp {
     atk_sec: f64,
     rel_sec: f64,
     makeup_lin: f64,
+    // Precomputed per-sample exponential coefficients (updated on sample-rate change;
+    // eliminates 18x exp() calls per sample across the 3 multiband compressors!)
+    rms_c: f64,
+    atk_c: f64,
+    fast_rel_c: f64,
+    slow_atk_c: f64,
+    slow_rel_c: f64,
+    mk_c: f64,
 }
 
 impl BandComp {
-    fn new(threshold_db: f64, ratio: f64, atk_sec: f64, rel_sec: f64) -> Self {
-        BandComp {
+    fn new(threshold_db: f64, ratio: f64, atk_sec: f64, rel_sec: f64, fs: f64) -> Self {
+        let mut bc = BandComp {
             rms_sq: 0.0,
             fast_env_db: -120.0,
             slow_env_db: -120.0,
@@ -49,7 +57,25 @@ impl BandComp {
             atk_sec,
             rel_sec,
             makeup_lin: 1.0,
-        }
+            rms_c: 0.0,
+            atk_c: 0.0,
+            fast_rel_c: 0.0,
+            slow_atk_c: 0.0,
+            slow_rel_c: 0.0,
+            mk_c: 0.0,
+        };
+        bc.set_sample_rate(fs);
+        bc
+    }
+
+    fn set_sample_rate(&mut self, fs: f64) {
+        let sr = fs.max(8000.0);
+        self.rms_c = (-1.0 / (0.012 * sr)).exp();
+        self.atk_c = (-1.0 / (self.atk_sec * sr)).exp();
+        self.fast_rel_c = (-1.0 / (self.rel_sec * sr)).exp();
+        self.slow_atk_c = (-1.0 / ((self.atk_sec * 3.0).max(0.020) * sr)).exp();
+        self.slow_rel_c = (-1.0 / ((self.rel_sec * 3.0).clamp(0.18, 1.8) * sr)).exp();
+        self.mk_c = (-1.0 / (0.50 * sr)).exp();
     }
 
     fn reset(&mut self) {
@@ -60,24 +86,22 @@ impl BandComp {
     }
 
     #[inline(always)]
-    fn process_sample(&mut self, l: f64, r: f64, fs: f64) -> (f64, f64) {
-        let rms_c = (-1.0 / (0.012 * fs)).exp();
-        let atk_c = (-1.0 / (self.atk_sec * fs)).exp();
-        let fast_rel_c = (-1.0 / (self.rel_sec * fs)).exp();
-        let slow_rel_c = (-1.0 / ((self.rel_sec * 3.0).clamp(0.18, 1.8) * fs)).exp();
-        let mk_c = (-1.0 / (0.50 * fs)).exp();
-
+    fn process_sample(&mut self, l: f64, r: f64) -> (f64, f64) {
         let power = 0.5 * (l * l + r * r);
-        self.rms_sq = sanitize_f64(rms_c * self.rms_sq + (1.0 - rms_c) * power);
+        self.rms_sq = sanitize_f64(self.rms_c * self.rms_sq + (1.0 - self.rms_c) * power);
         let det_db = gain_to_db_f64(0.70 * self.rms_sq.sqrt() + 0.30 * l.abs().max(r.abs()));
 
-        let cf = if det_db > self.fast_env_db { atk_c } else { fast_rel_c };
+        let cf = if det_db > self.fast_env_db {
+            self.atk_c
+        } else {
+            self.fast_rel_c
+        };
         self.fast_env_db = sanitize_f64(cf * self.fast_env_db + (1.0 - cf) * det_db);
 
         let cs = if det_db > self.slow_env_db {
-            (-1.0 / ((self.atk_sec * 3.0).max(0.020) * fs)).exp()
+            self.slow_atk_c
         } else {
-            slow_rel_c
+            self.slow_rel_c
         };
         self.slow_env_db = sanitize_f64(cs * self.slow_env_db + (1.0 - cs) * det_db);
 
@@ -97,7 +121,7 @@ impl BandComp {
         // Window-gated gentle auto-makeup so quiet silence never rises
         if det_db > -44.0 {
             let target_mk = db_to_gain_f64((gr_db * 0.62).min(4.0));
-            self.makeup_lin = mk_c * self.makeup_lin + (1.0 - mk_c) * target_mk;
+            self.makeup_lin = self.mk_c * self.makeup_lin + (1.0 - self.mk_c) * target_mk;
         }
         let g = db_to_gain_f64(-gr_db) * self.makeup_lin;
         (l * g, r * g)
@@ -199,6 +223,27 @@ pub struct ClarityKitchen {
 
     // Zero-alloc scratch buffer for click-free engage crossfade
     dry_buf: Vec<(f32, f32)>,
+
+    // Precomputed sample-rate exponential coefficients (eliminates 15x exp() per block!)
+    c_k: f64,
+    c_sc_atk: f64,
+    c_sc_rel: f64,
+    c_f_atk: f64,
+    c_f_rel: f64,
+    c_s_atk: f64,
+    c_s_rel: f64,
+    c_tr_g: f64,
+    c_dc: f64,
+    c_aenv_atk: f64,
+    c_aenv_rel: f64,
+    c_benv_atk: f64,
+    c_benv_rel: f64,
+    c_corr: f64,
+    c_trim: f64,
+
+    // Digital-silence sleep state (zero CPU + zero residual filter noise when silent!)
+    silent_samples: usize,
+    sleeping: bool,
 }
 
 impl ClarityKitchen {
@@ -275,9 +320,9 @@ impl ClarityKitchen {
             mb_lp2500_b: mk_svf(BiquadKind::Lowpass, 2500.0, BW_Q, 0.0),
             mb_hp2500_a: mk_svf(BiquadKind::Highpass, 2500.0, BW_Q, 0.0),
             mb_hp2500_b: mk_svf(BiquadKind::Highpass, 2500.0, BW_Q, 0.0),
-            mb_comp_low: BandComp::new(-22.0, 2.4, 0.024, 0.140),
-            mb_comp_mid: BandComp::new(-20.0, 1.9, 0.016, 0.120),
-            mb_comp_high: BandComp::new(-24.0, 1.7, 0.014, 0.095),
+            mb_comp_low: BandComp::new(-22.0, 2.4, 0.024, 0.140, sr as f64),
+            mb_comp_mid: BandComp::new(-20.0, 1.9, 0.016, 0.120, sr as f64),
+            mb_comp_high: BandComp::new(-24.0, 1.7, 0.014, 0.095, sr as f64),
 
             ms_side_low_lp: mk_svf(BiquadKind::Lowpass, 115.0, BW_Q, 0.0),
             ms_side_air_hp: mk_svf(BiquadKind::Highpass, 650.0, BW_Q, 0.0),
@@ -294,6 +339,25 @@ impl ClarityKitchen {
             loud_trim_lin: 1.0,
 
             dry_buf: Vec::with_capacity(256),
+
+            c_k: (-1.0 / (0.35 * sr as f64)).exp(),
+            c_sc_atk: (-1.0 / (0.014 * sr as f64)).exp(),
+            c_sc_rel: (-1.0 / (0.140 * sr as f64)).exp(),
+            c_f_atk: (-1.0 / (0.0015 * sr as f64)).exp(),
+            c_f_rel: (-1.0 / (0.025 * sr as f64)).exp(),
+            c_s_atk: (-1.0 / (0.024 * sr as f64)).exp(),
+            c_s_rel: (-1.0 / (0.130 * sr as f64)).exp(),
+            c_tr_g: (-1.0 / (0.004 * sr as f64)).exp(),
+            c_dc: (-1.0 / (0.015 * sr as f64)).exp(),
+            c_aenv_atk: (-1.0 / (0.010 * sr as f64)).exp(),
+            c_aenv_rel: (-1.0 / (0.095 * sr as f64)).exp(),
+            c_benv_atk: (-1.0 / (0.015 * sr as f64)).exp(),
+            c_benv_rel: (-1.0 / (0.120 * sr as f64)).exp(),
+            c_corr: (-1.0 / (0.120 * sr as f64)).exp(),
+            c_trim: (-1.0 / (0.65 * sr as f64)).exp(),
+
+            silent_samples: 0,
+            sleeping: false,
         }
     }
 
@@ -304,7 +368,28 @@ impl ClarityKitchen {
         }
         self.fs = live_fs;
         let sr = live_fs;
+        let fs = sr as f64;
         let d = |kind, f, q, g| BiquadCoeffs::design(kind, sr, f, q, g, false);
+
+        self.c_k = (-1.0 / (0.35 * fs)).exp();
+        self.c_sc_atk = (-1.0 / (0.014 * fs)).exp();
+        self.c_sc_rel = (-1.0 / (0.140 * fs)).exp();
+        self.c_f_atk = (-1.0 / (0.0015 * fs)).exp();
+        self.c_f_rel = (-1.0 / (0.025 * fs)).exp();
+        self.c_s_atk = (-1.0 / (0.024 * fs)).exp();
+        self.c_s_rel = (-1.0 / (0.130 * fs)).exp();
+        self.c_tr_g = (-1.0 / (0.004 * fs)).exp();
+        self.c_dc = (-1.0 / (0.015 * fs)).exp();
+        self.c_aenv_atk = (-1.0 / (0.010 * fs)).exp();
+        self.c_aenv_rel = (-1.0 / (0.095 * fs)).exp();
+        self.c_benv_atk = (-1.0 / (0.015 * fs)).exp();
+        self.c_benv_rel = (-1.0 / (0.120 * fs)).exp();
+        self.c_corr = (-1.0 / (0.120 * fs)).exp();
+        self.c_trim = (-1.0 / (0.65 * fs)).exp();
+
+        self.mb_comp_low.set_sample_rate(fs);
+        self.mb_comp_mid.set_sample_rate(fs);
+        self.mb_comp_high.set_sample_rate(fs);
 
         self.sc_mid_ref.coeffs = d(BiquadKind::Bandpass, 1100.0, 0.70, 0.0);
         self.sc_mud.coeffs = d(BiquadKind::Bandpass, 220.0, 1.5, 0.0);
@@ -503,6 +588,33 @@ impl ClarityKitchen {
         }
 
         let fs = self.fs as f64;
+
+        // Zero-CPU digital-silence fast path (waits ~300 ms so all SVF/compressor/
+        // exciter tails finish naturally; instant sample-0 wakeup on live audio!)
+        if block_peak_abs(block) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(block.len());
+            let tail_samples = (0.30 * fs) as usize;
+            if self.silent_samples > tail_samples
+                && self.engage.is_settled()
+                && self.de_mud.is_settled()
+                && self.focus.is_settled()
+                && self.air_silk.is_settled()
+                && self.deep_bass.is_settled()
+                && self.glue.is_settled()
+                && self.space.is_settled()
+            {
+                if !self.sleeping {
+                    self.reset_state();
+                    self.sleeping = true;
+                }
+                block.fill((0.0, 0.0));
+                return;
+            }
+        } else {
+            self.silent_samples = 0;
+            self.sleeping = false;
+        }
+
         let a_eng = self.engage.sample_alpha(fs);
         let a_dm = self.de_mud.sample_alpha(fs);
         let a_fo = self.focus.sample_alpha(fs);
@@ -516,7 +628,7 @@ impl ClarityKitchen {
         self.dry_buf.extend_from_slice(block);
 
         // Measure K-weighted input loudness for matched A/B calibration
-        let k_c = (-1.0 / (0.35 * fs)).exp();
+        let k_c = self.c_k;
         if self.auto_loudness_match {
             for &(l, r) in &self.dry_buf {
                 let (kl, kr) = self.k_in_shelf.process_f64(l as f64, r as f64);
@@ -535,8 +647,8 @@ impl ClarityKitchen {
         // 2. Stage A — 4-Band Adaptive Dynamic EQ (De-Mud, De-Box, De-Harsh, Ratio De-Esser)
         let dm_active = !self.de_mud.is_settled() || self.de_mud.value_f64() > 1e-4;
         if dm_active {
-            let sc_atk = (-1.0 / (0.014 * fs)).exp();
-            let sc_rel = (-1.0 / (0.140 * fs)).exp();
+            let sc_atk = self.c_sc_atk;
+            let sc_rel = self.c_sc_rel;
             for &(l, r) in block.iter() {
                 let dl = l as f64;
                 let dr = r as f64;
@@ -625,11 +737,11 @@ impl ClarityKitchen {
         // 3. Stage B — Band-Limited (>240 Hz) Micro-Transient Focus ("HD Articulation")
         let fo_active = !self.focus.is_settled() || self.focus.value_f64() > 1e-4;
         if fo_active {
-            let f_atk = (-1.0 / (0.0015 * fs)).exp();
-            let f_rel = (-1.0 / (0.025 * fs)).exp();
-            let s_atk = (-1.0 / (0.024 * fs)).exp();
-            let s_rel = (-1.0 / (0.130 * fs)).exp();
-            let g_c = (-1.0 / (0.004 * fs)).exp();
+            let f_atk = self.c_f_atk;
+            let f_rel = self.c_f_rel;
+            let s_atk = self.c_s_atk;
+            let s_rel = self.c_s_rel;
+            let g_c = self.c_tr_g;
 
             for (l, r) in block.iter_mut() {
                 let fo_amt = self.focus.next_sample(a_fo);
@@ -666,11 +778,11 @@ impl ClarityKitchen {
         let ai_active = !self.air_silk.is_settled() || self.air_silk.value_f64() > 1e-4;
         let db_active = !self.deep_bass.is_settled() || self.deep_bass.value_f64() > 1e-4;
         if ai_active || db_active {
-            let dc_c = (-1.0 / (0.015 * fs)).exp();
-            let aenv_atk = (-1.0 / (0.010 * fs)).exp();
-            let aenv_rel = (-1.0 / (0.095 * fs)).exp();
-            let benv_atk = (-1.0 / (0.015 * fs)).exp();
-            let benv_rel = (-1.0 / (0.120 * fs)).exp();
+            let dc_c = self.c_dc;
+            let aenv_atk = self.c_aenv_atk;
+            let aenv_rel = self.c_aenv_rel;
+            let benv_atk = self.c_benv_atk;
+            let benv_rel = self.c_benv_rel;
             for (l, r) in block.iter_mut() {
                 let xl = *l as f64;
                 let xr = *r as f64;
@@ -772,9 +884,9 @@ impl ClarityKitchen {
             let dry_r = low_r + mid_r + hi_r;
 
             if gl_amt > 1e-4 {
-                let (cl_l, cl_r) = self.mb_comp_low.process_sample(low_l, low_r, fs);
-                let (cm_l, cm_r) = self.mb_comp_mid.process_sample(mid_l, mid_r, fs);
-                let (ch_l, ch_r) = self.mb_comp_high.process_sample(hi_l, hi_r, fs);
+                let (cl_l, cl_r) = self.mb_comp_low.process_sample(low_l, low_r);
+                let (cm_l, cm_r) = self.mb_comp_mid.process_sample(mid_l, mid_r);
+                let (ch_l, ch_r) = self.mb_comp_high.process_sample(hi_l, hi_r);
 
                 let wet_l = cl_l + cm_l + ch_l;
                 let wet_r = cl_r + cm_r + ch_r;
@@ -791,7 +903,7 @@ impl ClarityKitchen {
         // 6. Stage E — Elliptical Mono-Bass (<115 Hz) + Correlation-Guarded M/S Air Space (>650 Hz)
         let sp_active = !self.space.is_settled() || self.space.value_f64() > 1e-4;
         if sp_active {
-            let corr_c = (-1.0 / (0.120 * fs)).exp();
+            let corr_c = self.c_corr;
             for (l, r) in block.iter_mut() {
                 let sp_amt = self.space.next_sample(a_sp);
                 let xl = *l as f64;
@@ -822,7 +934,7 @@ impl ClarityKitchen {
         }
 
         // 7. Stage F — Window-Gated K-Weighted Loudness Calibration + Click-Free Engage Crossfade
-        let trim_c = (-1.0 / (0.65 * fs)).exp();
+        let trim_c = self.c_trim;
         for (i, (wl, wr)) in block.iter_mut().enumerate() {
             let mut ol = *wl as f64;
             let mut or = *wr as f64;

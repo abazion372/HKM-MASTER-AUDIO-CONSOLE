@@ -251,11 +251,12 @@ export function useAudioEngine({
     let timerId: number | null = null;
 
     const sample = async () => {
+      if (document.hidden || cancelled) return;
       const value = await getSystemCpuPercent();
-      if (cancelled) return;
+      if (cancelled || document.hidden) return;
       const rounded = value === null ? null : Math.round(value);
       setSystemCpuPercent((prev) => (prev === rounded ? prev : rounded));
-      timerId = window.setTimeout(sample, document.hidden ? 3000 : 1000);
+      timerId = window.setTimeout(sample, 2000);
     };
 
     const onVisibilityChange = () => {
@@ -266,7 +267,7 @@ export function useAudioEngine({
       }
     };
 
-    void sample();
+    if (!document.hidden) void sample();
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       cancelled = true;

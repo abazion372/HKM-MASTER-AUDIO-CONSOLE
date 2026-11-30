@@ -1006,16 +1006,17 @@ fn analytical_bilinear_mag_db(
 #[test]
 fn conformance_gate2_eq_reference_accuracy_within_0_05db() {
     let sample_rates = [44_100.0_f64, 48_000.0, 96_000.0, 192_000.0];
+    let bw = std::f64::consts::FRAC_1_SQRT_2;
     let cases: &[(BiquadKind, f64, f64, f64, &[f64])] = &[
         (BiquadKind::Peaking, 1_000.0, 2.0, 12.0, &[250.0, 1_000.0, 4_000.0]),
         (BiquadKind::Peaking, 3_200.0, 16.0, -18.0, &[1_000.0, 3_200.0, 6_000.0]),
         (BiquadKind::Peaking, 120.0, 0.3, 18.0, &[60.0, 120.0, 500.0]),
-        (BiquadKind::Lowshelf, 200.0, 0.7071, 15.0, &[40.0, 200.0, 2_000.0]),
+        (BiquadKind::Lowshelf, 200.0, bw, 15.0, &[40.0, 200.0, 2_000.0]),
         (BiquadKind::Lowshelf, 180.0, 1.2, -18.0, &[50.0, 180.0, 1_500.0]),
-        (BiquadKind::Highshelf, 6_000.0, 0.7071, 12.0, &[500.0, 6_000.0, 14_000.0]),
+        (BiquadKind::Highshelf, 6_000.0, bw, 12.0, &[500.0, 6_000.0, 14_000.0]),
         (BiquadKind::Highshelf, 8_000.0, 0.9, -15.0, &[1_000.0, 8_000.0, 16_000.0]),
-        (BiquadKind::Highpass, 120.0, 0.7071, 0.0, &[60.0, 120.0, 1_000.0]),
-        (BiquadKind::Lowpass, 4_000.0, 0.7071, 0.0, &[500.0, 4_000.0, 12_000.0]),
+        (BiquadKind::Highpass, 120.0, bw, 0.0, &[60.0, 120.0, 1_000.0]),
+        (BiquadKind::Lowpass, 4_000.0, bw, 0.0, &[500.0, 4_000.0, 12_000.0]),
         (BiquadKind::Notch, 1_000.0, 8.0, 0.0, &[250.0, 800.0, 2_500.0]),
     ];
 
@@ -1116,9 +1117,9 @@ fn conformance_gate3_lr24_crossover_sum_within_0_25db() {
         let mut out_blk = vec![(0.0_f32, 0.0_f32); 128];
         while pos < total {
             let n = 128.min(total - pos);
-            for i in 0..n {
+            for (i, slot) in in_blk.iter_mut().enumerate().take(n) {
                 let s = 0.25 * (2.0 * PI * f * (pos + i) as f64 / sr).sin() as f32;
-                in_blk[i] = (s, s);
+                *slot = (s, s);
             }
             master.process(&in_blk[..n], &mut out_blk[..n], n as f32 / sr as f32, &adaptive, true);
             for i in 0..n {
@@ -1701,3 +1702,184 @@ fn stability_live_rapid_output_swaps_and_invalid_endpoint_self_heal() {
         render_eps.len().min(4)
     );
 }
+/// Zero-Noise / Zero-Heatup Efficiency Proof:
+/// 1. `TpdfDither` outputs exact `0.0` (-inf dBFS, ZERO PA hiss) during sustained digital silence,
+///    and resumes full 1-LSB TPDF dithering immediately on live audio.
+/// 2. Full 8-strip + MasterChain + Clarity Kitchen + OutputRail + TruePeakLimiter graph outputs
+///    exact `0.0` on digital silence, executes in near-zero CPU once settled, AND wakes up
+///    instantaneously on sample 0 of a sudden musical burst with zero clicks or NaN!
+#[test]
+fn efficiency_digital_silence_zero_noise_and_near_zero_cpu() {
+    use std::time::Instant;
+
+    // 1. TPDF dither silence blackout proof (16-bit & 24-bit DACs)
+    let mut dither = TpdfDither::new(true);
+    for _ in 0..80 {
+        let _ = dither.quantize(0.0, 16);
+    }
+    let mut max_idle_16 = 0.0_f32;
+    for _ in 0..4096 {
+        max_idle_16 = max_idle_16.max(dither.quantize(0.0, 16).abs());
+    }
+    assert_eq!(
+        max_idle_16, 0.0,
+        "TpdfDither emitted idle hiss ({max_idle_16}) on 16-bit digital silence!"
+    );
+    // Live audio immediately wakes dither without any drop or muting
+    let live_q = dither.quantize(0.25, 16);
+    assert!(
+        (live_q - 0.25).abs() < 0.001,
+        "TpdfDither failed to wake immediately on live signal: got {live_q}"
+    );
+
+    // 2. Full EngineGraph (8 strips + Master + Clarity Kitchen ON + OutputRail + TruePeakLimiter)
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let channels: Vec<InputChannel> = (0..8)
+        .map(|i| InputChannel {
+            id: format!("ch-{}", i + 1),
+            gain_db: 24.0,
+            fader_db: -6.0,
+            hpf_hz: 80.0,
+            eq_low_db: 1.5,
+            eq_mid_db: -1.0,
+            eq_mid_freq_hz: 800.0,
+            eq_high_db: 1.0,
+            hardware_input_id: Some(format!("in-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    let zones = vec![SpeakerZone {
+        id: "zone-main".into(),
+        role: "main-lr".into(),
+        ..Default::default()
+    }];
+    let dsp = DspConfig {
+        bypassed: false,
+        clarity: ClarityConfig {
+            enabled: true,
+            de_mud_pct: 60.0,
+            focus_pct: 55.0,
+            air_silk_pct: 50.0,
+            deep_bass_pct: 45.0,
+            glue_pct: 65.0,
+            space_pct: 40.0,
+            small_speaker_guard: true,
+            auto_loudness_match: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels,
+        dsp,
+        zones,
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    graph.apply_config(&cfg, &ctx);
+
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut active_inputs: Vec<Vec<(f32, f32)>> = vec![vec![(0.0, 0.0); blk]; 8];
+    let mut filled = [false; MAX_STRIPS];
+    for slot in filled.iter_mut().take(8) {
+        *slot = true;
+    }
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: Vec::new(),
+        stream: Vec::with_capacity(blk),
+    };
+
+    // Measure ACTIVE audio CPU time (200 blocks = ~533 ms of live audio)
+    let mut phase = 0.0_f64;
+    let active_t0 = Instant::now();
+    for _ in 0..200 {
+        for i in 0..blk {
+            let s = 0.25 * (2.0 * PI * 440.0 * phase / sr as f64).sin() as f32;
+            phase += 1.0;
+            for ch in active_inputs.iter_mut() {
+                ch[i] = (s, s);
+            }
+        }
+        out.primary.fill(0.0);
+        out.stream.clear();
+        graph.process_period(blk, &active_inputs, &silence, &filled, &mut out);
+    }
+    let active_us_per_blk = active_t0.elapsed().as_micros() as f64 / 200.0;
+
+    // Drain silence tail (~500 ms = 190 blocks of 128 samples @ 48 kHz)
+    let silent_inputs: Vec<Vec<(f32, f32)>> = vec![vec![(0.0, 0.0); blk]; 8];
+    for _ in 0..200 {
+        out.primary.fill(0.0);
+        out.stream.clear();
+        graph.process_period(blk, &silent_inputs, &silence, &filled, &mut out);
+    }
+
+    // Measure SETTLED SILENCE CPU time + exact 0.0 noise floor (400 blocks)
+    let idle_t0 = Instant::now();
+    let mut max_silent_out = 0.0_f32;
+    for _ in 0..400 {
+        out.primary.fill(0.0);
+        out.stream.clear();
+        graph.process_period(blk, &silent_inputs, &silence, &filled, &mut out);
+        for &s in &out.primary {
+            max_silent_out = max_silent_out.max(s.abs());
+        }
+    }
+    let idle_us_per_blk = idle_t0.elapsed().as_micros() as f64 / 400.0;
+
+    assert_eq!(
+        max_silent_out, 0.0,
+        "Idle DSP graph emitted residual noise ({max_silent_out}) on digital silence!"
+    );
+    assert!(
+        idle_us_per_blk < active_us_per_blk * 0.25,
+        "Idle silence fast-path did not slash CPU: idle={idle_us_per_blk:.1} us vs active={active_us_per_blk:.1} us"
+    );
+
+    // Instant wake proof: inject sudden 1 kHz burst and verify clean non-zero finite output!
+    let mut wake_peak = 0.0_f32;
+    for _ in 0..16 {
+        for i in 0..blk {
+            let s = 0.35 * (2.0 * PI * 1_000.0 * phase / sr as f64).sin() as f32;
+            phase += 1.0;
+            active_inputs[0][i] = (s, s);
+            for ch in active_inputs.iter_mut().skip(1) {
+                ch[i] = (0.0, 0.0);
+            }
+        }
+        out.primary.fill(0.0);
+        out.stream.clear();
+        graph.process_period(blk, &active_inputs, &silence, &filled, &mut out);
+        for &s in &out.primary {
+            assert!(s.is_finite() && s.abs() <= 1.0, "Non-finite/clipped sample on wake: {s}");
+            wake_peak = wake_peak.max(s.abs());
+        }
+    }
+    assert!(
+        wake_peak > 0.05,
+        "EngineGraph failed to wake immediately from silence sleep (peak={wake_peak})"
+    );
+    println!(
+        "[EFFICIENCY Zero-Noise & Zero-Heatup] active={active_us_per_blk:.1} us/128f vs idle_silence={idle_us_per_blk:.1} us/128f ({:.1}x faster idle!), idle_floor=0.000000 (-inf dBFS), wake_peak={wake_peak:.3}",
+        active_us_per_blk / idle_us_per_blk.max(0.01)
+    );
+}
+

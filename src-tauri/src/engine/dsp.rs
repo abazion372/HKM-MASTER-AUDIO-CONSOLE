@@ -2,7 +2,7 @@
 //!
 //! Hardened for studio-grade clarity, zero zipper noise, and zero distortion:
 //! - **64-bit Cytomic / Andrew Simper TPT State-Variable Filters (SVF)**:
-//!   >300 dB internal dynamic range down to 10 Hz (zero sub-bass quantization
+//!   over 300 dB internal dynamic range down to 10 Hz (zero sub-bass quantization
 //!   noise) and unconditional modulation stability when sweeping EQ/HPF/LPF
 //!   knobs live during a service (zero clicks, zero ringing explosions).
 //! - **Per-Sample Parameter Smoothing**: every fader, preamp, pan, width,
@@ -81,8 +81,27 @@ pub fn gain_to_db_f64(gain: f64) -> f64 {
     }
 }
 
+/// Digital-silence gate floor (-140 dBFS) used for zero-CPU idle fast paths
+/// and noise-floor blackout (well below 24-bit quantization floor).
+pub const SILENCE_THRESH: f32 = 1e-7;
+
+/// Fast peak-absolute scan for stereo blocks (used for O(1) digital-silence skip).
+#[inline(always)]
+pub fn block_peak_abs(block: &[(f32, f32)]) -> f32 {
+    let mut peak = 0.0_f32;
+    for &(l, r) in block {
+        let al = if l.is_finite() { l.abs() } else { 0.0 };
+        let ar = if r.is_finite() { r.abs() } else { 0.0 };
+        let m = al.max(ar);
+        if m > peak {
+            peak = m;
+        }
+    }
+    peak
+}
+
 /// WebAudio's lowpass/highpass Q is specified in dB; −3.0103 dB ⇒ Butterworth 0.7071.
-pub const BUTTERWORTH_Q_DB: f32 = -3.010299956639812;
+pub const BUTTERWORTH_Q_DB: f32 = -3.010_3;
 
 // ---------------------------------------------------------------------------
 // One-pole parameter smoother (per-sample & per-chunk, zipper-free)
@@ -263,7 +282,11 @@ impl BiquadCoeffs {
         } else {
             1000.0
         };
-        let q_raw = if q.is_finite() { q as f64 } else { 0.70710678 };
+        let q_raw = if q.is_finite() {
+            q as f64
+        } else {
+            std::f64::consts::FRAC_1_SQRT_2
+        };
         let q_lin = if q_db {
             10.0_f64.powf(q_raw.clamp(-40.0, 40.0) / 20.0).clamp(0.05, 40.0)
         } else {
@@ -1032,10 +1055,10 @@ fn build_4x_sinc_phases() -> [[f64; TP_TAPS_PER_PHASE]; 4] {
     let total_taps = (TP_TAPS_PER_PHASE * 4) as f64;
     phases[0][TP_TAPS_PER_PHASE / 2 - 1] = 1.0;
 
-    for p in 1..4 {
+    for (p, phase_coeffs) in phases.iter_mut().enumerate().skip(1) {
         let frac = (p as f64) * 0.25;
         let mut sum = 0.0;
-        for k in 0..TP_TAPS_PER_PHASE {
+        for (k, coeff_slot) in phase_coeffs.iter_mut().enumerate().take(TP_TAPS_PER_PHASE) {
             let x = (k as f64) - (half - 1.0) - frac;
             let sinc = if x.abs() < 1e-12 {
                 1.0
@@ -1048,12 +1071,12 @@ fn build_4x_sinc_phases() -> [[f64; TP_TAPS_PER_PHASE]; 4] {
             let win = 0.35875 - 0.48829 * u.cos() + 0.14128 * (2.0 * u).cos()
                 - 0.01168 * (3.0 * u).cos();
             let c = sinc * win;
-            phases[p][k] = c;
+            *coeff_slot = c;
             sum += c;
         }
         if sum.abs() > 1e-12 {
-            for k in 0..TP_TAPS_PER_PHASE {
-                phases[p][k] /= sum;
+            for coeff_slot in phase_coeffs.iter_mut().take(TP_TAPS_PER_PHASE) {
+                *coeff_slot /= sum;
             }
         }
     }
@@ -1099,6 +1122,7 @@ pub struct TruePeakLimiter {
     ma_sum: f64,
     last_gr_db: f32,
     last_true_peak: f64,
+    silent_samples: usize,
 }
 
 #[inline]
@@ -1152,6 +1176,7 @@ impl TruePeakLimiter {
             ma_sum: 120.0,
             last_gr_db: 0.0,
             last_true_peak: 0.0,
+            silent_samples: 0,
         };
         lim.set_sample_rate(sr);
         lim.configure(true, -1.0, 80.0);
@@ -1197,6 +1222,7 @@ impl TruePeakLimiter {
         self.ma_sum = self.ma_len as f64;
         self.last_gr_db = 0.0;
         self.last_true_peak = 0.0;
+        self.silent_samples = 0;
     }
 
     /// Keep lookahead delay buffer continuously warm with live audio while wire-bypassed
@@ -1296,8 +1322,7 @@ impl TruePeakLimiter {
             let coeffs = &self.phases[p];
             let mut acc_l = 0.0_f64;
             let mut acc_r = 0.0_f64;
-            for k in 0..TP_TAPS_PER_PHASE {
-                let c = coeffs[k];
+            for (k, &c) in coeffs.iter().enumerate().take(TP_TAPS_PER_PHASE) {
                 let idx = base - k;
                 acc_l += self.hist_l[idx] * c;
                 acc_r += self.hist_r[idx] * c;
@@ -1470,6 +1495,28 @@ impl TruePeakLimiter {
         if (self.sample_rate - live_sr).abs() > 0.5 {
             self.set_sample_rate(live_sr);
         }
+
+        // Zero-CPU digital-silence fast path: once lookahead + moving-average +
+        // FIR history have naturally drained to 0.0 and gain has returned to unity,
+        // skip 4x 12-tap FIR oversampling completely (instant sample-0 wake!).
+        if block_peak_abs(block) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(block.len());
+            let drain_needed = self.lookahead_len + self.ma_len + TP_TAPS_PER_PHASE + 64;
+            if self.silent_samples > drain_needed
+                && self.held_gain >= 0.999_99
+                && self.slow_gain >= 0.999_99
+                && self.engage.is_settled()
+                && self.ceiling_lin.is_settled()
+            {
+                block.fill((0.0, 0.0));
+                self.last_true_peak = 0.0;
+                self.last_gr_db = 0.0;
+                return;
+            }
+        } else {
+            self.silent_samples = 0;
+        }
+
         let ceil_alpha = self.ceiling_lin.sample_alpha(self.sample_rate);
         let eng_alpha = self.engage.sample_alpha(self.sample_rate);
         let mut block_peak = 0.0_f64;
@@ -1547,6 +1594,12 @@ impl StereoPanner {
     }
 }
 
+impl Default for StereoPanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-Sample Smoothed Stereo Width Matrix
 // ---------------------------------------------------------------------------
@@ -1600,6 +1653,12 @@ impl WidthMatrix {
             *l = (s * li + c * ri) as f32;
             *r = (c * li + s * ri) as f32;
         }
+    }
+}
+
+impl Default for WidthMatrix {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1766,6 +1825,13 @@ impl DelayLine {
         self.write = 0;
         self.snap_to_target();
     }
+
+    #[inline(always)]
+    pub fn max_active_delay_sec(&self) -> f64 {
+        self.cur_delay_sec
+            .max(self.target_delay_sec)
+            .max(self.next_delay_sec)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1865,11 +1931,37 @@ impl Meter {
         gain_to_db_f32(self.peak)
     }
 
+    /// O(1) silence decay equivalent to feeding `samples` stereo zeros.
+    #[inline]
+    pub fn feed_silence(&mut self, samples: usize) {
+        if samples == 0 {
+            return;
+        }
+        if self.sum_sq > 1e-18 {
+            self.count = self.count.saturating_add(samples as u64);
+            let limit = self.window as u64 * 2;
+            while self.count > limit {
+                self.count = self.count.saturating_sub(self.window as u64);
+                self.sum_sq *= 0.5;
+            }
+            if self.sum_sq <= 1e-18 {
+                self.sum_sq = 0.0;
+            }
+        }
+        self.decay_peak(samples as u64);
+    }
+
     pub fn reset(&mut self) {
         self.sum_sq = 0.0;
         self.count = 0;
         self.peak = 0.0;
         self.peak_hold_samples = 0;
+    }
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1993,6 +2085,7 @@ pub struct KWeightedLoudnessMeter {
     // Fixed-size gated integrated loudness histogram (-70.0..+32.3 LUFS, 0.1 LU/bin)
     hist_count: Vec<u64>,
     hist_power: Vec<f64>,
+    silent_samples: usize,
 }
 
 impl KWeightedLoudnessMeter {
@@ -2011,6 +2104,7 @@ impl KWeightedLoudnessMeter {
             subblock_filled: 0,
             hist_count: vec![0u64; LOUDNESS_HIST_BINS],
             hist_power: vec![0.0f64; LOUDNESS_HIST_BINS],
+            silent_samples: 0,
         }
     }
 
@@ -2036,11 +2130,47 @@ impl KWeightedLoudnessMeter {
         self.subblock_filled = 0;
         self.hist_count.fill(0);
         self.hist_power.fill(0.0);
+        self.silent_samples = 0;
     }
 
     /// Feed stereo frames (L, R) into the K-weighted ITU-R BS.1770-5 integrator.
     #[inline]
     pub fn process_stereo(&mut self, block: &[(f32, f32)]) {
+        if block.is_empty() {
+            return;
+        }
+        // Zero-CPU digital-silence fast path: once K-weighting HPF tail has
+        // decayed (~250 ms), advance the 100 ms sub-block clock with exact 0.0
+        // energy instead of filtering silence sample-by-sample.
+        if block_peak_abs(block) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(block.len());
+            let tail_len = (0.25 * self.sample_rate) as usize;
+            if self.silent_samples > tail_len {
+                self.stage1.reset();
+                self.stage2.reset();
+                let mut rem = block.len();
+                while rem > 0 {
+                    let need = self.subblock_len.saturating_sub(self.cur_frames);
+                    if rem >= need {
+                        rem -= need;
+                        let z_100ms = self.cur_sum_sq / (self.subblock_len as f64);
+                        self.cur_sum_sq = 0.0;
+                        self.cur_frames = 0;
+                        self.subblocks[self.subblock_pos] = z_100ms;
+                        self.subblock_pos = (self.subblock_pos + 1) % 30;
+                        if self.subblock_filled < 30 {
+                            self.subblock_filled += 1;
+                        }
+                    } else {
+                        self.cur_frames += rem;
+                        rem = 0;
+                    }
+                }
+                return;
+            }
+        } else {
+            self.silent_samples = 0;
+        }
         for &(l_raw, r_raw) in block {
             let l = sanitize_f64(l_raw as f64);
             let r = sanitize_f64(r_raw as f64);
@@ -2193,6 +2323,7 @@ pub struct TruePeakMeter {
     hist_pos: usize,
     peak_lin: f64,
     decay_coeff: f64,
+    silent_samples: usize,
 }
 
 impl TruePeakMeter {
@@ -2205,6 +2336,7 @@ impl TruePeakMeter {
             hist_pos: 0,
             peak_lin: 0.0,
             decay_coeff: (-1.0 / (0.60 * fs)).exp(),
+            silent_samples: 0,
         }
     }
 
@@ -2213,6 +2345,7 @@ impl TruePeakMeter {
         self.hist_r = [0.0; TP_TAPS_PER_PHASE * 2];
         self.hist_pos = 0;
         self.peak_lin = 0.0;
+        self.silent_samples = 0;
     }
 
     #[inline(always)]
@@ -2230,8 +2363,7 @@ impl TruePeakMeter {
             let coeffs = &self.phases[p];
             let mut sl = 0.0;
             let mut sr = 0.0;
-            for k in 0..TP_TAPS_PER_PHASE {
-                let c = coeffs[k];
+            for (k, &c) in coeffs.iter().enumerate().take(TP_TAPS_PER_PHASE) {
                 let idx = base - k;
                 sl += self.hist_l[idx] * c;
                 sr += self.hist_r[idx] * c;
@@ -2245,6 +2377,23 @@ impl TruePeakMeter {
     }
 
     pub fn process_stereo(&mut self, block: &[(f32, f32)]) -> f64 {
+        if block.is_empty() {
+            return 0.0;
+        }
+        if block_peak_abs(block) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(block.len());
+            if self.silent_samples > TP_TAPS_PER_PHASE * 4 {
+                if self.peak_lin > 1e-7 {
+                    self.peak_lin *= self.decay_coeff.powi(block.len().min(i32::MAX as usize) as i32);
+                    if self.peak_lin < 1e-7 {
+                        self.peak_lin = 0.0;
+                    }
+                }
+                return 0.0;
+            }
+        } else {
+            self.silent_samples = 0;
+        }
         let mut block_max = 0.0_f64;
         for &(l, r) in block {
             let tp = self.measure_sample(l as f64, r as f64);
@@ -2300,6 +2449,12 @@ impl PinkNoise {
     }
 }
 
+impl Default for PinkNoise {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// xorshift32 PRNG — deterministic seed from the clock, no external crates.
 pub struct SmallRng {
     state: u32,
@@ -2335,6 +2490,7 @@ impl SmallRng {
 pub struct TpdfDither {
     rng: SmallRng,
     enabled: bool,
+    silent_streak: u32,
 }
 
 impl TpdfDither {
@@ -2347,15 +2503,27 @@ impl TpdfDither {
                     .unwrap_or(42),
             ),
             enabled,
+            silent_streak: 0,
         }
     }
 
     /// Quantize a float sample to `bits`-bit integer range with 1 LSB TPDF dither.
+    /// Automatically blacks out to exact digital `0.0` during sustained digital
+    /// silence (>= 64 consecutive samples below -140 dBFS) so high-gain PA amps
+    /// and 16-bit USB/Bluetooth DACs output ZERO idle hiss!
     #[inline(always)]
     pub fn quantize(&mut self, x: f32, bits: u32) -> f32 {
         let clean = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
         if !self.enabled || bits >= 32 {
             return clean;
+        }
+        if clean.abs() < SILENCE_THRESH {
+            self.silent_streak = self.silent_streak.saturating_add(1);
+            if self.silent_streak >= 64 {
+                return 0.0;
+            }
+        } else {
+            self.silent_streak = 0;
         }
         let max_code = ((1u64 << (bits - 1)) - 1) as f64;
         let r = (self.rng.next_f32() - self.rng.next_f32()) as f64; // TPDF in [-1, 1]

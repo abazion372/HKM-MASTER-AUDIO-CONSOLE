@@ -386,12 +386,8 @@ impl StreamConverter {
                     0.0
                 }
             }
-            (false, 32) => {
-                if raw.len() >= 4 {
-                    i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f32 / 2_147_483_648.0
-                } else {
-                    0.0
-                }
+            (false, 32) if raw.len() >= 4 => {
+                i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f32 / 2_147_483_648.0
             }
             _ => 0.0,
         }
@@ -592,7 +588,7 @@ mod windows_impl {
                 Ok(module) => module,
                 Err(_) => return 0,
             };
-            GetProcAddress(module, PCSTR(b"ActivateAudioInterfaceAsync\0".as_ptr()))
+            GetProcAddress(module, PCSTR(c"ActivateAudioInterfaceAsync".as_ptr() as *const u8))
                 .map(|f| f as usize)
                 .unwrap_or(0)
         });

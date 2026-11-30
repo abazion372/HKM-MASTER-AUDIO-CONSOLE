@@ -11,9 +11,9 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -36,7 +36,7 @@ pub struct DesktopSourceIsolationStatus {
 }
 
 struct IsolationWatcher {
-    stop: std::sync::Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -87,20 +87,29 @@ impl IsolationManager {
             if watcher_slot.is_some() {
                 return;
             }
-            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let stop = Arc::new((Mutex::new(false), Condvar::new()));
             let thread_stop = stop.clone();
             let join = std::thread::Builder::new()
                 .name("hkm-isolation-watch".to_string())
                 .spawn(move || {
-                    while !thread_stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(1000));
-                        if thread_stop.load(Ordering::Relaxed) {
+                    let (lock, cvar) = &*thread_stop;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*guard {
+                        // 3-second Condvar sleep cuts Win32/COM polling overhead 3x
+                        // while still waking in <1 ms when isolation turns off.
+                        let (g, _) = cvar
+                            .wait_timeout(guard, Duration::from_millis(3000))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                        if *guard {
                             break;
                         }
+                        drop(guard);
                         let manager = isolation_singleton();
                         if manager.is_enabled() {
                             let _ = isolate_now(manager);
                         }
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
                 })
                 .ok();
@@ -111,7 +120,11 @@ impl IsolationManager {
     fn stop_watcher(&self) {
         if let Ok(mut slot) = self.watcher.lock() {
             if let Some(mut watcher) = slot.take() {
-                watcher.stop.store(true, Ordering::Relaxed);
+                let (lock, cvar) = &*watcher.stop;
+                if let Ok(mut stopped) = lock.lock() {
+                    *stopped = true;
+                }
+                cvar.notify_all();
                 if let Some(join) = watcher.join.take() {
                     let _ = join.join();
                 }
@@ -170,10 +183,20 @@ mod windows_impl {
 
     /// Returns the set of PIDs belonging to this console's own process tree
     /// (including all `msedgewebview2.exe` broker, renderer, and AudioService
-    /// descendant processes). We must NEVER mute our own WebView2 audio process
-    /// during source isolation, and if an earlier session left it muted in the
-    /// Windows Volume Mixer, we unmute it automatically.
+    /// descendant processes). Cached for 15 seconds so background isolation
+    /// checks never hammer the Windows kernel with `CreateToolhelp32Snapshot`.
     fn collect_self_process_tree(self_pid: u32) -> HashSet<u32> {
+        type SelfTreeCache = Mutex<Option<(Instant, HashSet<u32>)>>;
+        static CACHE: OnceLock<SelfTreeCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((at, ref set)) = *guard {
+                if at.elapsed() < Duration::from_secs(15) {
+                    return set.clone();
+                }
+            }
+        }
+
         let mut tree = HashSet::new();
         tree.insert(self_pid);
 
@@ -207,6 +230,9 @@ mod windows_impl {
                     _ => break,
                 }
             }
+        }
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), tree.clone()));
         }
         tree
     }

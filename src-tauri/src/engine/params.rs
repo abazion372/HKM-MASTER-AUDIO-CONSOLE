@@ -109,19 +109,14 @@ pub struct InputChannel {
 // EQ bands
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EqFilterType {
+    #[default]
     Peaking,
     Lowshelf,
     Highshelf,
     Highpass,
     Lowpass,
-}
-
-impl Default for EqFilterType {
-    fn default() -> Self {
-        EqFilterType::Peaking
-    }
 }
 
 impl<'de> serde::Deserialize<'de> for EqFilterType {
@@ -293,20 +288,11 @@ pub struct GraphicEq31Band {
     pub gain_db: f64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GraphicEq31Config {
     pub enabled: bool,
     pub bands: Vec<GraphicEq31Band>,
-}
-
-impl Default for GraphicEq31Config {
-    fn default() -> Self {
-        GraphicEq31Config {
-            enabled: false,
-            bands: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -510,17 +496,12 @@ impl Default for DspConfig {
 // Speaker zone (DSP + routing fields only)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputCrossoverSlope {
+    #[default]
     LR24,
     BW18,
     LR12,
-}
-
-impl Default for OutputCrossoverSlope {
-    fn default() -> Self {
-        OutputCrossoverSlope::LR24
-    }
 }
 
 impl<'de> serde::Deserialize<'de> for OutputCrossoverSlope {
@@ -604,24 +585,13 @@ pub struct SpeakerZone {
 // Monitor / output routing params
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RawOutputConfig {
     pub enabled: bool,
     pub endpoint_id: Option<String>,
     pub channels: Option<u16>,
     pub exclusive: bool,
-}
-
-impl Default for RawOutputConfig {
-    fn default() -> Self {
-        RawOutputConfig {
-            enabled: false,
-            endpoint_id: None,
-            channels: None,
-            exclusive: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -123,6 +123,8 @@ pub struct MasterChain {
     sub_out: Vec<(f32, f32)>,
     mid_out: Vec<(f32, f32)>,
     high_out: Vec<(f32, f32)>,
+    silent_samples: usize,
+    sleeping: bool,
 }
 
 impl MasterChain {
@@ -208,6 +210,8 @@ impl MasterChain {
             sub_out: Vec::with_capacity(256),
             mid_out: Vec::with_capacity(256),
             high_out: Vec::with_capacity(256),
+            silent_samples: 0,
+            sleeping: false,
         }
     }
 
@@ -453,6 +457,46 @@ impl MasterChain {
         let a_mk = self.makeup.sample_alpha(fs);
         let a_mout = self.master_out.sample_alpha(fs);
 
+        // Zero-CPU digital-silence fast path (waits until all delay, crossover,
+        // Clarity Kitchen, and limiter tails decay completely to 0.0!)
+        let n_out = bus.len().min(out.len());
+        if block_peak_abs(bus) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(bus.len());
+            let max_delay = self
+                .master_delay
+                .max_active_delay_sec()
+                .max(self.xover_sub_delay.max_active_delay_sec())
+                .max(self.xover_mid_delay.max_active_delay_sec())
+                .max(self.xover_high_delay.max_active_delay_sec());
+            let tail_samples = ((0.35 + max_delay) * fs) as usize;
+            if self.silent_samples > tail_samples
+                && self.input_gain.is_settled()
+                && self.chain_gate.is_settled()
+                && self.bypass_wire.is_settled()
+                && self.agc_gain.is_settled()
+                && self.gate_gain.is_settled()
+                && self.standby_gain.is_settled()
+                && self.makeup.is_settled()
+                && self.master_out.is_settled()
+                && self.xover_bypass_gain.is_settled()
+            {
+                if !self.sleeping {
+                    self.reset_wet_state();
+                    self.master_delay.reset();
+                    self.limiter.reset();
+                    self.sleeping = true;
+                }
+                out[..n_out].fill((0.0, 0.0));
+                self.post_meter.feed_silence(n_out);
+                self.post_l_meter.feed_silence(n_out);
+                self.post_r_meter.feed_silence(n_out);
+                return;
+            }
+        } else {
+            self.silent_samples = 0;
+            self.sleeping = false;
+        }
+
         // Fast bit-exact wire bypass once crossfade settles (0.000000 dB error, 0 deg phase!)
         // Keeps delay & limiter lookahead buffers continuously warm so leaving bypass NEVER pops!
         if self.bypassed
@@ -687,7 +731,11 @@ impl MasterChain {
     }
 
     pub fn pre_meter_feed(&mut self, bus: &[(f32, f32)]) {
-        self.pre_meter.feed(bus);
+        if block_peak_abs(bus) < SILENCE_THRESH {
+            self.pre_meter.feed_silence(bus.len());
+        } else {
+            self.pre_meter.feed(bus);
+        }
     }
 
     pub fn comp_reduction_db(&self) -> f32 {
@@ -696,5 +744,11 @@ impl MasterChain {
 
     pub fn limiter_reduction_db(&self) -> f32 {
         -self.limiter.reduction_db()
+    }
+}
+
+impl Default for MasterChain {
+    fn default() -> Self {
+        Self::new()
     }
 }

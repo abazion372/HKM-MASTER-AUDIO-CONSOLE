@@ -245,7 +245,7 @@ export const MultitrackRecorderModule: React.FC<MultitrackRecorderModuleProps> =
               type="button"
               onClick={handleStopRecord}
               title="Stop recording and file the take"
-              className="px-3.5 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer animate-pulse hw-key !bg-none !border-amber-400 !bg-amber-500 !text-slate-950"
+              className="px-3.5 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-[0_0_10px_rgba(245,158,11,0.45)] hw-key !bg-none !border-amber-400 !bg-amber-500 !text-slate-950"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               STOP REC

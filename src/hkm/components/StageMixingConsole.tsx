@@ -201,17 +201,67 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
   const [editingName, setEditingName] = useState(false);
   const [fastMeters, setFastMeters] = useState<FastMeterSnapshot | null>(null);
 
-  // Smooth ~16Hz live hardware meter polling (reads pre-fader input strips + master bus directly)
+  // Smooth live hardware meter polling (quantized diffing = ZERO React re-renders on silence/idle!)
   useEffect(() => {
-    if (!engineRunning) return;
+    if (!engineRunning) {
+      setFastMeters(null);
+      return;
+    }
     let active = true;
-    const id = window.setInterval(() => {
+    let id: number | null = null;
+    const q = (v: number) => (Number.isFinite(v) ? Math.round(v * 4) / 4 : -96);
+    const arrEq = (a: number[], b: number[]) =>
+      a.length === b.length && a.every((v, i) => q(v) === q(b[i]));
+
+    const sample = () => {
       if (!active || document.hidden) return;
-      setFastMeters(liveAudioEngine.sampleFastLevels());
-    }, 60);
+      const next = liveAudioEngine.sampleFastLevels();
+      setFastMeters((prev) => {
+        if (
+          prev &&
+          prev.isRunning === next.isRunning &&
+          prev.capturedChannels === next.capturedChannels &&
+          q(prev.preRmsDb) === q(next.preRmsDb) &&
+          q(prev.postRmsDb) === q(next.postRmsDb) &&
+          q(prev.postLRmsDb) === q(next.postLRmsDb) &&
+          q(prev.postRRmsDb) === q(next.postRRmsDb) &&
+          q(prev.postPeakDb) === q(next.postPeakDb) &&
+          q(prev.postLPeakDb) === q(next.postLPeakDb) &&
+          q(prev.postRPeakDb) === q(next.postRPeakDb) &&
+          q(prev.masterGrDb) === q(next.masterGrDb) &&
+          arrEq(prev.channelRmsDb, next.channelRmsDb) &&
+          arrEq(prev.channelPeakDb, next.channelPeakDb) &&
+          arrEq(prev.channelCompGrDb, next.channelCompGrDb)
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    const start = () => {
+      if (id === null && !document.hidden) {
+        sample();
+        id = window.setInterval(sample, 80);
+      }
+    };
+    const stop = () => {
+      if (id !== null) {
+        window.clearInterval(id);
+        id = null;
+      }
+    };
+    const onVis = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+
+    start();
+    document.addEventListener('visibilitychange', onVis);
     return () => {
       active = false;
-      window.clearInterval(id);
+      stop();
+      document.removeEventListener('visibilitychange', onVis);
     };
   }, [engineRunning]);
 
@@ -484,7 +534,7 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
               className={`flex items-center gap-1 px-2.5 py-1 rounded-lg border font-black cursor-pointer transition-all ${
                 engineRunning
                   ? 'bg-emerald-600/25 border-emerald-400 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.35)]'
-                  : 'bg-amber-500 border-amber-300 text-slate-950 animate-pulse'
+                  : 'bg-amber-500 border-amber-300 text-slate-950 shadow-[0_0_10px_rgba(245,158,11,0.45)]'
               }`}
               title={engineRunning ? 'Audio Engine Live — click to stop' : 'Click to start audio capture on all active inputs'}
             >

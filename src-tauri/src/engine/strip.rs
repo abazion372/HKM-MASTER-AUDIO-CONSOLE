@@ -36,6 +36,8 @@ pub struct ChannelStrip {
     dsp_bypassed: bool,
     was_in_fast_bypass: bool,
     active: bool,
+    silent_samples: usize,
+    sleeping: bool,
     scratch: Vec<(f32, f32)>,
     dry: Vec<(f32, f32)>,
 }
@@ -66,6 +68,8 @@ impl ChannelStrip {
             dsp_bypassed: false,
             was_in_fast_bypass: false,
             active: false,
+            silent_samples: 0,
+            sleeping: false,
             scratch: Vec::with_capacity(256),
             dry: Vec::with_capacity(256),
         }
@@ -182,6 +186,37 @@ impl ChannelStrip {
         let a_wire = self.bypass_wire.sample_alpha(fs);
         let a_fad = self.fader.sample_alpha(fs);
         let a_bfad = self.bypass_fader.sample_alpha(fs);
+
+        // Zero-CPU digital-silence fast path (never truncates FX/reverb/filter tails!)
+        if block_peak_abs(input) < SILENCE_THRESH {
+            self.silent_samples = self.silent_samples.saturating_add(input.len());
+            let tail_sec = if self.fx.has_active_tail() { 2.2 } else { 0.25 };
+            let tail_samples = (tail_sec * fs) as usize;
+            if self.silent_samples > tail_samples
+                && self.preamp.is_settled()
+                && self.chain_gate.is_settled()
+                && self.bypass_wire.is_settled()
+                && self.fader.is_settled()
+                && self.bypass_fader.is_settled()
+            {
+                if !self.sleeping {
+                    self.hpf.reset_and_snap();
+                    self.eq_low.reset_and_snap();
+                    self.eq_mid.reset_and_snap();
+                    self.eq_high.reset_and_snap();
+                    self.comp.reset_state();
+                    self.sleeping = true;
+                }
+                if self.active {
+                    self.meter.feed_silence(input.len());
+                }
+                self.comp_gr = 0.0;
+                return;
+            }
+        } else {
+            self.silent_samples = 0;
+            self.sleeping = false;
+        }
 
         // Fast pure-wire bypass path once settled (zero EQ/comp/preamp boost CPU!)
         if self.dsp_bypassed

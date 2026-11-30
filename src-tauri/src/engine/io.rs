@@ -289,11 +289,7 @@ pub struct DeviceFormat {
 
 impl DeviceFormat {
     pub fn frames_from_bytes(&self, bytes: usize) -> usize {
-        if self.block_align == 0 {
-            0
-        } else {
-            bytes / self.block_align
-        }
+        bytes.checked_div(self.block_align).unwrap_or(0)
     }
 
     /// Deinterleave device bytes into a stereo pair stream (first two channels;
@@ -479,11 +475,11 @@ fn apply_fade_out(buf: &mut [(f32, f32)], valid_frames: usize) {
 #[inline]
 fn apply_fade_in(buf: &mut [(f32, f32)], valid_frames: usize) {
     let fade = valid_frames.min(32);
-    for i in 0..fade {
+    for (i, sample) in buf.iter_mut().enumerate().take(fade) {
         let phase = (i as f32 + 1.0) / (fade as f32);
         let gain = 0.5 * (1.0 - (std::f32::consts::PI * phase).cos());
-        buf[i].0 *= gain;
-        buf[i].1 *= gain;
+        sample.0 *= gain;
+        sample.1 *= gain;
     }
 }
 

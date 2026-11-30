@@ -211,11 +211,9 @@ fn bundled_apo_dll_path() -> Option<String> {
     // In production the APO DLL ships next to the server resources; in dev it can
     // live in src-tauri/binaries. Checked via the current exe's directory.
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    for candidate in ["hkm_audio_apo.dll"] {
-        let direct = exe_dir.join(candidate);
-        if direct.exists() {
-            return Some(direct.to_string_lossy().to_string());
-        }
+    let direct = exe_dir.join("hkm_audio_apo.dll");
+    if direct.exists() {
+        return Some(direct.to_string_lossy().to_string());
     }
     None
 }

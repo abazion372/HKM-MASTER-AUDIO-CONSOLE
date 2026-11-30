@@ -509,7 +509,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
             <span className="font-mono text-xs font-black uppercase text-emerald-300 flex items-center gap-1.5">
               {telemetry.feedbackRisk.detected ? (
-                <ShieldAlert className="w-4 h-4 text-rose-400 animate-pulse" />
+                <ShieldAlert className="w-4 h-4 text-rose-400 drop-shadow-[0_0_6px_rgba(251,113,133,0.75)]" />
               ) : (
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
               )}

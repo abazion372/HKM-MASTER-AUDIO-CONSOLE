@@ -585,14 +585,39 @@ class NativeEngineAdapter {
   // Telemetry / meters (engine → UI), polled on the singleton's timer
   // -----------------------------------------------------------------
 
+  private visibilityHandler: (() => void) | null = null;
+
   private startPolling(): void {
     this.stopPolling();
     const tick = () => {
       if (!this.running) return;
       void this.pollOnce();
       const hidden = typeof document !== 'undefined' && document.hidden;
-      this.pollTimer = window.setTimeout(tick, hidden ? 400 : 80);
+      const m = this.metersCache;
+      const isSilent =
+        !m ||
+        (m.preRmsDb <= -90 &&
+          m.postRmsDb <= -90 &&
+          m.postPeakDb <= -90);
+      // Zero-heatup adaptive cadence:
+      // - Hidden window: 2000 ms (lightweight status health check only; zero meter/spectrum IPC)
+      // - Visible + silent: 200 ms (60% less IPC traffic while idle/prayer)
+      // - Visible + live audio: 80 ms (smooth 12.5 Hz hardware meters)
+      const nextDelayMs = hidden ? 2000 : isSilent ? 200 : 80;
+      this.pollTimer = window.setTimeout(tick, nextDelayMs);
     };
+    if (typeof document !== 'undefined') {
+      this.visibilityHandler = () => {
+        if (!document.hidden && this.running) {
+          if (this.pollTimer !== null) {
+            window.clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+          }
+          this.pollTimer = window.setTimeout(tick, 0);
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
+    }
     this.pollTimer = window.setTimeout(tick, 0);
   }
 
@@ -601,6 +626,10 @@ class NativeEngineAdapter {
       window.clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
     this.pollInFlight = false;
   }
 
@@ -608,7 +637,25 @@ class NativeEngineAdapter {
     if (this.pollInFlight || !this.running) return;
     this.pollInFlight = true;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const hidden = typeof document !== 'undefined' && document.hidden;
     try {
+      // While the window is minimized/hidden behind ProPresenter/OBS, skip
+      // meters, telemetry, and 2048-bin spectrum IPC completely — keep only
+      // lightweight status checks every 2 s for automatic self-healing!
+      if (hidden) {
+        if (now - this.lastTelemetryPoll >= 1900) {
+          this.lastTelemetryPoll = now;
+          const status = await this.invoke<EngineStatus>('engine_get_status');
+          if (status) {
+            this.handleStatusUpdate(status);
+            if (!status.running && this.running && !this.configInFlight && !this.autoRecoverInFlight) {
+              void this.autoRecover();
+            }
+          }
+        }
+        return;
+      }
+
       if (now - this.lastMetersPoll >= 75) {
         this.lastMetersPoll = now;
         const meters = await this.invoke<NativeFastMeters>('engine_get_meters');

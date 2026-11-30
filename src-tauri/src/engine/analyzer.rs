@@ -135,6 +135,7 @@ pub struct Analyzer {
     loudness: KWeightedLoudnessMeter,
     true_peak: TruePeakMeter,
     stereo_fed_since_tick: bool,
+    idle_spectrum_settled: bool,
 }
 
 impl Analyzer {
@@ -172,6 +173,7 @@ impl Analyzer {
             loudness: KWeightedLoudnessMeter::new(fs.max(8_000) as f64),
             true_peak: TruePeakMeter::new(fs.max(8_000) as f64),
             stereo_fed_since_tick: false,
+            idle_spectrum_settled: true,
         }
     }
 
@@ -290,9 +292,39 @@ impl Analyzer {
         let pre_stats = time_stats(&self.pre_time);
         let post_stats = time_stats(&self.post_time);
 
-        // spectra (AnalyserNode semantics: Blackman, unnormalized, dB, 0.72 smoothed)
-        self.run_spectrum(true);
-        self.run_spectrum(false);
+        // Zero-CPU idle spectrum fast path: skip two 4096-point FFTs completely
+        // when both Pre and Post are pure digital silence (<= -95 dBFS)!
+        let is_digital_silence = pre_stats.0 <= -95.0 && post_stats.0 <= -95.0;
+        let mut spectrum_updated = false;
+        if is_digital_silence {
+            if !self.idle_spectrum_settled {
+                let mut max_bin = -96.0_f32;
+                for v in self.pre_spec.iter_mut() {
+                    *v = SMOOTHING * *v + (1.0 - SMOOTHING) * (-96.0);
+                    if *v > max_bin {
+                        max_bin = *v;
+                    }
+                }
+                for v in self.post_spec.iter_mut() {
+                    *v = SMOOTHING * *v + (1.0 - SMOOTHING) * (-96.0);
+                    if *v > max_bin {
+                        max_bin = *v;
+                    }
+                }
+                if max_bin <= -95.5 {
+                    self.pre_spec.fill(-96.0);
+                    self.post_spec.fill(-96.0);
+                    self.idle_spectrum_settled = true;
+                }
+                spectrum_updated = true;
+            }
+        } else {
+            self.idle_spectrum_settled = false;
+            // spectra (AnalyserNode semantics: Blackman, unnormalized, dB, 0.72 smoothed)
+            self.run_spectrum(true);
+            self.run_spectrum(false);
+            spectrum_updated = true;
+        }
 
         let adaptive = &plane.adaptive;
         let set_f = |a: &std::sync::atomic::AtomicU32, v: f32| a.store(v.to_bits(), Ordering::Relaxed);
@@ -379,9 +411,9 @@ impl Analyzer {
             let lo = (((center * 0.85) / bin_hz) as usize).max(1);
             let hi = (((center * 1.15) / bin_hz) as usize).min(BIN_COUNT - 1);
             let mut peak_sib = -96.0f32;
-            for b in lo..=hi {
-                if self.pre_spec[b] > peak_sib {
-                    peak_sib = self.pre_spec[b];
+            for &val in &self.pre_spec[lo..=hi] {
+                if val > peak_sib {
+                    peak_sib = val;
                 }
             }
             let over = peak_sib - dsp.de_esser.threshold_db as f32;
@@ -541,8 +573,8 @@ impl Analyzer {
         } else {
             set_f(&adaptive.rumble_hz, 18.0);
             set_f(&adaptive.mud_cut_db, 0.0);
-            for idx in 0..4 {
-                set_f(&adaptive.notch_cut_db[idx], 0.0);
+            for notch in &adaptive.notch_cut_db {
+                set_f(notch, 0.0);
             }
         }
 
@@ -700,10 +732,13 @@ impl Analyzer {
             .last_telemetry
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = telemetry;
-        *self
-            .last_spectrum
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = (self.pre_spec.clone(), self.post_spec.clone());
+        if spectrum_updated {
+            *self
+                .last_spectrum
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                (self.pre_spec.clone(), self.post_spec.clone());
+        }
     }
 
     /// Compute one spectrum into pre_spec/post_spec reusing pre-allocated FFT buffers (zero alloc!).

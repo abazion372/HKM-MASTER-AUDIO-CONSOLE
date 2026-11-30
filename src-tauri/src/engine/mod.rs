@@ -33,8 +33,8 @@ use control::ControlPlane;
 use params::{CallbackStats, EngineConfig, EngineStatus, RailMeter};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Fast meter snapshot (mirrors FastMeterSnapshot + rail telemetry for the UI).
@@ -78,7 +78,7 @@ struct RunningEngine {
     sinks: Vec<io::SinkHandle>,
     stream_sink: Option<io::SinkHandle>,
     analyzer: Arc<Mutex<Analyzer>>,
-    watchdog_stop: Arc<AtomicBool>,
+    watchdog_stop: Arc<(Mutex<bool>, Condvar)>,
     watchdog_join: Option<std::thread::JoinHandle<()>>,
     capture_sig: String,
     route_sig: String,
@@ -86,7 +86,11 @@ struct RunningEngine {
 
 impl RunningEngine {
     fn shutdown(&mut self) {
-        self.watchdog_stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.watchdog_stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+        }
+        cvar.notify_all();
         self.primary.stop();
         for feed in self.feeds.iter_mut() {
             feed.stop();
@@ -191,7 +195,7 @@ impl NativeEngine {
     ) -> Result<(RunningEngine, Option<String>), String> {
         // Attempt 1: requested hardware patch
         match self.build_streams(cfg) {
-            Ok(running) => return Ok((running, None)),
+            Ok(running) => Ok((running, None)),
             Err(first_err) => {
                 eprintln!("[hkm-audio] stream open attempt 1 failed: {first_err}; retrying in 160ms...");
                 std::thread::sleep(Duration::from_millis(160));
@@ -445,7 +449,8 @@ impl NativeEngine {
 
         // ---- capture feeds ----
         // (binding, endpoint_id, loopback, process_loopback, target_pid)
-        let mut wanted: Vec<(String, Option<String>, bool, bool, Option<u32>)> = Vec::new();
+        type CaptureSpec = (String, Option<String>, bool, bool, Option<u32>);
+        let mut wanted: Vec<CaptureSpec> = Vec::new();
         for ch in cfg.channels.iter() {
             let bind = match ch.hardware_input_id.as_deref() {
                 Some(b) if !b.trim().is_empty() => b.trim(),
@@ -601,7 +606,7 @@ impl NativeEngine {
             stream_worker,
             config_generation,
         )
-        .map_err(|err| {
+        .inspect_err(|_| {
             for f in feeds.iter_mut() {
                 f.stop();
             }
@@ -611,7 +616,6 @@ impl NativeEngine {
             if let Some(ss) = stream_sink.as_mut() {
                 ss.stop();
             }
-            err
         })?;
 
         if !capture_warnings.is_empty() {
@@ -621,12 +625,12 @@ impl NativeEngine {
             self.plane.set_status(|st| st.last_error = None);
         }
 
-        // ---- per-session analyzer + watchdog (cleanly stopped & joined on shutdown!) ----
+        // ---- per-session analyzer + watchdog (Condvar sleep: 5 wakeups/s, <1 ms shutdown!) ----
         let fs = primary.info.sample_rate;
         let analyzer = Arc::new(Mutex::new(Analyzer::new(fs)));
         let watchdog_analyzer = analyzer.clone();
         let watchdog_plane = self.plane.clone();
-        let watchdog_stop = Arc::new(AtomicBool::new(false));
+        let watchdog_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let watchdog_stop2 = watchdog_stop.clone();
         let mut pre_cons = pre_cons;
         let mut post_cons = post_cons;
@@ -638,14 +642,17 @@ impl NativeEngine {
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    while !watchdog_stop2.load(Ordering::Relaxed) {
-                        // Sleep in 25 ms slices so shutdown joins in <= 25 ms instead of 200 ms!
-                        for _ in 0..8 {
-                            if watchdog_stop2.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(25));
+                    let (lock, cvar) = &*watchdog_stop2;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*guard {
+                        let (g, _) = cvar
+                            .wait_timeout(guard, Duration::from_millis(200))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                        if *guard {
+                            return;
                         }
+                        drop(guard);
                         analyzer::drain_ring(&mut pre_cons, &mut pre_buf, control::ANALYSIS_FRAMES);
                         analyzer::drain_ring_with_stereo(
                             &mut post_cons,
@@ -665,11 +672,11 @@ impl NativeEngine {
                             })
                             .and_then(|c| c.hardware_input_id.clone());
                         let live_fs = dsp::nominal_fs() as u32;
-                        let mut guard = watchdog_analyzer
+                        let mut an = watchdog_analyzer
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        guard.feed_post_stereo(&post_stereo_fresh, live_fs);
-                        guard.tick(
+                        an.feed_post_stereo(&post_stereo_fresh, live_fs);
+                        an.tick(
                             &watchdog_plane,
                             &cfg,
                             live_fs,
@@ -677,6 +684,7 @@ impl NativeEngine {
                             &post_buf,
                             label.as_deref(),
                         );
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
                 }));
             })
