@@ -1,11 +1,11 @@
 //! Capability-driven audio backend abstraction and honest platform matrix.
 //!
 //! The HKM engine separates the real-time DSP graph ([`super::graph::EngineGraph`])
-//! from the OS audio I/O driver behind [`AudioBackend`]. Today, Windows WASAPI
-//! (Shared + Exclusive + Per-App / Process-Exclusion Loopback) is the shipping
-//! production backend; ASIO, CoreAudio, and PipeWire are explicitly modeled in
-//! [`capability_matrix`] as unimplemented roadmap backends rather than stubbed
-//! as working.
+//! from the OS audio I/O driver behind [`AudioBackend`]. Windows WASAPI
+//! (Shared + Exclusive + Per-App / Process-Exclusion Loopback) and Pure-Rust
+//! Win64 Steinberg ASIO ([`super::asio`]) are both shipping production backends;
+//! CoreAudio and PipeWire are explicitly modeled in [`capability_matrix`] as
+//! unimplemented roadmap backends rather than stubbed as working.
 
 use super::control::{MAX_RAILS, MAX_STRIPS};
 use super::params::EngineDeviceInfo;
@@ -112,25 +112,49 @@ impl AudioBackend for WasapiBackend {
     }
 }
 
+/// Pure-Rust Win64 Steinberg ASIO backend (`HKLM\SOFTWARE\ASIO` + 24-slot IASIO COM host).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsioBackend;
+
+impl AudioBackend for AsioBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Asio
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        let supported = cfg!(all(windows, target_arch = "x86_64"));
+        BackendCapabilities {
+            kind: BackendKind::Asio,
+            display_name: "Steinberg ASIO (Pure-Rust Win64 COM Host + WASAPI Failover)",
+            supported,
+            exclusive_mode: supported,
+            shared_mode: false,
+            process_loopback: false,
+            device_hotplug_recovery: supported,
+            callback_driven: supported,
+            max_input_channels: MAX_STRIPS as u32,
+            max_output_channels: MAX_RAILS as u32,
+            supported_sample_rates: &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000],
+            notes: if supported {
+                "Production backend: pure-Rust Win64 IASIO COM vtable host with wait-free \
+                 atomic bufferSwitch callback, 16/24/32-int & 32/64-float sample formats, \
+                 and automatic self-healing failover to Windows WASAPI."
+            } else {
+                "Requires Windows x86_64 target."
+            },
+        }
+    }
+
+    fn enumerate_devices(&self) -> Vec<EngineDeviceInfo> {
+        super::asio::list_asio_devices()
+    }
+}
+
 /// Returns the honest, compile-time-verified capability matrix for all target backends.
 pub fn capability_matrix() -> Vec<BackendCapabilities> {
     vec![
         WasapiBackend.capabilities(),
-        BackendCapabilities {
-            kind: BackendKind::Asio,
-            display_name: "Steinberg ASIO",
-            supported: false,
-            exclusive_mode: true,
-            shared_mode: false,
-            process_loopback: false,
-            device_hotplug_recovery: false,
-            callback_driven: true,
-            max_input_channels: MAX_STRIPS as u32,
-            max_output_channels: MAX_RAILS as u32,
-            supported_sample_rates: &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000],
-            notes: "Planned (not yet implemented): requires Steinberg ASIO SDK licensing and \
-                    dedicated ASIO COM driver wrapper for sub-3ms multi-channel hardware interfaces.",
-        },
+        AsioBackend.capabilities(),
         BackendCapabilities {
             kind: BackendKind::CoreAudio,
             display_name: "macOS CoreAudio (AUHAL)",

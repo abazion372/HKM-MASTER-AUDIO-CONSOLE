@@ -14,6 +14,7 @@
 //! - Every Mutex lock is poison-safe (`unwrap_or_else(|e| e.into_inner())`).
 
 pub mod analyzer;
+pub mod asio;
 pub mod backend;
 pub mod clarity;
 pub mod control;
@@ -244,6 +245,30 @@ impl NativeEngine {
                     }
                 }
 
+                // Attempt 5 (Alternate Render Failover): if the OS default speaker itself is
+                // locked in WASAPI Exclusive mode by another application (0x8889000A), try
+                // any other available WASAPI render endpoint in Shared mode!
+                for dev in io::enumerate_devices()
+                    .into_iter()
+                    .filter(|d| d.direction == "render" && !d.id.starts_with(asio::ASIO_ENDPOINT_PREFIX))
+                {
+                    let mut alt = cfg.clone();
+                    alt.monitor.output_endpoint_id = Some(dev.id.clone());
+                    alt.monitor.raw_output.enabled = false;
+                    alt.monitor.raw_output.endpoint_id = None;
+                    alt.monitor.raw_output.exclusive = false;
+                    if let Ok(running) = self.build_streams(&alt) {
+                        self.plane.store_config(alt);
+                        self.plane.recovery_count.fetch_add(1, Ordering::Relaxed);
+                        let note = format!(
+                            "Primary output busy ({first_err}); failed over to '{}'.",
+                            dev.label
+                        );
+                        eprintln!("[hkm-audio] {note}");
+                        return Ok((running, Some(note)));
+                    }
+                }
+
                 Err(first_err)
             }
         }
@@ -461,6 +486,10 @@ impl NativeEngine {
             } else if let Some(pid_str) = bind.strip_prefix(io::APP_LOOPBACK_PREFIX) {
                 let pid = pid_str.parse::<u32>().ok().filter(|&p| p > 0);
                 wanted.push((bind.to_string(), None, false, true, pid));
+            } else if bind.starts_with(asio::ASIO_ENDPOINT_PREFIX) {
+                // ASIO hardware input channels are sampled directly inside the ASIO
+                // bufferSwitch callback on the single hardware clock (no WASAPI capture thread).
+                continue;
             } else if bind == "default" || bind == "communications" {
                 wanted.push((bind.to_string(), None, false, false, None));
             } else if let Some(dev) = devices.iter().find(|d| d.id == bind) {

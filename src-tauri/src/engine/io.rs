@@ -92,6 +92,7 @@ fn enumerate_devices_mta_inner() -> Vec<EngineDeviceInfo> {
             });
         }
     }
+    out.extend(super::asio::list_asio_devices());
     out
 }
 
@@ -207,8 +208,8 @@ pub struct PrimaryInfo {
 
 pub struct PrimaryHandle {
     pub info: PrimaryInfo,
-    stop: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PrimaryHandle {
@@ -1272,6 +1273,20 @@ pub fn start_primary(
     mut stream_sink: Option<SinkWorker>,
     config_generation: Arc<AtomicU64>,
 ) -> Result<PrimaryHandle, String> {
+    if let Some(clsid) = super::asio::asio_clsid_from_endpoint(endpoint_id.as_deref()) {
+        return super::asio::start_asio_primary(
+            clsid.to_string(),
+            endpoint_id.clone().unwrap_or_default(),
+            channels_hint,
+            endpoint_labels,
+            plane,
+            graph,
+            feeds,
+            sinks,
+            stream_sink,
+            config_generation,
+        );
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<PrimaryInfo, String>>(1);

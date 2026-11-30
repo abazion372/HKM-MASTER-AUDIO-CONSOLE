@@ -5,7 +5,8 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use super::analyzer::Analyzer;
-use super::backend::{capability_matrix, AudioBackend, BackendKind, WasapiBackend};
+use super::asio::{asio_clsid_from_endpoint, list_asio_devices};
+use super::backend::{capability_matrix, AsioBackend, AudioBackend, BackendKind, WasapiBackend};
 use super::control::{ControlPlane, MAX_RAILS, MAX_STRIPS};
 use super::dsp::*;
 use super::graph::{
@@ -1259,13 +1260,24 @@ fn conformance_gate5_64in_32out_variable_blocks_faults_and_validator() {
     assert_eq!(MAX_STRIPS, 64, "Spec requires >= 64 logical input channels");
     assert_eq!(MAX_RAILS, 32, "Spec requires >= 32 output rails");
 
-    // 1. Honest backend capability matrix
+    // 1. Honest backend capability matrix (WASAPI + Pure-Rust Win64 ASIO supported!)
     let matrix = capability_matrix();
     let wasapi = matrix.iter().find(|b| b.kind == BackendKind::Wasapi).unwrap();
     assert_eq!(wasapi.supported, cfg!(windows));
     assert_eq!(wasapi.max_input_channels, 64);
     assert_eq!(wasapi.max_output_channels, 32);
-    for unimpl in [BackendKind::Asio, BackendKind::CoreAudio, BackendKind::PipeWire] {
+    let asio = matrix.iter().find(|b| b.kind == BackendKind::Asio).unwrap();
+    assert_eq!(asio.supported, cfg!(all(windows, target_arch = "x86_64")));
+    assert_eq!(asio.max_input_channels, 64);
+    assert_eq!(asio.max_output_channels, 32);
+    assert_eq!(AsioBackend.kind(), BackendKind::Asio);
+    assert_eq!(
+        asio_clsid_from_endpoint(Some("asio:{12345678-1234-1234-1234-1234567890AB}")),
+        Some("{12345678-1234-1234-1234-1234567890AB}")
+    );
+    assert_eq!(asio_clsid_from_endpoint(Some("default")), None);
+    let _ = list_asio_devices();
+    for unimpl in [BackendKind::CoreAudio, BackendKind::PipeWire] {
         let b = matrix.iter().find(|x| x.kind == unimpl).unwrap();
         assert!(!b.supported, "Unimplemented backend {unimpl:?} must honestly report supported=false");
     }
@@ -1607,7 +1619,7 @@ fn stability_live_rapid_output_swaps_and_invalid_endpoint_self_heal() {
     let devices = super::io::enumerate_devices();
     let render_eps: Vec<String> = devices
         .iter()
-        .filter(|d| d.direction == "render")
+        .filter(|d| d.direction == "render" && !d.id.starts_with(super::asio::ASIO_ENDPOINT_PREFIX))
         .map(|d| d.id.clone())
         .collect();
     if render_eps.is_empty() {
@@ -1637,7 +1649,16 @@ fn stability_live_rapid_output_swaps_and_invalid_endpoint_self_heal() {
         ..Default::default()
     };
 
-    let st0 = engine.start(cfg.clone()).expect("Engine start on default render must succeed");
+    let st0 = match engine.start(cfg.clone()) {
+        Ok(s) => s,
+        Err(e) if e.contains("0x8889000A") => {
+            println!(
+                "[SKIP hardware swap test] All system render endpoints are currently locked in WASAPI Exclusive mode (0x8889000A) by an active process."
+            );
+            return;
+        }
+        Err(e) => panic!("Engine start on default render must succeed: {e:?}"),
+    };
     assert!(st0.running);
 
     // Concurrent UI polling thread to prove zero deadlocks while swapping outputs!
@@ -1674,6 +1695,16 @@ fn stability_live_rapid_output_swaps_and_invalid_endpoint_self_heal() {
     assert!(
         st_raw_bad.running,
         "Exclusive bogus swap killed the engine instead of self-healing!"
+    );
+
+    // Swap 2b: Unplugged / invalid ASIO endpoint -> MUST self-heal to WASAPI Default!
+    cfg.monitor.raw_output = RawOutputConfig::default();
+    cfg.monitor.output_endpoint_id =
+        Some("asio:{00000000-0000-0000-0000-000000000000}".into());
+    let st_asio_bad = engine.apply_config(cfg.clone());
+    assert!(
+        st_asio_bad.running,
+        "Unplugged ASIO swap killed the engine instead of self-healing to WASAPI!"
     );
 
     // Swap 3..N: Rapidly swap across EVERY real render endpoint present on this Windows PC!
