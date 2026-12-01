@@ -1709,9 +1709,11 @@ pub struct DelayLine {
 impl DelayLine {
     pub fn new(fs: f32, max_sec: f32) -> Self {
         let sr = fs.max(8000.0);
-        let n = (max_sec * sr).ceil() as usize + 8;
+        // Zero-RAM idle footprint: keep a 16-sample stub (128 B) while delay == 0 ms,
+        // allocating the full ring buffer lazily the first time a non-zero delay is set.
+        // Saves ~24.6 MB @ 48 kHz (~98 MB @ 192 kHz) across 32 pre-allocated output rails!
         DelayLine {
-            buffer: vec![(0.0, 0.0); n.max(16)],
+            buffer: vec![(0.0, 0.0); 16],
             write: 0,
             max_sec: max_sec.max(0.001),
             fs: sr,
@@ -1729,6 +1731,16 @@ impl DelayLine {
         } else {
             0.0
         };
+        if s > 1e-6 {
+            let live_fs = nominal_fs().max(8000.0);
+            self.fs = live_fs;
+            let needed = (self.max_sec * live_fs).ceil() as usize + 8;
+            if self.buffer.len() < needed {
+                self.buffer.resize(needed, (0.0, 0.0));
+                self.buffer.fill((0.0, 0.0));
+                self.write = 0;
+            }
+        }
         self.target_delay_sec = s;
     }
 
@@ -1786,11 +1798,13 @@ impl DelayLine {
         let live_fs = nominal_fs();
         if (self.fs - live_fs).abs() > 0.5 {
             self.fs = live_fs;
-            let needed = (self.max_sec * live_fs).ceil() as usize + 8;
-            if needed > self.buffer.len() {
-                self.buffer.resize(needed, (0.0, 0.0));
-                self.buffer.fill((0.0, 0.0));
-                self.write = 0;
+            if self.buffer.len() > 16 || self.target_delay_sec > 1e-6 || self.cur_delay_sec > 1e-6 {
+                let needed = (self.max_sec * live_fs).ceil() as usize + 8;
+                if needed > self.buffer.len() {
+                    self.buffer.resize(needed, (0.0, 0.0));
+                    self.buffer.fill((0.0, 0.0));
+                    self.write = 0;
+                }
             }
         }
 

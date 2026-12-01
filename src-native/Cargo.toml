@@ -1,0 +1,63 @@
+[package]
+name = "hkm-console-v2"
+version = "2.0.0"
+description = "HKM Audio System v2.0 — Ultra-Lean Pure Native Rust GPU Pro-Audio Console"
+authors = ["HKM Audio Systems"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+
+[[bin]]
+name = "hkm-console-v2"
+path = "src/main.rs"
+
+[dependencies]
+# Ultra-lean GPU-accelerated pure-Rust UI (Zero WebView2, Zero HTTP Server, Zero JS)
+eframe = { version = "0.31", default-features = false, features = [
+  "default_fonts",
+  "glow",
+  "persistence",
+  "wayland",
+  "x11",
+] }
+egui = "0.31"
+
+# Shared HKM 64-bit native DSP engine dependencies (exact match with core engine)
+arc-swap = "1"
+rtrb = "0.4"
+rubato = "0.16"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+wasapi = "0.28"
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_Multimedia",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Power",
+  "Win32_System_Threading",
+  "Win32_System_SystemInformation",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+panic = "abort"
+strip = true

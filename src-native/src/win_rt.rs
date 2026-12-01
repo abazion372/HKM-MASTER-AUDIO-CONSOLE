@@ -1,0 +1,362 @@
+//! Pure-Win32 real-time audio process hardening & source isolation for v2.0.
+//!
+//! Zero Tauri / Zero WebView2 dependencies:
+//! - Disables Windows 11 EcoQoS (`ProcessPowerThrottling`) while audio is active
+//! - Elevates process priority to `HIGH_PRIORITY_CLASS` (restored cleanly on stop)
+//! - Locks `timeBeginPeriod(1)` ONLY while audio is running (released on stop for zero idle heat!)
+//! - Provides Windows Audio Session source isolation for clean Desktop Audio processing
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+static HIGH_RES_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Hardens or restores the Windows process scheduling priority, EcoQoS power
+/// throttling state, system awake state, and 1 ms kernel timer resolution.
+pub fn set_realtime_audio_hardening(active: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+            NORMAL_PRIORITY_CLASS,
+        };
+
+        const PROCESS_POWER_THROTTLING: u32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+        const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+            fn timeEndPeriod(u_period: u32) -> u32;
+        }
+
+        extern "system" {
+            fn SetProcessInformation(
+                h_process: isize,
+                process_information_class: u32,
+                process_information: *const core::ffi::c_void,
+                process_information_size: u32,
+            ) -> i32;
+        }
+
+        unsafe {
+            let flags = if active {
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            } else {
+                ES_CONTINUOUS
+            };
+            let _ = SetThreadExecutionState(flags);
+
+            let proc = GetCurrentProcess();
+            let mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+            let throttle = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: if active { mask } else { 0 },
+                state_mask: 0,
+            };
+            let _ = SetProcessInformation(
+                proc.0 as isize,
+                PROCESS_POWER_THROTTLING,
+                (&throttle as *const ProcessPowerThrottlingState).cast(),
+                core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            );
+
+            if active {
+                if SetPriorityClass(proc, HIGH_PRIORITY_CLASS).is_err() {
+                    let _ = SetPriorityClass(proc, ABOVE_NORMAL_PRIORITY_CLASS);
+                }
+                if !HIGH_RES_TIMER_ACTIVE.swap(true, Ordering::AcqRel) {
+                    let _ = timeBeginPeriod(1);
+                }
+            } else {
+                let _ = SetPriorityClass(proc, NORMAL_PRIORITY_CLASS);
+                if HIGH_RES_TIMER_ACTIVE.swap(false, Ordering::AcqRel) {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = active;
+    }
+}
+
+/// Read current process working-set RAM in megabytes (zero external crates!).
+pub fn current_process_ram_mb() -> f32 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+
+        #[link(name = "psapi")]
+        extern "system" {
+            fn GetProcessMemoryInfo(
+                process: isize,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        unsafe {
+            let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
+            pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+            let proc = GetCurrentProcess();
+            if GetProcessMemoryInfo(proc.0 as isize, &mut pmc, pmc.cb) != 0 {
+                return pmc.working_set_size as f32 / (1024.0 * 1024.0);
+            }
+        }
+        0.0
+    }
+    #[cfg(not(windows))]
+    {
+        0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Source Isolation (mutes other app sessions so ProcessLoopback has
+// zero double-audio comb filtering, then restores them cleanly on stop!)
+// ---------------------------------------------------------------------------
+
+struct IsolationWatcher {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    join: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+pub struct SourceIsolation {
+    enabled: AtomicBool,
+    muted_pids: Mutex<HashSet<u32>>,
+    watcher: Mutex<Option<IsolationWatcher>>,
+}
+
+static ISOLATION: OnceLock<SourceIsolation> = OnceLock::new();
+
+pub fn isolation() -> &'static SourceIsolation {
+    ISOLATION.get_or_init(SourceIsolation::default)
+}
+
+impl SourceIsolation {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(&self, enable: bool) -> u32 {
+        if enable {
+            let count = isolate_other_sessions(self);
+            self.enabled.store(true, Ordering::Relaxed);
+            self.spawn_watcher();
+            count
+        } else {
+            self.enabled.store(false, Ordering::Relaxed);
+            self.stop_watcher();
+            restore_isolated_sessions(self)
+        }
+    }
+
+    fn spawn_watcher(&self) {
+        if let Ok(mut slot) = self.watcher.lock() {
+            if slot.is_some() {
+                return;
+            }
+            let stop = Arc::new((Mutex::new(false), Condvar::new()));
+            let stop2 = stop.clone();
+            let join = std::thread::Builder::new()
+                .name("hkm-v2-isolation".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*stop2;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*g {
+                        let (ng, _) = cvar
+                            .wait_timeout(g, Duration::from_millis(750))
+                            .unwrap_or_else(|e| e.into_inner());
+                        g = ng;
+                        if *g {
+                            break;
+                        }
+                        drop(g);
+                        let iso = isolation();
+                        if iso.is_enabled() {
+                            let _ = isolate_other_sessions(iso);
+                        }
+                        g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    }
+                })
+                .ok();
+            *slot = Some(IsolationWatcher { stop, join });
+        }
+    }
+
+    fn stop_watcher(&self) {
+        if let Ok(mut slot) = self.watcher.lock() {
+            if let Some(mut w) = slot.take() {
+                let (lock, cvar) = &*w.stop;
+                if let Ok(mut stopped) = lock.lock() {
+                    *stopped = true;
+                }
+                cvar.notify_all();
+                if let Some(j) = w.join.take() {
+                    let _ = j.join();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn isolate_other_sessions(iso: &SourceIsolation) -> u32 {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+        ISimpleAudioVolume, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    let mut muted_count = 0u32;
+    let self_pid = std::process::id();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return 0;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return 0;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+            return 0;
+        };
+        let Ok(list) = mgr.GetSessionEnumerator() else {
+            return 0;
+        };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            if ctrl2.IsSystemSoundsSession().is_ok() {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
+                continue;
+            };
+            let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            if !already_muted && vol.SetMute(true, std::ptr::null()).is_ok() {
+                if let Ok(mut set) = iso.muted_pids.lock() {
+                    set.insert(pid);
+                }
+                muted_count += 1;
+            }
+        }
+    }
+    muted_count
+}
+
+#[cfg(windows)]
+fn restore_isolated_sessions(iso: &SourceIsolation) -> u32 {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+        ISimpleAudioVolume, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    let targets: HashSet<u32> = iso
+        .muted_pids
+        .lock()
+        .map(|mut s| std::mem::take(&mut *s))
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let mut restored = 0u32;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return 0;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return 0;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+            return 0;
+        };
+        let Ok(list) = mgr.GetSessionEnumerator() else {
+            return 0;
+        };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if !targets.contains(&pid) {
+                continue;
+            }
+            let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
+                continue;
+            };
+            if vol.SetMute(false, std::ptr::null()).is_ok() {
+                restored += 1;
+            }
+        }
+    }
+    restored
+}
+
+#[cfg(not(windows))]
+fn isolate_other_sessions(_iso: &SourceIsolation) -> u32 {
+    0
+}
+
+#[cfg(not(windows))]
+fn restore_isolated_sessions(_iso: &SourceIsolation) -> u32 {
+    0
+}
