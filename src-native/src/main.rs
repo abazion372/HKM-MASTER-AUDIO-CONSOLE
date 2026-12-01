@@ -1,9 +1,9 @@
 //! HKM Audio System v2.0 — Ultra-Lean Pure Native Rust GPU Pro-Audio Console.
 //!
-//! Zero WebView2 · Zero HTTP Server · Zero Node/Bun · Single Self-Contained `.exe`.
-//! Directly embeds our 64-bit native Rust DSP engine (`WASAPI + Steinberg ASIO +
-//! Clarity Kitchen + 20-Band PEQ + 31-Band GEQ + LR24 Crossover + 12-Pedal FX +
-//! 0–2,000 ms Alignment Delay + 4× Oversampled True-Peak Limiter`).
+//! Broadcast Obsidian + Electric Violet + Neon Cyan + Vivid Emerald UI built directly
+//! on top of our 64-bit native Rust DSP engine (`WASAPI + Steinberg ASIO + Clarity Kitchen
+//! + 20-Band PEQ + 31-Band GEQ + LR24 Crossover + 12-Pedal FX + 0–2,000 ms Alignment Delay
+//! + 4× Oversampled True-Peak Limiter`). Zero WebView2, Zero HTTP Server, Single `.exe`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -11,32 +11,37 @@
 pub mod engine;
 
 mod state;
+mod ui_home;
 mod ui_stages;
 mod widgets;
 mod win_rt;
 
-use egui::Color32;
+use egui::{Align, Layout, RichText, Stroke};
 use engine::analyzer::SignalTelemetry;
 use engine::io::enumerate_devices;
 use engine::params::{CallbackStats, EngineDeviceInfo};
 use engine::{FastMeters, NativeEngine};
-use state::{ConsoleStage, ConsoleState};
+use state::{ConsoleState, ConsoleTab};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use ui_home::render_home_overview;
 use ui_stages::{
     render_stage_amp, render_stage_crossover, render_stage_dsp, render_stage_eq,
-    render_stage_mixing, render_stage_speakers, SpectrumData, UiSelection,
+    render_stage_mixing, render_stage_speakers, render_tab_inputs, render_tab_speakers,
+    SpectrumData, UiSelection,
 };
 use widgets::*;
 
 struct HkmNativeConsoleApp {
     engine: Arc<NativeEngine>,
     state: ConsoleState,
-    stage: ConsoleStage,
+    tab: ConsoleTab,
     sel: UiSelection,
     devices: Vec<EngineDeviceInfo>,
     running: bool,
-    status_note: Option<String>,
+    render_mode: String,
+    sample_rate: u32,
+    status_toast: Option<(String, Instant)>,
     last_error: Option<String>,
     // Cached telemetry (refreshed adaptively for zero idle heat!)
     meters: FastMeters,
@@ -60,11 +65,13 @@ impl HkmNativeConsoleApp {
         HkmNativeConsoleApp {
             engine,
             state,
-            stage: ConsoleStage::MixingInputs,
+            tab: ConsoleTab::Home,
             sel: UiSelection::default(),
             devices,
             running: false,
-            status_note: Some("Ready — Pure Native Rust GPU Console v2.0".into()),
+            render_mode: "wasapi".into(),
+            sample_rate: 48_000,
+            status_toast: None,
             last_error: None,
             meters: FastMeters::default(),
             telemetry: SignalTelemetry::default(),
@@ -76,6 +83,10 @@ impl HkmNativeConsoleApp {
             config_dirty: false,
             last_apply_at: Instant::now(),
         }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.status_toast = Some((msg.into(), Instant::now()));
     }
 
     fn toggle_engine(&mut self) {
@@ -96,13 +107,16 @@ impl HkmNativeConsoleApp {
         match self.engine.start(cfg) {
             Ok(status) => {
                 self.running = status.running;
-                self.status_note = Some(format!(
-                    "LIVE · {} · {} ch · {} Hz",
-                    status.render_mode.as_deref().unwrap_or("shared").to_uppercase(),
-                    status.render_channels,
-                    status.sample_rate
-                ));
+                self.render_mode = status
+                    .render_mode
+                    .unwrap_or_else(|| "shared".to_string());
+                self.sample_rate = status.sample_rate.max(44_100);
                 self.last_error = status.last_error;
+                self.set_toast(format!(
+                    "Audio ONLINE ({} · {} kHz)",
+                    self.render_mode.to_uppercase(),
+                    self.sample_rate / 1000
+                ));
             }
             Err(err) => {
                 self.running = false;
@@ -118,7 +132,7 @@ impl HkmNativeConsoleApp {
         self.running = false;
         let _ = win_rt::isolation().set_enabled(false);
         win_rt::set_realtime_audio_hardening(false);
-        self.status_note = Some("Stopped — Zero-Heat Idle Standby".into());
+        self.set_toast("Audio Standby (Zero-Heat Idle)");
     }
 
     fn push_config_now(&mut self) {
@@ -135,12 +149,10 @@ impl HkmNativeConsoleApp {
             let cfg = self.state.to_engine_config();
             let status = self.engine.apply_config(cfg);
             self.running = status.running;
-            self.status_note = Some(format!(
-                "LIVE · {} · {} ch · {} Hz",
-                status.render_mode.as_deref().unwrap_or("shared").to_uppercase(),
-                status.render_channels,
-                status.sample_rate
-            ));
+            self.render_mode = status
+                .render_mode
+                .unwrap_or_else(|| "shared".to_string());
+            self.sample_rate = status.sample_rate.max(44_100);
             self.last_error = status.last_error;
         }
     }
@@ -152,8 +164,8 @@ impl HkmNativeConsoleApp {
                 self.last_telemetry_at = Instant::now();
                 self.telemetry = self.engine.telemetry();
                 if matches!(
-                    self.stage,
-                    ConsoleStage::DspProcessing | ConsoleStage::Equalization | ConsoleStage::Crossover
+                    self.tab,
+                    ConsoleTab::Dsp | ConsoleTab::OutputEq | ConsoleTab::Crossover
                 ) {
                     let (frequencies, _pre_db, post_db) = self.engine.spectrum();
                     self.spectrum = SpectrumData {
@@ -170,6 +182,11 @@ impl HkmNativeConsoleApp {
             self.last_ram_at = Instant::now();
             self.ram_mb = win_rt::current_process_ram_mb();
         }
+        if let Some((_, ts)) = &self.status_toast {
+            if ts.elapsed() > Duration::from_secs(4) {
+                self.status_toast = None;
+            }
+        }
     }
 }
 
@@ -184,62 +201,83 @@ impl eframe::App for HkmNativeConsoleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
 
-        // Coalesce rapid knob drags at 60 Hz direct in-process swap (zero IPC!)
         if self.config_dirty && self.last_apply_at.elapsed() >= Duration::from_millis(16) {
             self.push_config_now();
         }
 
-        // Only poll meters/FFT when window is NOT minimized (0% UI CPU when hidden!)
         if !minimized {
             self.poll_live_telemetry();
         }
 
-        // Top Hardware Transport & Status Bar
-        egui::TopBottomPanel::top("hkm_top_bar")
-            .exact_height(46.0)
+        // -------------------------------------------------------------------
+        // TOP BROADCAST HEADER BAR (Exact mockup layout!)
+        // -------------------------------------------------------------------
+        egui::TopBottomPanel::top("hkm_broadcast_header")
+            .exact_height(50.0)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(9, 15, 28))
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
+                    .fill(BG_HEADER)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+
+                    // Brand Waveform + AUDIO SYSTEM
+                    paint_brand_waveform(ui);
                     ui.label(
-                        egui::RichText::new("HKM AUDIO SYSTEM")
-                            .monospace()
-                            .size(13.0)
+                        RichText::new("AUDIO SYSTEM")
+                            .size(14.5)
                             .strong()
-                            .color(ACCENT_CYAN),
-                    );
-                    ui.label(
-                        egui::RichText::new("v2.0 NATIVE 64-BIT")
-                            .monospace()
-                            .size(9.5)
-                            .strong()
-                            .color(ACCENT_EMERALD),
+                            .color(TEXT_PRIMARY),
                     );
                     ui.separator();
 
-                    // START / STOP AUDIO
-                    if console_button(
-                        ui,
-                        if self.running { "■ STOP AUDIO" } else { "▶ START AUDIO" },
-                        self.running,
-                        if self.running { ACCENT_ROSE } else { ACCENT_EMERALD },
-                        false,
-                    )
-                    .clicked()
-                    {
+                    // Main PA · Live Source Mode Selector
+                    let mode_label = match self.state.source_mode.as_str() {
+                        "live-mic" => "Main PA · Live Mic",
+                        "pink-noise" => "Main PA · Pink Test",
+                        _ => "Main PA · Live",
+                    };
+                    egui::ComboBox::from_id_salt("header_mode_combo")
+                        .selected_text(RichText::new(mode_label).size(12.0).color(TEXT_PRIMARY))
+                        .width(138.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_value(&mut self.state.source_mode, "desktop-audio".to_string(), "Main PA · Live (PC Audio)").changed() {
+                                self.config_dirty = true;
+                            }
+                            if ui.selectable_value(&mut self.state.source_mode, "live-mic".to_string(), "Main PA · Live Mic / Board").changed() {
+                                self.config_dirty = true;
+                            }
+                            if ui.selectable_value(&mut self.state.source_mode, "pink-noise".to_string(), "Main PA · Pink Noise Test").changed() {
+                                self.config_dirty = true;
+                            }
+                        });
+
+                    ui.separator();
+
+                    // Status Pills: ● ONLINE (click to Start/Stop) | ● 48 kHz | ● DSP SYNCED (click to Bypass)
+                    let online_col = if self.running { ACCENT_EMERALD } else { ACCENT_AMBER };
+                    let online_lbl = if self.running { "●  ONLINE" } else { "○  START AUDIO" };
+                    if console_button(ui, online_lbl, self.running, online_col, false).clicked() {
                         self.toggle_engine();
                     }
 
-                    // DSP BYPASS
+                    ui.label(
+                        RichText::new(format!("●  {} kHz", self.sample_rate / 1000))
+                            .size(11.5)
+                            .strong()
+                            .color(if self.running { ACCENT_EMERALD } else { TEXT_MUTED }),
+                    );
+
+                    let dsp_active = !self.state.dsp_bypassed;
+                    let dsp_lbl = if dsp_active { "●  DSP SYNCED" } else { "○  DSP BYPASS" };
                     if console_button(
                         ui,
-                        if self.state.dsp_bypassed { "BYPASSED" } else { "DSP ACTIVE" },
-                        self.state.dsp_bypassed,
-                        if self.state.dsp_bypassed { ACCENT_AMBER } else { ACCENT_EMERALD },
+                        dsp_lbl,
+                        dsp_active,
+                        if dsp_active { ACCENT_EMERALD } else { ACCENT_AMBER },
                         self.sel.locked,
                     )
                     .clicked()
@@ -248,92 +286,86 @@ impl eframe::App for HkmNativeConsoleApp {
                         self.config_dirty = true;
                     }
 
-                    ui.separator();
+                    // Right side: Save | Recall | Master Output Bar + dB
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
 
-                    // Quick Source Mode Switcher
-                    for (mode, lbl) in [
-                        ("desktop-audio", "PC AUDIO"),
-                        ("live-mic", "MIC / BOARD"),
-                        ("pink-noise", "PINK"),
-                    ] {
-                        if console_button(
-                            ui,
-                            lbl,
-                            self.state.source_mode == mode,
-                            ACCENT_CYAN,
-                            self.sel.locked,
-                        )
-                        .clicked()
-                        {
-                            self.state.source_mode = mode.to_string();
-                            self.config_dirty = true;
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if console_button(
-                            ui,
-                            if self.sel.locked { "🔒 LOCKED" } else { "🔓 LOCK" },
-                            self.sel.locked,
-                            ACCENT_AMBER,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.sel.locked = !self.sel.locked;
-                        }
-
-                        ui.separator();
+                        let out_db = if self.running {
+                            self.meters.post_rms_db
+                        } else {
+                            self.state.master_output_gain_db as f32
+                        };
+                        let db_txt = if self.running && out_db <= -90.0 {
+                            "-inf dB".to_string()
+                        } else {
+                            format!("{:+.1} dB", out_db)
+                        };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "RAM {:.1} MB | DSP {:.1}%",
-                                self.ram_mb,
-                                if self.running { self.diag.cpu_load_pct } else { 0.0 }
-                            ))
-                            .monospace()
-                            .size(10.0)
-                            .color(ACCENT_SKY),
+                            RichText::new(db_txt)
+                                .monospace()
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
                         );
 
-                        if let Some(note) = &self.status_note {
-                            ui.separator();
+                        ui.vertical(|ui| {
+                            ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(note)
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(if self.running { ACCENT_EMERALD } else { TEXT_MUTED }),
+                                RichText::new("Master Output")
+                                    .size(9.5)
+                                    .color(TEXT_MUTED),
                             );
+                            horizontal_level_bar(
+                                ui,
+                                if self.running { self.meters.post_rms_db } else { -96.0 },
+                                88.0,
+                                6.0,
+                            );
+                        });
+
+                        ui.separator();
+
+                        if console_button(ui, "↺ Recall", false, ACCENT_VIOLET_BRIGHT, self.sel.locked).clicked() {
+                            self.state = ConsoleState::load_from_disk();
+                            self.config_dirty = true;
+                            self.set_toast("Session recalled from disk");
+                        }
+                        if console_button(ui, "Save", false, ACCENT_CYAN, false).clicked() {
+                            match self.state.save_to_disk() {
+                                Ok(()) => self.set_toast("Session saved"),
+                                Err(e) => self.last_error = Some(format!("Save failed: {e}")),
+                            }
                         }
                     });
                 });
             });
 
-        // Bottom 6-Stage Interlocking High-Contrast Chevron Pipeline Bar
-        egui::TopBottomPanel::bottom("hkm_pipeline_bar")
-            .exact_height(52.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(5, 9, 17))
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
-            )
+        // -------------------------------------------------------------------
+        // 9-TAB TOP NAVIGATION BAR (HOME · INPUTS · MIXER · DSP · OUTPUT EQ ·
+        // CROSSOVER · AMPLIFIERS · SPEAKERS · PATCHBAY)
+        // -------------------------------------------------------------------
+        egui::TopBottomPanel::top("hkm_nav_tabs")
+            .exact_height(38.0)
+            .frame(egui::Frame::new().fill(BG_TABBAR))
             .show(ctx, |ui| {
-                chevron_pipeline_bar(ui, &mut self.stage, self.running);
+                top_nav_tab_bar(ui, &mut self.tab);
             });
 
-        // Main Stage Workspace
+        // -------------------------------------------------------------------
+        // CENTRAL WORKSPACE
+        // -------------------------------------------------------------------
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(BG_CHASSIS)
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
                 if let Some(err) = self.last_error.clone() {
                     rack_card(ui, ACCENT_ROSE, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(format!("AUDIO NOTICE: {err}"))
+                                RichText::new(format!("AUDIO NOTICE: {err}"))
                                     .monospace()
                                     .size(10.5)
                                     .strong()
@@ -345,42 +377,83 @@ impl eframe::App for HkmNativeConsoleApp {
                         });
                     });
                     ui.add_space(6.0);
+                } else if let Some((toast, _)) = &self.status_toast {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("● {toast}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(ACCENT_EMERALD),
+                        );
+                    });
                 }
 
                 let mut rescan = false;
                 let mut save_now = false;
-                let mut next_stage: Option<ConsoleStage> = None;
-                let changed = match self.stage {
-                    ConsoleStage::MixingInputs => render_stage_mixing(
+                let mut navigate_to: Option<ConsoleTab> = None;
+
+                let changed = match self.tab {
+                    ConsoleTab::Home => {
+                        render_home_overview(
+                            ui,
+                            &self.state,
+                            &self.meters,
+                            &self.diag,
+                            self.ram_mb,
+                            self.running,
+                            &self.render_mode,
+                            self.sample_rate,
+                            &mut navigate_to,
+                        );
+                        false
+                    }
+                    ConsoleTab::Inputs => render_tab_inputs(
                         ui,
                         &mut self.state,
                         &mut self.sel,
                         &self.devices,
                         &self.meters,
                         self.running,
-                        &mut next_stage,
+                        &mut navigate_to,
                     ),
-                    ConsoleStage::DspProcessing => render_stage_dsp(
+                    ConsoleTab::Mixer => render_stage_mixing(
+                        ui,
+                        &mut self.state,
+                        &mut self.sel,
+                        &self.devices,
+                        &self.meters,
+                        self.running,
+                        &mut navigate_to,
+                    ),
+                    ConsoleTab::Dsp => render_stage_dsp(
                         ui,
                         &mut self.state,
                         &self.sel,
                         &self.telemetry,
                         &self.spectrum,
                     ),
-                    ConsoleStage::Equalization => {
+                    ConsoleTab::OutputEq => {
                         render_stage_eq(ui, &mut self.state, &mut self.sel, &self.spectrum)
                     }
-                    ConsoleStage::Crossover => {
+                    ConsoleTab::Crossover => {
                         render_stage_crossover(ui, &mut self.state, &mut self.sel, &self.spectrum)
                     }
-                    ConsoleStage::Amplification => render_stage_amp(
+                    ConsoleTab::Amplifiers => render_stage_amp(
                         ui,
                         &mut self.state,
                         &self.sel,
                         &self.meters,
                         self.running,
                     ),
-                    ConsoleStage::Speakers => render_stage_speakers(
+                    ConsoleTab::Speakers => render_tab_speakers(
+                        ui,
+                        &mut self.state,
+                        &mut self.sel,
+                        &self.meters,
+                        self.running,
+                        &mut navigate_to,
+                    ),
+                    ConsoleTab::Patchbay => render_stage_speakers(
                         ui,
                         &mut self.state,
                         &self.sel,
@@ -392,29 +465,28 @@ impl eframe::App for HkmNativeConsoleApp {
                     ),
                 };
 
-                if let Some(st) = next_stage {
-                    self.stage = st;
+                if let Some(target) = navigate_to {
+                    self.tab = target;
                 }
                 if changed {
                     self.config_dirty = true;
                 }
                 if rescan {
                     self.devices = enumerate_devices();
-                    self.status_note = Some(format!("Scanned {} audio endpoints", self.devices.len()));
+                    self.set_toast(format!("Scanned {} audio endpoints", self.devices.len()));
                 }
                 if save_now {
                     match self.state.save_to_disk() {
-                        Ok(()) => self.status_note = Some("Session saved to disk".into()),
+                        Ok(()) => self.set_toast("Session saved to disk"),
                         Err(e) => self.last_error = Some(format!("Save failed: {e}")),
                     }
                 }
             });
 
         // Zero-heat adaptive repaint scheduler:
-        // - Minimized: 0 Hz (never burns CPU/GPU in background!)
-        // - Running + live audio: 30 Hz smooth hardware LED meters (~33 ms)
-        // - Running + digital silence: 4 Hz (~250 ms)
-        // - Stopped: pure event-driven (0 Hz unless user moves mouse/clicks!)
+        // - Minimized / Stopped: 0 Hz (zero idle heat!)
+        // - Running + live audio: 30 Hz smooth hardware LED meters
+        // - Running + silence: 4 Hz
         if !minimized && self.running {
             let is_silent = self.meters.pre_rms_db <= -90.0 && self.meters.post_rms_db <= -90.0;
             let delay = if is_silent {
@@ -431,8 +503,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("HKM Audio System v2.0 — Pure Native 64-Bit Console")
-            .with_inner_size([1320.0, 820.0])
-            .with_min_inner_size([1024.0, 660.0]),
+            .with_inner_size([1360.0, 820.0])
+            .with_min_inner_size([1060.0, 680.0]),
         vsync: true,
         ..Default::default()
     };

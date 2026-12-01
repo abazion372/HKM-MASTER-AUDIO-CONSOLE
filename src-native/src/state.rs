@@ -27,48 +27,56 @@ pub const ZONE_EQ_20_HZ: [f64; 20] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConsoleStage {
-    MixingInputs = 0,
-    DspProcessing = 1,
-    Equalization = 2,
-    Crossover = 3,
-    Amplification = 4,
-    Speakers = 5,
+pub enum ConsoleTab {
+    Home = 0,
+    Inputs = 1,
+    Mixer = 2,
+    Dsp = 3,
+    OutputEq = 4,
+    Crossover = 5,
+    Amplifiers = 6,
+    Speakers = 7,
+    Patchbay = 8,
 }
 
-impl ConsoleStage {
-    pub const ALL: [ConsoleStage; 6] = [
-        ConsoleStage::MixingInputs,
-        ConsoleStage::DspProcessing,
-        ConsoleStage::Equalization,
-        ConsoleStage::Crossover,
-        ConsoleStage::Amplification,
-        ConsoleStage::Speakers,
+impl ConsoleTab {
+    pub const ALL: [ConsoleTab; 9] = [
+        ConsoleTab::Home,
+        ConsoleTab::Inputs,
+        ConsoleTab::Mixer,
+        ConsoleTab::Dsp,
+        ConsoleTab::OutputEq,
+        ConsoleTab::Crossover,
+        ConsoleTab::Amplifiers,
+        ConsoleTab::Speakers,
+        ConsoleTab::Patchbay,
     ];
 
-    pub fn number(self) -> u8 {
-        self as u8 + 1
-    }
-
-    pub fn title(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            ConsoleStage::MixingInputs => "Mixing & Inputs",
-            ConsoleStage::DspProcessing => "DSP Processing",
-            ConsoleStage::Equalization => "Equalization",
-            ConsoleStage::Crossover => "Crossover",
-            ConsoleStage::Amplification => "Amplification",
-            ConsoleStage::Speakers => "Speakers",
+            ConsoleTab::Home => "HOME",
+            ConsoleTab::Inputs => "INPUTS",
+            ConsoleTab::Mixer => "MIXER",
+            ConsoleTab::Dsp => "DSP",
+            ConsoleTab::OutputEq => "OUTPUT EQ",
+            ConsoleTab::Crossover => "CROSSOVER",
+            ConsoleTab::Amplifiers => "AMPLIFIERS",
+            ConsoleTab::Speakers => "SPEAKERS",
+            ConsoleTab::Patchbay => "PATCHBAY",
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
+    pub fn icon(self) -> &'static str {
         match self {
-            ConsoleStage::MixingInputs => "Console + FX",
-            ConsoleStage::DspProcessing => "Main Bus",
-            ConsoleStage::Equalization => "5x 20-Band PEQ",
-            ConsoleStage::Crossover => "5x HPF / LPF",
-            ConsoleStage::Amplification => "5x Power Amp",
-            ConsoleStage::Speakers => "5x Patch Wiring",
+            ConsoleTab::Home => "⌂",
+            ConsoleTab::Inputs => "⊞",
+            ConsoleTab::Mixer => "≡",
+            ConsoleTab::Dsp => "∿",
+            ConsoleTab::OutputEq => "⫴",
+            ConsoleTab::Crossover => "⤨",
+            ConsoleTab::Amplifiers => "▷",
+            ConsoleTab::Speakers => "◈",
+            ConsoleTab::Patchbay => "▦",
         }
     }
 }

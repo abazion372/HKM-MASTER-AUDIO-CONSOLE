@@ -1,67 +1,77 @@
-//! Custom GPU-accelerated hardware studio widgets for HKM Audio System v2.0.
+//! Custom GPU-accelerated pro-broadcast hardware widgets for HKM Audio System v2.0.
 //!
-//! All controls allocate exact compact bounding boxes (zero `vertical_centered`
-//! width-expansion overflow) so multi-knob racks, channel strips, and multi-column
-//! panels align pixel-cleanly like the flagship HKM studio console.
+//! Styled directly after the obsidian-slate + electric-violet + neon-cyan + vivid-emerald
+//! broadcast console design language. Every widget allocates an exact compact bounding box
+//! so multi-column racks never clip or overlap.
 
-use crate::state::ConsoleStage;
+use crate::state::ConsoleTab;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Response, Sense, Shape,
     Stroke, Ui, Vec2,
 };
 use std::f32::consts::PI;
 
-// Studio hardware color tokens (matched to original HKM Master Console)
-pub const BG_CHASSIS: Color32 = Color32::from_rgb(6, 11, 20);
-pub const BG_PANEL: Color32 = Color32::from_rgb(10, 17, 31);
-pub const BG_PANEL_DARK: Color32 = Color32::from_rgb(6, 10, 19);
-pub const BG_SUBCOL: Color32 = Color32::from_rgb(7, 13, 24);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(30, 41, 59);
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+// Broadcast Obsidian + Electric Violet + Neon Cyan + Vivid Emerald palette
+pub const BG_CHASSIS: Color32 = Color32::from_rgb(13, 17, 29);
+pub const BG_HEADER: Color32 = Color32::from_rgb(17, 22, 36);
+pub const BG_TABBAR: Color32 = Color32::from_rgb(20, 26, 43);
+pub const BG_PANEL: Color32 = Color32::from_rgb(20, 26, 42);
+pub const BG_PANEL_DARK: Color32 = Color32::from_rgb(15, 20, 34);
+pub const BG_SUBCOL: Color32 = Color32::from_rgb(15, 20, 35);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 52, 77);
+pub const BORDER_BRIGHT: Color32 = Color32::from_rgb(64, 79, 114);
+
+pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(124, 58, 237);
+pub const ACCENT_VIOLET_BRIGHT: Color32 = Color32::from_rgb(167, 139, 250);
+pub const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(34, 197, 94);
 pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 pub const ACCENT_FUCHSIA: Color32 = Color32::from_rgb(192, 132, 252);
 pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(129, 140, 248);
-pub const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
+pub const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
 pub const ACCENT_SKY: Color32 = Color32::from_rgb(56, 189, 248);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
 pub fn apply_studio_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = BG_CHASSIS;
     visuals.panel_fill = BG_CHASSIS;
-    visuals.extreme_bg_color = Color32::from_rgb(4, 8, 15);
+    visuals.extreme_bg_color = Color32::from_rgb(10, 14, 24);
     visuals.faint_bg_color = BG_PANEL_DARK;
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(15, 23, 42);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85));
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(22, 34, 58);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(14, 116, 144);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_CYAN);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(34, 211, 238, 60);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 32, 52);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 42, 68);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
+    visuals.widgets.active.bg_fill = ACCENT_VIOLET;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_VIOLET_BRIGHT);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(124, 58, 237, 90);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
     ctx.set_visuals(visuals);
 }
 
-/// Studio module card frame with crisp border & clipped contents.
+/// Studio module card frame with crisp hairline slate-indigo border.
 pub fn rack_card(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
+    let border = Color32::from_rgba_unmultiplied(
+        ((accent.r() as u16 + BORDER_SUBTLE.r() as u16 * 2) / 3) as u8,
+        ((accent.g() as u16 + BORDER_SUBTLE.g() as u16 * 2) / 3) as u8,
+        ((accent.b() as u16 + BORDER_SUBTLE.b() as u16 * 2) / 3) as u8,
+        220,
+    );
     egui::Frame::new()
         .fill(BG_PANEL)
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85),
-        ))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(10))
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(11))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add_contents(ui);
         });
 }
 
-/// Recessed vertical hardware sub-column (e.g., `INPUT`, `TONE EQ`, `DYNAMICS`).
+/// Recessed vertical hardware sub-column (`INPUT`, `TONE EQ`, `DYNAMICS`).
 pub fn sub_column_card(
     ui: &mut Ui,
     title: &str,
@@ -73,7 +83,7 @@ pub fn sub_column_card(
         .fill(BG_SUBCOL)
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 75),
         ))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(6, 8))
@@ -102,14 +112,14 @@ pub fn console_button(
     disabled: bool,
 ) -> Response {
     let fill = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
     } else {
-        Color32::from_rgb(13, 21, 36)
+        Color32::from_rgb(24, 31, 50)
     };
     let stroke = if active {
         Stroke::new(1.2_f32, accent)
     } else {
-        Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 79))
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
     };
     let text_color = if active { Color32::WHITE } else { TEXT_MUTED };
     ui.add_enabled(
@@ -127,7 +137,7 @@ pub fn console_button(
     )
 }
 
-/// Fixed-width pedalboard tile button matching the original 4×3 FX Inserts Bay.
+/// Fixed-width pedalboard tile button matching the 4×3 FX Inserts Bay.
 pub fn pedal_tile(
     ui: &mut Ui,
     label: &str,
@@ -137,24 +147,24 @@ pub fn pedal_tile(
     width: f32,
 ) -> Response {
     let fill = if engaged {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65)
     } else if selected {
-        Color32::from_rgb(19, 31, 52)
+        Color32::from_rgb(31, 39, 64)
     } else {
-        Color32::from_rgb(14, 21, 36)
+        Color32::from_rgb(18, 24, 40)
     };
     let stroke = if engaged {
         Stroke::new(1.3_f32, accent)
     } else if selected {
-        Stroke::new(1.2_f32, ACCENT_CYAN)
+        Stroke::new(1.2_f32, ACCENT_VIOLET_BRIGHT)
     } else {
-        Stroke::new(1.0_f32, Color32::from_rgb(38, 51, 72))
+        Stroke::new(1.0_f32, BORDER_SUBTLE)
     };
     let dot = if engaged { "● " } else { "○ " };
     let text_col = if engaged {
         Color32::WHITE
     } else if selected {
-        ACCENT_CYAN
+        ACCENT_VIOLET_BRIGHT
     } else {
         TEXT_MUTED
     };
@@ -173,8 +183,170 @@ pub fn pedal_tile(
     )
 }
 
-/// GPU-painted pro-audio rotary knob inside a STRICT compact bounding box
-/// (NEVER expands to parent width — fixes all horizontal row clipping!).
+/// Full-width 9-tab hardware navigation strip right below the top bar (exact mockup style!).
+pub fn top_nav_tab_bar(ui: &mut Ui, active: &mut ConsoleTab) {
+    let total_w = ui.available_width().max(720.0);
+    let h = 38.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect_filled(rect, CornerRadius::ZERO, BG_TABBAR);
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.bottom()),
+            Pos2::new(rect.right(), rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+    );
+
+    let n = ConsoleTab::ALL.len();
+    let tab_w = total_w / n as f32;
+
+    for (i, tab) in ConsoleTab::ALL.iter().enumerate() {
+        let x0 = rect.left() + i as f32 * tab_w;
+        let x1 = x0 + tab_w;
+        let trect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+        let resp = ui.interact(trect, ui.id().with(("top_tab", i)), Sense::click());
+        if resp.clicked() {
+            *active = *tab;
+        }
+
+        let is_active = *active == *tab;
+        if is_active {
+            // Solid electric violet fill with bright top highlight (matches mockup HOME tab!)
+            painter.rect_filled(trect, CornerRadius::same(4), ACCENT_VIOLET);
+            painter.line_segment(
+                [
+                    Pos2::new(trect.left() + 2.0, trect.top() + 1.0),
+                    Pos2::new(trect.right() - 2.0, trect.top() + 1.0),
+                ],
+                Stroke::new(2.0_f32, ACCENT_VIOLET_BRIGHT),
+            );
+        } else if resp.hovered() {
+            painter.rect_filled(
+                trect,
+                CornerRadius::ZERO,
+                Color32::from_rgb(28, 36, 58),
+            );
+        }
+
+        // Subtle vertical divider between inactive tabs
+        if i > 0 && !is_active {
+            painter.line_segment(
+                [
+                    Pos2::new(x0, rect.top() + 8.0),
+                    Pos2::new(x0, rect.bottom() - 8.0),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgb(35, 44, 66)),
+            );
+        }
+
+        let text_col = if is_active {
+            Color32::WHITE
+        } else if resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            Color32::from_rgb(180, 193, 214)
+        };
+        let label = format!("{}  {}", tab.icon(), tab.label());
+        painter.text(
+            trect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            text_col,
+        );
+    }
+}
+
+/// GPU-painted waveform brand badge (left of `AUDIO SYSTEM` in the header).
+pub fn paint_brand_waveform(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::hover());
+    let p = ui.painter();
+    let cy = rect.center().y;
+    let pts = [
+        Pos2::new(rect.left() + 1.0, cy),
+        Pos2::new(rect.left() + 5.0, cy),
+        Pos2::new(rect.left() + 8.0, cy - 8.0),
+        Pos2::new(rect.left() + 11.5, cy + 8.0),
+        Pos2::new(rect.left() + 15.0, cy - 5.0),
+        Pos2::new(rect.left() + 18.0, cy + 5.0),
+        Pos2::new(rect.left() + 21.0, cy),
+        Pos2::new(rect.right() - 1.0, cy),
+    ];
+    p.add(Shape::line(
+        pts.to_vec(),
+        Stroke::new(2.2_f32, ACCENT_VIOLET_BRIGHT),
+    ));
+}
+
+/// Horizontal segmented LED bar meter (used inside `SYSTEM OVERVIEW` cards, `LIVE OUTPUTS`, and header).
+pub fn horizontal_led_meter(
+    ui: &mut Ui,
+    db: f32,
+    width: f32,
+    height: f32,
+    segments: usize,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    paint_horizontal_led_meter(ui.painter(), rect, db, segments);
+}
+
+pub fn paint_horizontal_led_meter(
+    painter: &egui::Painter,
+    rect: Rect,
+    db: f32,
+    segments: usize,
+) {
+    let segs = segments.max(6);
+    let gap = 2.5_f32;
+    let seg_w = ((rect.width() - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+    let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let lit_count = (norm * segs as f32).round() as usize;
+
+    for i in 0..segs {
+        let x0 = rect.left() + i as f32 * (seg_w + gap);
+        let srect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x0 + seg_w, rect.bottom()));
+        let frac = (i as f32 + 1.0) / segs as f32;
+        let base_col = if frac > 0.92 {
+            ACCENT_ROSE
+        } else if frac > 0.78 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_EMERALD
+        };
+        let col = if i < lit_count {
+            base_col
+        } else {
+            Color32::from_rgb(35, 45, 65)
+        };
+        painter.rect_filled(srect, CornerRadius::same(1), col);
+    }
+}
+
+/// Smooth glowing horizontal progress/level bar (top-right `Master Output` indicator).
+pub fn horizontal_level_bar(ui: &mut Ui, db: f32, width: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(34, 43, 64));
+    let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    if norm > 0.01 {
+        let fill = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.left() + rect.width() * norm, rect.bottom()),
+        );
+        let col = if db > -1.0 {
+            ACCENT_ROSE
+        } else if db > -6.0 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_EMERALD
+        };
+        p.rect_filled(fill, CornerRadius::same(3), col);
+    }
+}
+
+/// GPU-painted pro-audio rotary knob inside a STRICT compact bounding box.
 #[allow(clippy::too_many_arguments)]
 pub fn rotary_knob(
     ui: &mut Ui,
@@ -193,7 +365,6 @@ pub fn rotary_knob(
     let box_h = size + 34.0;
     let (full_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
 
-    // Interactive circular dial centered inside the compact box
     let dial_center = Pos2::new(full_rect.center().x, full_rect.top() + 14.0 + size * 0.5);
     let dial_rect = Rect::from_center_size(dial_center, Vec2::splat(size));
     let sense = if disabled {
@@ -203,7 +374,12 @@ pub fn rotary_knob(
     };
     let resp = ui.interact(
         dial_rect,
-        ui.id().with(("knob", label, full_rect.left().to_bits(), full_rect.top().to_bits())),
+        ui.id().with((
+            "knob",
+            label,
+            full_rect.left().to_bits(),
+            full_rect.top().to_bits(),
+        )),
         sense,
     );
 
@@ -229,11 +405,10 @@ pub fn rotary_knob(
     let painter = ui.painter();
     let r_outer = size * 0.45;
     let r_body = size * 0.34;
-    let start_ang = 0.75 * PI; // 135 deg
-    let sweep = 1.5 * PI; // 270 deg
+    let start_ang = 0.75 * PI;
+    let sweep = 1.5 * PI;
     let norm = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0) as f32;
 
-    // Top label
     painter.text(
         Pos2::new(full_rect.center().x, full_rect.top() + 6.5),
         Align2::CENTER_CENTER,
@@ -242,11 +417,10 @@ pub fn rotary_knob(
         if disabled {
             Color32::from_rgb(100, 116, 139)
         } else {
-            Color32::from_rgb(186, 200, 219)
+            Color32::from_rgb(196, 208, 226)
         },
     );
 
-    // Background track arc
     let track_pts: Vec<Pos2> = (0..=28)
         .map(|i| {
             let a = start_ang + sweep * (i as f32 / 28.0);
@@ -258,10 +432,9 @@ pub fn rotary_knob(
         .collect();
     painter.add(Shape::line(
         track_pts,
-        Stroke::new(3.2_f32, Color32::from_rgb(24, 34, 52)),
+        Stroke::new(3.2_f32, Color32::from_rgb(30, 40, 62)),
     ));
 
-    // Glowing active arc
     let active_steps = ((norm * 28.0).round() as usize).max(1);
     let arc_color = if disabled {
         Color32::from_rgb(71, 85, 105)
@@ -281,11 +454,10 @@ pub fn rotary_knob(
         painter.add(Shape::line(val_pts, Stroke::new(3.5_f32, arc_color)));
     }
 
-    // Metallic cap
     let cap_fill = if resp.hovered() && !disabled {
-        Color32::from_rgb(28, 39, 58)
+        Color32::from_rgb(35, 45, 70)
     } else {
-        Color32::from_rgb(16, 23, 38)
+        Color32::from_rgb(22, 30, 48)
     };
     painter.circle_filled(dial_center, r_body, cap_fill);
     painter.circle_stroke(
@@ -296,12 +468,11 @@ pub fn rotary_knob(
             if resp.dragged() {
                 arc_color
             } else {
-                Color32::from_rgb(56, 72, 98)
+                BORDER_BRIGHT
             },
         ),
     );
 
-    // Indicator notch
     let cur_ang = start_ang + sweep * norm;
     let p0 = Pos2::new(
         dial_center.x + cur_ang.cos() * (r_body * 0.22),
@@ -313,7 +484,6 @@ pub fn rotary_knob(
     );
     painter.line_segment([p0, p1], Stroke::new(2.2_f32, arc_color));
 
-    // Bottom value readout
     let txt = if max >= 1000.0 && *value >= 1000.0 && unit == "Hz" {
         format!("{:.1}k", *value / 1000.0)
     } else if (max - min) >= 100.0 {
@@ -334,7 +504,7 @@ pub fn rotary_knob(
     changed
 }
 
-/// Circular Channel Gain ring readout matching the original Stage 1 top-right dial.
+/// Circular Channel Gain ring readout.
 pub fn channel_gain_ring(ui: &mut Ui, gain_db: f64, width: f32) {
     let h = 68.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
@@ -342,7 +512,7 @@ pub fn channel_gain_ring(ui: &mut Ui, gain_db: f64, width: f32) {
     let c = Pos2::new(rect.center().x, rect.top() + 26.0);
     let r = 22.0;
 
-    painter.circle_filled(c, r, Color32::from_rgb(7, 13, 24));
+    painter.circle_filled(c, r, BG_PANEL_DARK);
     painter.circle_stroke(c, r, Stroke::new(2.6_f32, ACCENT_EMERALD));
     painter.text(
         c,
@@ -403,7 +573,6 @@ pub fn vertical_fader(
     let bot = rect.bottom() - 12.0;
     let track_h = (bot - top).max(1.0);
 
-    // dB scale ticks on left of fader
     for &mark in &[10.0, 5.0, 0.0, -6.0, -12.0, -24.0, -36.0, -48.0] {
         if mark < min_db || mark > max_db {
             continue;
@@ -432,36 +601,26 @@ pub fn vertical_fader(
         );
     }
 
-    // Recessed fader slot
     let slot = Rect::from_center_size(Pos2::new(cx, (top + bot) * 0.5), Vec2::new(6.0, track_h));
-    painter.rect_filled(slot, CornerRadius::same(3), Color32::from_rgb(4, 8, 15));
+    painter.rect_filled(slot, CornerRadius::same(3), Color32::from_rgb(10, 14, 24));
     painter.rect_stroke(
         slot,
         CornerRadius::same(3),
-        Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59)),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
 
-    // Glowing active fill below cap
     let norm = ((*value_db - min_db) / (max_db - min_db)).clamp(0.0, 1.0) as f32;
     let y = bot - norm * track_h;
     let fill_rect = Rect::from_min_max(Pos2::new(cx - 2.2, y), Pos2::new(cx + 2.2, bot));
     painter.rect_filled(fill_rect, CornerRadius::same(2), accent);
 
-    // Machined metallic fader cap
     let cap = Rect::from_center_size(Pos2::new(cx, y), Vec2::new(26.0, 14.0));
-    painter.rect_filled(cap, CornerRadius::same(3), Color32::from_rgb(30, 41, 59));
+    painter.rect_filled(cap, CornerRadius::same(3), Color32::from_rgb(38, 49, 74));
     painter.rect_stroke(
         cap,
         CornerRadius::same(3),
-        Stroke::new(
-            1.2_f32,
-            if resp.dragged() {
-                accent
-            } else {
-                Color32::from_rgb(100, 116, 139)
-            },
-        ),
+        Stroke::new(1.2_f32, if resp.dragged() { accent } else { BORDER_BRIGHT }),
         egui::StrokeKind::Inside,
     );
     painter.line_segment(
@@ -471,7 +630,7 @@ pub fn vertical_fader(
     changed
 }
 
-/// Hardware segmented LED dBFS meter with peak hold.
+/// Hardware vertical segmented LED dBFS meter with peak hold.
 pub fn segmented_led_meter(
     ui: &mut Ui,
     rms_db: f32,
@@ -482,11 +641,11 @@ pub fn segmented_led_meter(
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(4, 7, 13));
+    painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(10, 14, 24));
     painter.rect_stroke(
         rect,
         CornerRadius::same(3),
-        Stroke::new(1.0_f32, Color32::from_rgb(20, 30, 48)),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
 
@@ -510,7 +669,7 @@ pub fn segmented_led_meter(
         let col = if lit {
             base_col
         } else {
-            Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 26)
+            Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 28)
         };
         let y_bot = rect.bottom() - gap - (i as f32) * (seg_h + gap);
         let seg_rect = Rect::from_min_max(
@@ -518,132 +677,6 @@ pub fn segmented_led_meter(
             Pos2::new(rect.right() - 2.0, y_bot),
         );
         painter.rect_filled(seg_rect, CornerRadius::same(1), col);
-    }
-}
-
-/// High-contrast 6-stage interlocking chevron pipeline bar (exact HKM console design).
-pub fn chevron_pipeline_bar(ui: &mut Ui, active: &mut ConsoleStage, engine_running: bool) {
-    let total_w = ui.available_width().max(600.0);
-    let h = 44.0;
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
-    let n = ConsoleStage::ALL.len();
-    let tip = 14.0_f32;
-    let overlap = 6.0_f32;
-    let seg_w = (total_w + overlap * (n as f32 - 1.0)) / n as f32;
-
-    let stage_colors = [
-        (ACCENT_CYAN, Color32::from_rgb(10, 44, 62), Color32::from_rgb(15, 29, 46)),
-        (ACCENT_INDIGO, Color32::from_rgb(28, 30, 74), Color32::from_rgb(17, 23, 44)),
-        (ACCENT_EMERALD, Color32::from_rgb(9, 52, 46), Color32::from_rgb(14, 29, 39)),
-        (ACCENT_AMBER, Color32::from_rgb(62, 42, 12), Color32::from_rgb(24, 27, 42)),
-        (ACCENT_FUCHSIA, Color32::from_rgb(54, 22, 68), Color32::from_rgb(22, 23, 44)),
-        (ACCENT_SKY, Color32::from_rgb(12, 46, 72), Color32::from_rgb(15, 27, 45)),
-    ];
-
-    let painter = ui.painter();
-    for (idx, stage) in ConsoleStage::ALL.iter().enumerate() {
-        let x0 = full_rect.left() + idx as f32 * (seg_w - overlap);
-        let x1 = x0 + seg_w;
-        let y0 = full_rect.top() + 2.0;
-        let y1 = full_rect.bottom() - 2.0;
-        let ym = (y0 + y1) * 0.5;
-
-        let seg_rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-        let resp = ui.interact(seg_rect, ui.id().with(("stage_chevron", idx)), Sense::click());
-        if resp.clicked() {
-            *active = *stage;
-        }
-
-        let is_active = *active == *stage;
-        let (accent, active_fill, idle_fill) = stage_colors[idx];
-        let fill = if is_active {
-            active_fill
-        } else if resp.hovered() {
-            Color32::from_rgb(
-                idle_fill.r().saturating_add(12),
-                idle_fill.g().saturating_add(16),
-                idle_fill.b().saturating_add(22),
-            )
-        } else {
-            idle_fill
-        };
-        let border = if is_active {
-            Stroke::new(1.8_f32, accent)
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(44, 59, 82))
-        };
-
-        let pts = if idx == 0 {
-            vec![
-                Pos2::new(x0, y0),
-                Pos2::new(x1 - tip, y0),
-                Pos2::new(x1, ym),
-                Pos2::new(x1 - tip, y1),
-                Pos2::new(x0, y1),
-            ]
-        } else if idx == n - 1 {
-            vec![
-                Pos2::new(x0, y0),
-                Pos2::new(x1, y0),
-                Pos2::new(x1, y1),
-                Pos2::new(x0, y1),
-                Pos2::new(x0 + tip, ym),
-            ]
-        } else {
-            vec![
-                Pos2::new(x0, y0),
-                Pos2::new(x1 - tip, y0),
-                Pos2::new(x1, ym),
-                Pos2::new(x1 - tip, y1),
-                Pos2::new(x0, y1),
-                Pos2::new(x0 + tip, ym),
-            ]
-        };
-
-        painter.add(Shape::convex_polygon(pts, fill, border));
-
-        let pad_left = if idx == 0 { 16.0 } else { 24.0 };
-        let badge_c = Pos2::new(x0 + pad_left, ym);
-        painter.circle_filled(
-            badge_c,
-            9.5,
-            if is_active {
-                accent
-            } else {
-                Color32::from_rgb(30, 41, 59)
-            },
-        );
-        painter.text(
-            badge_c,
-            Align2::CENTER_CENTER,
-            format!("{}", stage.number()),
-            FontId::monospace(10.5),
-            if is_active { Color32::BLACK } else { Color32::WHITE },
-        );
-
-        let tx = badge_c.x + 15.0;
-        painter.text(
-            Pos2::new(tx, ym - 6.5),
-            Align2::LEFT_CENTER,
-            stage.title(),
-            FontId::monospace(11.5),
-            if is_active {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(203, 213, 225)
-            },
-        );
-        painter.text(
-            Pos2::new(tx, ym + 8.5),
-            Align2::LEFT_CENTER,
-            stage.subtitle(),
-            FontId::monospace(9.5),
-            if is_active { accent } else { TEXT_MUTED },
-        );
-
-        if idx == 0 && engine_running {
-            painter.circle_filled(Pos2::new(x1 - tip - 10.0, ym), 4.0, ACCENT_EMERALD);
-        }
     }
 }
 
@@ -663,7 +696,7 @@ pub fn frequency_plot(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(5, 9, 17));
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(12, 16, 28));
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
@@ -687,12 +720,11 @@ pub fn frequency_plot(
         plot.left() + t * plot.width()
     };
 
-    // Vertical log-Hz grid
     for hz in [30.0, 60.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0] {
         let x = hz_to_x(hz);
         painter.line_segment(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
-            Stroke::new(1.0_f32, Color32::from_rgb(17, 27, 45)),
+            Stroke::new(1.0_f32, Color32::from_rgb(26, 34, 54)),
         );
         let lbl = if hz >= 1000.0 {
             format!("{}k", (hz / 1000.0) as u32)
@@ -708,14 +740,13 @@ pub fn frequency_plot(
         );
     }
 
-    // Horizontal ±18 dB grid
     for db in [-18.0_f32, -12.0, -6.0, 0.0, 6.0, 12.0, 18.0] {
         let norm = (db + 18.0) / 36.0;
         let y = plot.bottom() - norm * plot.height();
         let col = if db.abs() < 0.1 {
-            Color32::from_rgb(51, 65, 85)
+            BORDER_BRIGHT
         } else {
-            Color32::from_rgb(17, 27, 45)
+            Color32::from_rgb(26, 34, 54)
         };
         painter.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
@@ -730,7 +761,6 @@ pub fn frequency_plot(
         );
     }
 
-    // Live RTA FFT spectrum overlay (scaled cleanly -100..+12 dB into plot height so bass never clips flat at top!)
     if rta_freqs.len() == rta_post_db.len() && rta_freqs.len() > 8 {
         let mut pts = Vec::with_capacity(200);
         let step = (rta_freqs.len() / 180).max(1);
@@ -744,8 +774,7 @@ pub fn frequency_plot(
             pts.push(Pos2::new(hz_to_x(hz), plot.bottom() - norm * plot.height()));
         }
         if pts.len() >= 2 {
-            // Subtle vertical energy bars for studio analyzer look
-            let fill_col = Color32::from_rgba_unmultiplied(34, 211, 238, 22);
+            let fill_col = Color32::from_rgba_unmultiplied(56, 189, 248, 24);
             for p in pts.iter().step_by(2) {
                 painter.line_segment(
                     [*p, Pos2::new(p.x, plot.bottom())],
@@ -754,12 +783,11 @@ pub fn frequency_plot(
             }
             painter.add(Shape::line(
                 pts,
-                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(34, 211, 238, 155)),
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 165)),
             ));
         }
     }
 
-    // EQ / Crossover magnitude transfer curve
     if let Some(pts_hz_db) = curve_db {
         if pts_hz_db.len() >= 2 {
             let pts: Vec<Pos2> = pts_hz_db
@@ -773,7 +801,6 @@ pub fn frequency_plot(
         }
     }
 
-    // Glowing EQ band handle dots
     if let Some(dots) = band_dots {
         for &(hz, db, idx, selected) in dots {
             let x = hz_to_x(hz);

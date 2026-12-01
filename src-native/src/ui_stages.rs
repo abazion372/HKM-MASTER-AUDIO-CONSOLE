@@ -7,7 +7,7 @@ use crate::engine::analyzer::SignalTelemetry;
 use crate::engine::io::DESKTOP_LOOPBACK_ID;
 use crate::engine::params::{CallbackStats, EngineDeviceInfo, FX_SLOT_IDS};
 use crate::engine::FastMeters;
-use crate::state::{ChannelModel, ClarityModel, ConsoleStage, ConsoleState, EqBandModel, ISO_31_HZ};
+use crate::state::{ChannelModel, ClarityModel, ConsoleState, ConsoleTab, EqBandModel, ISO_31_HZ};
 use crate::widgets::*;
 use egui::{Align, Color32, Layout, RichText, Ui, Vec2};
 
@@ -157,17 +157,17 @@ pub fn render_stage_mixing(
     devices: &[EngineDeviceInfo],
     meters: &FastMeters,
     engine_running: bool,
-    next_stage: &mut Option<ConsoleStage>,
+    next_tab: &mut Option<ConsoleTab>,
 ) -> bool {
     let mut dirty = false;
     let locked = sel.locked;
 
-    // Top Stage 1 Active Inputs Ribbon
-    rack_card(ui, ACCENT_CYAN, |ui| {
+    // Top Active Inputs Ribbon
+    rack_card(ui, ACCENT_VIOLET, |ui| {
         ui.horizontal_wrapped(|ui| {
             let active_n = state.channels.iter().filter(|c| !c.mute).count();
             ui.label(
-                RichText::new(format!("STAGE 1 · ACTIVE INPUTS ({active_n})"))
+                RichText::new(format!("MIXER & INPUT CONDITIONING · ACTIVE ({active_n})"))
                     .monospace()
                     .size(11.0)
                     .strong()
@@ -177,7 +177,7 @@ pub fn render_stage_mixing(
             for (i, ch) in state.channels.iter().enumerate() {
                 let dot = if ch.mute { "○" } else { "●" };
                 let lbl = format!("{dot} CH{} {}", i + 1, ch.name);
-                if console_button(ui, &lbl, sel.active_channel == i, ACCENT_CYAN, false).clicked() {
+                if console_button(ui, &lbl, sel.active_channel == i, ACCENT_VIOLET_BRIGHT, false).clicked() {
                     sel.active_channel = i;
                 }
             }
@@ -190,8 +190,8 @@ pub fn render_stage_mixing(
                 dirty = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if console_button(ui, "Stage 2: DSP ->", true, ACCENT_INDIGO, false).clicked() {
-                    *next_stage = Some(ConsoleStage::DspProcessing);
+                if console_button(ui, "DSP Matrix ->", true, ACCENT_VIOLET, false).clicked() {
+                    *next_tab = Some(ConsoleTab::Dsp);
                 }
             });
         });
@@ -1740,6 +1740,268 @@ pub fn render_stage_speakers(
                 });
             });
         });
+    });
+
+    dirty
+}
+
+// ===========================================================================
+// DEDICATED `INPUTS` TAB (Hardware Input Matrix + Preamp / HPF / Isolation)
+// ===========================================================================
+
+pub fn render_tab_inputs(
+    ui: &mut Ui,
+    state: &mut ConsoleState,
+    sel: &mut UiSelection,
+    devices: &[EngineDeviceInfo],
+    meters: &FastMeters,
+    engine_running: bool,
+    next_tab: &mut Option<ConsoleTab>,
+) -> bool {
+    let mut dirty = false;
+    let locked = sel.locked;
+
+    rack_card(ui, ACCENT_VIOLET, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("INPUTS · MIC / LINE / USB / DESKTOP LOOPBACK")
+                    .size(12.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.separator();
+            for (mode, lbl) in [
+                ("desktop-audio", "PC Desktop Audio"),
+                ("live-mic", "Live Mic / Board"),
+                ("pink-noise", "Pink Noise Test"),
+            ] {
+                if console_button(ui, lbl, state.source_mode == mode, ACCENT_VIOLET, locked).clicked() {
+                    state.source_mode = mode.to_string();
+                    dirty = true;
+                }
+            }
+            if console_button(
+                ui,
+                if state.isolation_enabled { "Source Isolation ON" } else { "Isolation OFF" },
+                state.isolation_enabled,
+                ACCENT_EMERALD,
+                locked,
+            )
+            .clicked()
+            {
+                state.isolation_enabled = !state.isolation_enabled;
+                dirty = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if state.channels.len() < 16
+                    && console_button(ui, "+ ADD INPUT", false, ACCENT_EMERALD, locked).clicked()
+                {
+                    let idx = state.channels.len();
+                    state.channels.push(ChannelModel::default_channel(idx));
+                    dirty = true;
+                }
+            });
+        });
+    });
+
+    ui.add_space(6.0);
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (idx, ch) in state.channels.iter_mut().enumerate() {
+            let rms = meters.channel_rms_db.get(idx).copied().unwrap_or(-96.0);
+            rack_card(ui, if ch.mute { BORDER_SUBTLE } else { ACCENT_CYAN }, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+
+                    ui.vertical(|ui| {
+                        ui.set_min_width(180.0);
+                        ui.label(
+                            RichText::new(format!("CH {} · {}", idx + 1, ch.name))
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        let cur_lbl = if ch.hardware_input_id == DESKTOP_LOOPBACK_ID {
+                            "Desktop Audio (Loopback)".to_string()
+                        } else if ch.hardware_input_id == "default" || ch.hardware_input_id.is_empty() {
+                            "System Default Capture".to_string()
+                        } else {
+                            devices
+                                .iter()
+                                .find(|d| d.id == ch.hardware_input_id)
+                                .map(|d| d.label.clone())
+                                .unwrap_or_else(|| ch.hardware_input_id.clone())
+                        };
+                        egui::ComboBox::from_id_salt(("in_tab_port", idx))
+                            .selected_text(RichText::new(cur_lbl).monospace().size(9.5))
+                            .width(210.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_value(&mut ch.hardware_input_id, DESKTOP_LOOPBACK_ID.to_string(), "Desktop Audio (Process Loopback)").changed() {
+                                    state.source_mode = "desktop-audio".into();
+                                    dirty = true;
+                                }
+                                if ui.selectable_value(&mut ch.hardware_input_id, "default".to_string(), "System Default Capture").changed() {
+                                    dirty = true;
+                                }
+                                for dev in devices.iter().filter(|d| d.direction == "capture") {
+                                    if ui.selectable_value(&mut ch.hardware_input_id, dev.id.clone(), &dev.label).changed() {
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if console_button(ui, if ch.mute { "MUTED" } else { "ACTIVE" }, !ch.mute, if ch.mute { ACCENT_ROSE } else { ACCENT_EMERALD }, locked).clicked() {
+                                ch.mute = !ch.mute;
+                                dirty = true;
+                            }
+                            if console_button(ui, "-20", ch.pad_db, ACCENT_SKY, locked).clicked() {
+                                ch.pad_db = !ch.pad_db;
+                                dirty = true;
+                            }
+                            if console_button(ui, "Ø", ch.polarity_inverted, ACCENT_AMBER, locked).clicked() {
+                                ch.polarity_inverted = !ch.polarity_inverted;
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                    ui.separator();
+                    if rotary_knob(ui, "PREAMP", &mut ch.gain_db, -24.0, 48.0, 0.0, "dB", ACCENT_CYAN, 48.0, locked) { dirty = true; }
+                    if rotary_knob(ui, "HPF", &mut ch.hpf_hz, 20.0, 400.0, 80.0, "Hz", ACCENT_AMBER, 48.0, locked) { dirty = true; }
+                    if rotary_knob(ui, "FADER", &mut ch.fader_db, -60.0, 12.0, 0.0, "dB", ACCENT_EMERALD, 48.0, locked) { dirty = true; }
+                    ui.separator();
+
+                    ui.vertical(|ui| {
+                        let live_db = if engine_running && !ch.mute { rms } else { -96.0 };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("INPUT LEVEL").size(9.5).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(if live_db <= -90.0 { "-inf dB".into() } else { format!("{:.1} dB", live_db) })
+                                    .monospace()
+                                    .size(10.0)
+                                    .strong()
+                                    .color(if live_db > -90.0 { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        horizontal_led_meter(ui, live_db, 190.0, 16.0, 16);
+                        ui.add_space(6.0);
+                        if console_button(ui, "Open in Mixer + FX ->", false, ACCENT_VIOLET_BRIGHT, false).clicked() {
+                            sel.active_channel = idx;
+                            *next_tab = Some(ConsoleTab::Mixer);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+    });
+
+    dirty
+}
+
+// ===========================================================================
+// DEDICATED `SPEAKERS` TAB (5-Rail Cabinet Cards: SUB / LOW / MID / HIGH / HF)
+// ===========================================================================
+
+pub fn render_tab_speakers(
+    ui: &mut Ui,
+    state: &mut ConsoleState,
+    sel: &mut UiSelection,
+    meters: &FastMeters,
+    engine_running: bool,
+    next_tab: &mut Option<ConsoleTab>,
+) -> bool {
+    let mut dirty = false;
+    let locked = sel.locked;
+
+    let labels = [
+        ("SUB", "SUB WOOFERS", "30–90 Hz Sub-Bass Enclosure"),
+        ("LOW", "LOW SPEAKERS", "Low-Mid Cabinet Array"),
+        ("MID", "MID SPEAKERS", "Vocal & Main Midrange Array"),
+        ("HIGH", "HIGH SPEAKERS", "High-Frequency Horn Cabinets"),
+        ("HF", "HF DRIVERS", "Ultra-High Compression Drivers"),
+    ];
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (idx, z) in state.zones.iter_mut().enumerate() {
+            let (band_tag, cab_name, cab_desc) = labels.get(idx).copied().unwrap_or(("AUX", "SPEAKER RAIL", "Auxiliary Speaker Zone"));
+            let rm = meters.rail_telemetry.get(&z.id);
+            let rms = if engine_running && !z.mute && !z.standby {
+                rm.map(|r| r.rms_db).unwrap_or(-96.0)
+            } else {
+                -96.0
+            };
+
+            rack_card(ui, ACCENT_VIOLET, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+
+                    ui.vertical(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(band_tag).monospace().size(11.0).strong().color(ACCENT_CYAN));
+                            ui.label(RichText::new(cab_name).size(12.0).strong().color(TEXT_PRIMARY));
+                        });
+                        ui.label(RichText::new(format!("{} · {}", z.name, cab_desc)).size(9.5).color(TEXT_MUTED));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if console_button(ui, if z.mute { "MUTED" } else { "ONLINE" }, !z.mute, if z.mute { ACCENT_ROSE } else { ACCENT_EMERALD }, locked).clicked() {
+                                z.mute = !z.mute;
+                                dirty = true;
+                            }
+                            if console_button(ui, "Ø POLARITY", z.polarity_inverted, ACCENT_AMBER, locked).clicked() {
+                                z.polarity_inverted = !z.polarity_inverted;
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                    ui.separator();
+
+                    ui.vertical(|ui| {
+                        ui.set_min_width(210.0);
+                        ui.label(RichText::new(format!("ACOUSTIC ALIGNMENT: {:.1} ms  (≈ {:.1} m)", z.delay_ms, z.delay_ms * 0.343)).monospace().size(10.0).color(ACCENT_CYAN));
+                        ui.label(RichText::new(format!("LIMITER PROTECT: {} ({:.1} dBFS)", if z.limiter_enabled { "ON" } else { "BYPASS" }, z.limiter_ceiling_db)).monospace().size(10.0).color(ACCENT_AMBER));
+                        ui.label(RichText::new(format!("OUTPUT DRIVE: {:+.1} dB", z.level_db)).monospace().size(10.0).color(ACCENT_EMERALD));
+                    });
+
+                    ui.separator();
+
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("LIVE OUTPUT").size(9.5).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(if rms <= -90.0 { "-inf dB".into() } else { format!("{:.1} dB", rms) })
+                                    .monospace()
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if rms > -90.0 { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        horizontal_led_meter(ui, rms, 220.0, 18.0, 18);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if console_button(ui, "EQ", false, ACCENT_EMERALD, false).clicked() {
+                                sel.active_zone = idx;
+                                *next_tab = Some(ConsoleTab::OutputEq);
+                            }
+                            if console_button(ui, "Crossover", false, ACCENT_AMBER, false).clicked() {
+                                sel.active_zone = idx;
+                                *next_tab = Some(ConsoleTab::Crossover);
+                            }
+                            if console_button(ui, "Amp & Delay", false, ACCENT_VIOLET_BRIGHT, false).clicked() {
+                                sel.active_zone = idx;
+                                *next_tab = Some(ConsoleTab::Amplifiers);
+                            }
+                        });
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
     });
 
     dirty
