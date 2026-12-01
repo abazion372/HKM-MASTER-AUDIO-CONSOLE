@@ -349,6 +349,7 @@ impl eframe::App for HkmNativeConsoleApp {
 
                 let mut rescan = false;
                 let mut save_now = false;
+                let mut next_stage: Option<ConsoleStage> = None;
                 let changed = match self.stage {
                     ConsoleStage::MixingInputs => render_stage_mixing(
                         ui,
@@ -357,6 +358,7 @@ impl eframe::App for HkmNativeConsoleApp {
                         &self.devices,
                         &self.meters,
                         self.running,
+                        &mut next_stage,
                     ),
                     ConsoleStage::DspProcessing => render_stage_dsp(
                         ui,
@@ -390,6 +392,9 @@ impl eframe::App for HkmNativeConsoleApp {
                     ),
                 };
 
+                if let Some(st) = next_stage {
+                    self.stage = st;
+                }
                 if changed {
                     self.config_dirty = true;
                 }
