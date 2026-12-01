@@ -268,6 +268,14 @@ impl ClarityModel {
     }
 }
 
+fn default_sub_mid_hz() -> f64 {
+    85.0
+}
+
+fn default_mid_high_hz() -> f64 {
+    2500.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZoneModel {
     pub id: String,
@@ -286,6 +294,29 @@ pub struct ZoneModel {
     pub lpf_enabled: bool,
     pub lpf_hz: f64,
     pub lpf_lr24: bool,
+    /// Per-rail 3-Way LR24 Crossover & Super Bass (strictly isolated to this channel/rail!)
+    #[serde(default)]
+    pub three_way_enabled: bool,
+    #[serde(default = "default_sub_mid_hz")]
+    pub three_way_sub_mid_hz: f64,
+    #[serde(default = "default_mid_high_hz")]
+    pub three_way_mid_high_hz: f64,
+    #[serde(default)]
+    pub three_way_sub_gain_db: f64,
+    #[serde(default)]
+    pub three_way_mid_gain_db: f64,
+    #[serde(default)]
+    pub three_way_high_gain_db: f64,
+    #[serde(default)]
+    pub three_way_sub_delay_ms: f64,
+    #[serde(default)]
+    pub three_way_mid_delay_ms: f64,
+    #[serde(default)]
+    pub three_way_high_delay_ms: f64,
+    #[serde(default)]
+    pub super_bass_enabled: bool,
+    #[serde(default)]
+    pub super_bass_boost_db: f64,
     pub limiter_enabled: bool,
     pub limiter_ceiling_db: f64,
     pub standby: bool,
@@ -339,6 +370,17 @@ impl ZoneModel {
                 lpf_enabled: lpf_on,
                 lpf_hz,
                 lpf_lr24: true,
+                three_way_enabled: false,
+                three_way_sub_mid_hz: 85.0,
+                three_way_mid_high_hz: 2500.0,
+                three_way_sub_gain_db: 0.0,
+                three_way_mid_gain_db: 0.0,
+                three_way_high_gain_db: 0.0,
+                three_way_sub_delay_ms: 0.0,
+                three_way_mid_delay_ms: 0.0,
+                three_way_high_delay_ms: 0.0,
+                super_bass_enabled: false,
+                super_bass_boost_db: 0.0,
                 limiter_enabled: true,
                 limiter_ceiling_db: -1.0,
                 standby: false,
@@ -378,17 +420,6 @@ pub struct ConsoleState {
     pub limiter_release_ms: f64,
     pub geq31_enabled: bool,
     pub geq31_gains: Vec<f64>,
-    pub bus_xover_enabled: bool,
-    pub bus_xover_sub_mid_hz: f64,
-    pub bus_xover_mid_high_hz: f64,
-    pub bus_xover_sub_gain_db: f64,
-    pub bus_xover_mid_gain_db: f64,
-    pub bus_xover_high_gain_db: f64,
-    pub bus_xover_sub_delay_ms: f64,
-    pub bus_xover_mid_delay_ms: f64,
-    pub bus_xover_high_delay_ms: f64,
-    pub super_bass_enabled: bool,
-    pub super_bass_boost_db: f64,
     pub zones: Vec<ZoneModel>,
     pub output_endpoint_id: String,
     pub exclusive_mode: bool,
@@ -428,17 +459,6 @@ impl Default for ConsoleState {
             limiter_release_ms: 80.0,
             geq31_enabled: false,
             geq31_gains: vec![0.0; 31],
-            bus_xover_enabled: false,
-            bus_xover_sub_mid_hz: 85.0,
-            bus_xover_mid_high_hz: 2500.0,
-            bus_xover_sub_gain_db: 0.0,
-            bus_xover_mid_gain_db: 0.0,
-            bus_xover_high_gain_db: 0.0,
-            bus_xover_sub_delay_ms: 0.0,
-            bus_xover_mid_delay_ms: 0.0,
-            bus_xover_high_delay_ms: 0.0,
-            super_bass_enabled: false,
-            super_bass_boost_db: 0.0,
             zones: ZoneModel::default_zones(),
             output_endpoint_id: "default".into(),
             exclusive_mode: false,
@@ -567,6 +587,32 @@ impl ConsoleState {
                         OutputCrossoverSlope::LR12
                     },
                 }),
+                active_crossover: Some(ActiveCrossoverConfig {
+                    enabled: z.three_way_enabled,
+                    sub_to_mid_hz: z.three_way_sub_mid_hz,
+                    mid_to_high_hz: z.three_way_mid_high_hz,
+                    sub: CrossoverBandConfig {
+                        gain_db: z.three_way_sub_gain_db,
+                        delay_ms: z.three_way_sub_delay_ms,
+                        ..Default::default()
+                    },
+                    mid: CrossoverBandConfig {
+                        gain_db: z.three_way_mid_gain_db,
+                        delay_ms: z.three_way_mid_delay_ms,
+                        ..Default::default()
+                    },
+                    high: CrossoverBandConfig {
+                        gain_db: z.three_way_high_gain_db,
+                        delay_ms: z.three_way_high_delay_ms,
+                        ..Default::default()
+                    },
+                    super_bass: Some(SuperBassConfig {
+                        enabled: z.super_bass_enabled,
+                        boost_db: z.super_bass_boost_db,
+                        mode: 0,
+                        sub_infrasound_hpf_hz: 28.0,
+                    }),
+                }),
                 amp: Some(OutputAmpConfig {
                     limiter_enabled: z.limiter_enabled,
                     limiter_ceiling_db: z.limiter_ceiling_db,
@@ -636,32 +682,9 @@ impl ConsoleState {
                         .map(|&g| GraphicEq31Band { gain_db: g })
                         .collect(),
                 },
-                crossover: ActiveCrossoverConfig {
-                    enabled: self.bus_xover_enabled,
-                    sub_to_mid_hz: self.bus_xover_sub_mid_hz,
-                    mid_to_high_hz: self.bus_xover_mid_high_hz,
-                    sub: CrossoverBandConfig {
-                        gain_db: self.bus_xover_sub_gain_db,
-                        delay_ms: self.bus_xover_sub_delay_ms,
-                        ..Default::default()
-                    },
-                    mid: CrossoverBandConfig {
-                        gain_db: self.bus_xover_mid_gain_db,
-                        delay_ms: self.bus_xover_mid_delay_ms,
-                        ..Default::default()
-                    },
-                    high: CrossoverBandConfig {
-                        gain_db: self.bus_xover_high_gain_db,
-                        delay_ms: self.bus_xover_high_delay_ms,
-                        ..Default::default()
-                    },
-                    super_bass: Some(SuperBassConfig {
-                        enabled: self.super_bass_enabled,
-                        boost_db: self.super_bass_boost_db,
-                        mode: 0,
-                        sub_infrasound_hpf_hz: 28.0,
-                    }),
-                },
+                // Global Master Bus 3-Way crossover stays OFF; each OutputRail owns its
+                // own isolated 3-Way LR24 Crossover & Super Bass so rails never bleed!
+                crossover: ActiveCrossoverConfig::default(),
                 clean_standby: CleanStandbyConfig {
                     dc_blocker_enabled: self.dc_blocker_enabled,
                     adaptive_standby_gate: false,

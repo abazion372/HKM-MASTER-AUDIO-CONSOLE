@@ -1370,31 +1370,67 @@ pub fn render_stage_crossover(
             sized_col(ui, half_w, |ui| {
                 rack_card(ui, ACCENT_CYAN, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("MASTER 3-WAY LR24 CROSSOVER & SUPER BASS").monospace().size(10.5).strong().color(ACCENT_CYAN));
+                        ui.label(
+                            RichText::new(format!(
+                                "RAIL 3-WAY LR24 & SUPER BASS · {}",
+                                z.name.to_uppercase()
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .strong()
+                            .color(ACCENT_CYAN),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if console_button(ui, if state.bus_xover_enabled { "3-WAY ON" } else { "BYPASS" }, state.bus_xover_enabled, ACCENT_EMERALD, locked).clicked() {
-                                state.bus_xover_enabled = !state.bus_xover_enabled;
+                            if console_button(
+                                ui,
+                                if z.three_way_enabled { "3-WAY ON" } else { "BYPASS" },
+                                z.three_way_enabled,
+                                ACCENT_EMERALD,
+                                locked,
+                            )
+                            .clicked()
+                            {
+                                z.three_way_enabled = !z.three_way_enabled;
                                 dirty = true;
                             }
                         });
                     });
                     ui.add_space(8.0);
-                    let xd = locked || !state.bus_xover_enabled;
+                    let xd = locked || !z.three_way_enabled;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if rotary_knob(ui, "SUB/MID", &mut state.bus_xover_sub_mid_hz, 40.0, 250.0, 85.0, "Hz", ACCENT_AMBER, 48.0, xd) { dirty = true; }
-                        if rotary_knob(ui, "MID/HI", &mut state.bus_xover_mid_high_hz, 800.0, 8000.0, 2500.0, "Hz", ACCENT_CYAN, 48.0, xd) { dirty = true; }
-                        if rotary_knob(ui, "SUB GAIN", &mut state.bus_xover_sub_gain_db, -24.0, 12.0, 0.0, "dB", ACCENT_AMBER, 48.0, xd) { dirty = true; }
-                        if rotary_knob(ui, "MID GAIN", &mut state.bus_xover_mid_gain_db, -24.0, 12.0, 0.0, "dB", ACCENT_EMERALD, 48.0, xd) { dirty = true; }
-                        if rotary_knob(ui, "HI GAIN", &mut state.bus_xover_high_gain_db, -24.0, 12.0, 0.0, "dB", ACCENT_SKY, 48.0, xd) { dirty = true; }
+                        if rotary_knob(ui, "SUB/MID", &mut z.three_way_sub_mid_hz, 40.0, 250.0, 85.0, "Hz", ACCENT_AMBER, 48.0, xd) { dirty = true; }
+                        if rotary_knob(ui, "MID/HI", &mut z.three_way_mid_high_hz, 800.0, 8000.0, 2500.0, "Hz", ACCENT_CYAN, 48.0, xd) { dirty = true; }
+                        if rotary_knob(ui, "SUB GAIN", &mut z.three_way_sub_gain_db, -24.0, 12.0, 0.0, "dB", ACCENT_AMBER, 48.0, xd) { dirty = true; }
+                        if rotary_knob(ui, "MID GAIN", &mut z.three_way_mid_gain_db, -24.0, 12.0, 0.0, "dB", ACCENT_EMERALD, 48.0, xd) { dirty = true; }
+                        if rotary_knob(ui, "HI GAIN", &mut z.three_way_high_gain_db, -24.0, 12.0, 0.0, "dB", ACCENT_SKY, 48.0, xd) { dirty = true; }
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if console_button(ui, if state.super_bass_enabled { "SUPER BASS ON" } else { "SUPER BASS OFF" }, state.super_bass_enabled, ACCENT_AMBER, xd).clicked() {
-                            state.super_bass_enabled = !state.super_bass_enabled;
+                        if console_button(
+                            ui,
+                            if z.super_bass_enabled { "SUPER BASS ON" } else { "SUPER BASS OFF" },
+                            z.super_bass_enabled,
+                            ACCENT_AMBER,
+                            xd,
+                        )
+                        .clicked()
+                        {
+                            z.super_bass_enabled = !z.super_bass_enabled;
                             dirty = true;
                         }
-                        if rotary_knob(ui, "SUB BOOST", &mut state.super_bass_boost_db, 0.0, 12.0, 0.0, "dB", ACCENT_AMBER, 46.0, xd || !state.super_bass_enabled) {
+                        if rotary_knob(
+                            ui,
+                            "SUB BOOST",
+                            &mut z.super_bass_boost_db,
+                            0.0,
+                            12.0,
+                            0.0,
+                            "dB",
+                            ACCENT_AMBER,
+                            46.0,
+                            xd || !z.super_bass_enabled,
+                        ) {
                             dirty = true;
                         }
                     });

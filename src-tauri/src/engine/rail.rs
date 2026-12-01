@@ -12,10 +12,202 @@
 //!    the filter stages instead of leaving 1000 Hz Allpass phase shifters in path!
 
 use super::dsp::*;
-use super::params::{OutputCrossoverSlope, SpeakerZone};
+use super::params::{ActiveCrossoverConfig, OutputCrossoverSlope, SpeakerZone};
 
 const GAIN_TAU: f32 = 0.015;
 const BYPASS_TAU: f32 = 0.012;
+const BUTTERWORTH_Q_DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// Heap-boxed per-rail 3-Way LR24 Crossover & Super Bass (strictly isolated to one OutputRail).
+struct RailThreeWayCrossover {
+    active: bool,
+    sub_lp1: SmoothBiquad,
+    sub_lp2: SmoothBiquad,
+    sub_ap: SmoothBiquad,
+    sub_hpf: SmoothBiquad,
+    super_bass: SmoothBiquad,
+    sub_gain: Smoother,
+    sub_delay: DelayLine,
+    mid_hp1: SmoothBiquad,
+    mid_hp2: SmoothBiquad,
+    mid_lp1: SmoothBiquad,
+    mid_lp2: SmoothBiquad,
+    mid_gain: Smoother,
+    mid_delay: DelayLine,
+    high_hp1: SmoothBiquad,
+    high_hp2: SmoothBiquad,
+    high_gain: Smoother,
+    high_delay: DelayLine,
+    bypass_gain: Smoother,
+    sub_buf: Vec<(f32, f32)>,
+    mid_buf: Vec<(f32, f32)>,
+    high_buf: Vec<(f32, f32)>,
+}
+
+impl RailThreeWayCrossover {
+    fn new(fs: f32) -> Self {
+        let mk = |kind, f, q, g, q_db| SmoothBiquad::new(kind, fs, f, q, g, q_db);
+        let mut sub_hpf = mk(BiquadKind::Highpass, 28.0, BUTTERWORTH_Q_DB, 0.0, false);
+        sub_hpf.snap_bypassed(true);
+        RailThreeWayCrossover {
+            active: false,
+            sub_lp1: mk(BiquadKind::Lowpass, 85.0, BUTTERWORTH_Q_DB, 0.0, false),
+            sub_lp2: mk(BiquadKind::Lowpass, 85.0, BUTTERWORTH_Q_DB, 0.0, false),
+            sub_ap: mk(BiquadKind::Allpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, false),
+            sub_hpf,
+            super_bass: mk(BiquadKind::Peaking, 63.0, 2.5, 0.0, false),
+            sub_gain: Smoother::new(0.0, GAIN_TAU),
+            sub_delay: DelayLine::new(fs, 0.2),
+            mid_hp1: mk(BiquadKind::Highpass, 85.0, BUTTERWORTH_Q_DB, 0.0, false),
+            mid_hp2: mk(BiquadKind::Highpass, 85.0, BUTTERWORTH_Q_DB, 0.0, false),
+            mid_lp1: mk(BiquadKind::Lowpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, false),
+            mid_lp2: mk(BiquadKind::Lowpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, false),
+            mid_gain: Smoother::new(0.0, GAIN_TAU),
+            mid_delay: DelayLine::new(fs, 0.2),
+            high_hp1: mk(BiquadKind::Highpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, false),
+            high_hp2: mk(BiquadKind::Highpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, false),
+            high_gain: Smoother::new(0.0, GAIN_TAU),
+            high_delay: DelayLine::new(fs, 0.2),
+            bypass_gain: Smoother::new(1.0, GAIN_TAU),
+            sub_buf: Vec::with_capacity(256),
+            mid_buf: Vec::with_capacity(256),
+            high_buf: Vec::with_capacity(256),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sub_lp1.reset_and_snap();
+        self.sub_lp2.reset_and_snap();
+        self.sub_ap.reset_and_snap();
+        self.sub_hpf.reset_and_snap();
+        self.super_bass.reset_and_snap();
+        self.sub_delay.reset();
+        self.mid_hp1.reset_and_snap();
+        self.mid_hp2.reset_and_snap();
+        self.mid_lp1.reset_and_snap();
+        self.mid_lp2.reset_and_snap();
+        self.mid_delay.reset();
+        self.high_hp1.reset_and_snap();
+        self.high_hp2.reset_and_snap();
+        self.high_delay.reset();
+    }
+
+    fn apply(&mut self, x: &ActiveCrossoverConfig) {
+        let nyq = (nominal_fs() * 0.45).max(4000.0);
+        self.active = x.enabled;
+        let sub_to_mid = x.sub_to_mid_hz.clamp(40.0, (nyq as f64) * 0.4) as f32;
+        let mid_to_high = x
+            .mid_to_high_hz
+            .clamp((sub_to_mid + 200.0) as f64, nyq as f64) as f32;
+        self.sub_lp1.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.sub_lp2.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.sub_ap.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.mid_hp1.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.mid_hp2.set(sub_to_mid, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.mid_lp1.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.mid_lp2.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.high_hp1.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        self.high_hp2.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+
+        let sb = x.super_bass.unwrap_or_default();
+        let (sb_f, sb_q) = match sb.mode {
+            0 => (63.0f32, 2.5f32),
+            1 => (40.0, 1.8),
+            _ => (45.0, 1.8),
+        };
+        let sb_gain = if sb.enabled {
+            sb.boost_db.clamp(-12.0, 12.0) as f32
+        } else {
+            0.0
+        };
+        self.super_bass.set(sb_f, sb_q, sb_gain, GAIN_TAU);
+        let infra_on = sb.enabled && sb.sub_infrasound_hpf_hz > 15.0;
+        self.sub_hpf.set_bypassed(!infra_on);
+        if infra_on {
+            let infra = sb.sub_infrasound_hpf_hz.clamp(15.0, 80.0) as f32;
+            self.sub_hpf.set(infra, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+        }
+
+        let any_solo = x.sub.solo || x.mid.solo || x.high.solo;
+        let band_gain = |b: &super::params::CrossoverBandConfig| -> f32 {
+            let muted = b.mute || (any_solo && !b.solo);
+            let g = if muted {
+                0.0
+            } else {
+                db_to_gain_f32(b.gain_db.clamp(-36.0, 12.0) as f32)
+            };
+            g * if b.polarity_inverted { -1.0 } else { 1.0 }
+        };
+        self.sub_gain
+            .set_target(if self.active { band_gain(&x.sub) } else { 0.0 });
+        self.mid_gain
+            .set_target(if self.active { band_gain(&x.mid) } else { 0.0 });
+        self.high_gain
+            .set_target(if self.active { band_gain(&x.high) } else { 0.0 });
+        self.bypass_gain
+            .set_target(if self.active { 0.0 } else { 1.0 });
+        self.sub_delay
+            .set_delay_sec((x.sub.delay_ms / 1000.0).clamp(0.0, 0.2) as f32, 0.025);
+        self.mid_delay
+            .set_delay_sec((x.mid.delay_ms / 1000.0).clamp(0.0, 0.2) as f32, 0.025);
+        self.high_delay
+            .set_delay_sec((x.high.delay_ms / 1000.0).clamp(0.0, 0.2) as f32, 0.025);
+    }
+
+    fn max_active_delay_sec(&self) -> f64 {
+        self.sub_delay
+            .max_active_delay_sec()
+            .max(self.mid_delay.max_active_delay_sec())
+            .max(self.high_delay.max_active_delay_sec())
+    }
+
+    fn process(&mut self, block: &mut [(f32, f32)], fs: f64) {
+        let run = self.active
+            || !self.bypass_gain.is_settled()
+            || self.bypass_gain.value_f64() < 0.999;
+        if !run {
+            return;
+        }
+        self.sub_buf.clear();
+        self.sub_buf.extend_from_slice(block);
+        self.sub_lp1.process_block(&mut self.sub_buf);
+        self.sub_lp2.process_block(&mut self.sub_buf);
+        self.sub_ap.process_block(&mut self.sub_buf);
+        self.sub_hpf.process_block(&mut self.sub_buf);
+        self.super_bass.process_block(&mut self.sub_buf);
+        self.sub_delay.process_block(&mut self.sub_buf);
+
+        self.mid_buf.clear();
+        self.mid_buf.extend_from_slice(block);
+        self.mid_hp1.process_block(&mut self.mid_buf);
+        self.mid_hp2.process_block(&mut self.mid_buf);
+        self.mid_lp1.process_block(&mut self.mid_buf);
+        self.mid_lp2.process_block(&mut self.mid_buf);
+        self.mid_delay.process_block(&mut self.mid_buf);
+
+        self.high_buf.clear();
+        self.high_buf.extend_from_slice(block);
+        self.high_hp1.process_block(&mut self.high_buf);
+        self.high_hp2.process_block(&mut self.high_buf);
+        self.high_delay.process_block(&mut self.high_buf);
+
+        let a_bp = self.bypass_gain.sample_alpha(fs);
+        let a_s = self.sub_gain.sample_alpha(fs);
+        let a_m = self.mid_gain.sample_alpha(fs);
+        let a_h = self.high_gain.sample_alpha(fs);
+        for (i, dst) in block.iter_mut().enumerate() {
+            let bp = self.bypass_gain.next_sample(a_bp) as f32;
+            let gs = self.sub_gain.next_sample(a_s) as f32;
+            let gm = self.mid_gain.next_sample(a_m) as f32;
+            let gh = self.high_gain.next_sample(a_h) as f32;
+            let (wl, wr) = *dst;
+            *dst = (
+                wl * bp + self.sub_buf[i].0 * gs + self.mid_buf[i].0 * gm + self.high_buf[i].0 * gh,
+                wr * bp + self.sub_buf[i].1 * gs + self.mid_buf[i].1 * gm + self.high_buf[i].1 * gh,
+            );
+        }
+    }
+}
 
 pub const OUTPUT_EQ_20_FREQUENCIES: [f32; 20] = [
     31.0, 50.0, 80.0, 125.0, 180.0, 250.0, 350.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2800.0,
@@ -29,6 +221,7 @@ pub struct OutputRail {
     hpf_b: SmoothBiquad,
     lpf_a: SmoothBiquad,
     lpf_b: SmoothBiquad,
+    three_way: Option<Box<RailThreeWayCrossover>>,
     delay: DelayLine,
     amp_gain: Smoother,
     bypass_mute_gain: Smoother,
@@ -75,6 +268,7 @@ impl OutputRail {
             hpf_b,
             lpf_a,
             lpf_b,
+            three_way: None,
             delay: DelayLine::new(fs, 2.0),
             amp_gain: Smoother::new(1.0, GAIN_TAU),
             bypass_mute_gain: Smoother::new(1.0, GAIN_TAU),
@@ -109,6 +303,9 @@ impl OutputRail {
         self.hpf_b.reset_and_snap();
         self.lpf_a.reset_and_snap();
         self.lpf_b.reset_and_snap();
+        if let Some(tw) = self.three_way.as_mut() {
+            tw.reset();
+        }
         self.delay.reset();
         self.limiter.reset();
         self.meter.reset();
@@ -215,6 +412,18 @@ impl OutputRail {
             self.lpf_b.set_bypassed(true);
         }
 
+        if let Some(ax) = zone.active_crossover.as_ref() {
+            if ax.enabled || self.three_way.is_some() {
+                let fs = nominal_fs();
+                let tw = self
+                    .three_way
+                    .get_or_insert_with(|| Box::new(RailThreeWayCrossover::new(fs)));
+                tw.apply(ax);
+            }
+        } else if let Some(tw) = self.three_way.as_mut() {
+            tw.apply(&ActiveCrossoverConfig::default());
+        }
+
         self.delay
             .set_delay_sec((zone.delay_ms / 1000.0).clamp(0.0, 2.0) as f32, 0.025);
 
@@ -260,7 +469,13 @@ impl OutputRail {
         // Zero-CPU digital-silence fast path (waits until delay + limiter + EQ tails decay!)
         if block_peak_abs(block) < SILENCE_THRESH {
             self.silent_samples = self.silent_samples.saturating_add(block.len());
-            let tail_samples = ((0.25 + self.delay.max_active_delay_sec()) * fs) as usize;
+            let extra_delay = self
+                .three_way
+                .as_ref()
+                .map(|tw| tw.max_active_delay_sec())
+                .unwrap_or(0.0);
+            let tail_samples =
+                ((0.25 + self.delay.max_active_delay_sec().max(extra_delay)) * fs) as usize;
             if self.silent_samples > tail_samples
                 && self.amp_gain.is_settled()
                 && self.bypass_mute_gain.is_settled()
@@ -275,6 +490,9 @@ impl OutputRail {
                     self.hpf_b.reset_and_snap();
                     self.lpf_a.reset_and_snap();
                     self.lpf_b.reset_and_snap();
+                    if let Some(tw) = self.three_way.as_mut() {
+                        tw.reset();
+                    }
                     self.delay.reset();
                     self.limiter.reset();
                     self.sleeping = true;
@@ -321,6 +539,9 @@ impl OutputRail {
             self.hpf_b.reset_and_snap();
             self.lpf_a.reset_and_snap();
             self.lpf_b.reset_and_snap();
+            if let Some(tw) = self.three_way.as_mut() {
+                tw.reset();
+            }
         }
 
         let need_blend = !self.chain_gate.is_settled()
@@ -343,6 +564,9 @@ impl OutputRail {
         self.hpf_b.process_block(block);
         self.lpf_a.process_block(block);
         self.lpf_b.process_block(block);
+        if let Some(tw) = self.three_way.as_mut() {
+            tw.process(block, fs);
+        }
         self.delay.process_block(block);
 
         // Per-sample smoothed Amp Gain STRICTLY BEFORE TruePeakLimiter!

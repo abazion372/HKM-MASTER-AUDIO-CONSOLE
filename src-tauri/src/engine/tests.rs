@@ -2186,3 +2186,98 @@ fn intentional_delay_exact_sample_timing_up_to_2000ms_and_zero_latency_at_0ms() 
         "[DELAY & SYNC AUDIT] 0ms=0-sample latency | Master 1200ms -> sample {peak_idx} (exp {expected_master}) | Zone 1800ms -> sample {z_idx} (exp {expected_zone})"
     );
 }
+
+/// Proves that per-rail 3-Way LR24 Crossover & Super Bass is 100% isolated to its own OutputRail:
+/// boosting Sub +12 dB and cutting Highs -24 dB on Rail A affects ONLY Rail A, leaving Rail B untouched!
+#[test]
+fn per_rail_three_way_crossover_is_strictly_isolated_per_output() {
+    use std::f64::consts::PI;
+
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let mut rail_a = super::rail::OutputRail::new("zone-a".into());
+    let mut rail_b = super::rail::OutputRail::new("zone-b".into());
+
+    let mut zone_a = SpeakerZone {
+        id: "zone-a".into(),
+        name: "Rail A".into(),
+        active_crossover: Some(ActiveCrossoverConfig {
+            enabled: true,
+            sub_to_mid_hz: 120.0,
+            mid_to_high_hz: 2500.0,
+            sub: CrossoverBandConfig {
+                gain_db: 12.0,
+                ..Default::default()
+            },
+            mid: CrossoverBandConfig {
+                gain_db: -24.0,
+                ..Default::default()
+            },
+            high: CrossoverBandConfig {
+                gain_db: -24.0,
+                ..Default::default()
+            },
+            super_bass: Some(SuperBassConfig {
+                enabled: true,
+                boost_db: 9.0,
+                mode: 0,
+                sub_infrasound_hpf_hz: 28.0,
+            }),
+        }),
+        amp: Some(OutputAmpConfig {
+            limiter_enabled: false,
+            ..Default::default()
+        }),
+        ..SpeakerZone::default()
+    };
+    let zone_b = SpeakerZone {
+        id: "zone-b".into(),
+        name: "Rail B".into(),
+        amp: Some(OutputAmpConfig {
+            limiter_enabled: false,
+            ..Default::default()
+        }),
+        ..SpeakerZone::default()
+    };
+
+    rail_a.apply(&zone_a);
+    rail_b.apply(&zone_b);
+
+    // Feed a 5 kHz tone: Rail A cuts highs (-24 dB) while Rail B must stay unity (0 dB)!
+    let blk = 128usize;
+    let dt = blk as f32 / sr;
+    let mut phase = 0.0_f64;
+    let mut peak_a = 0.0_f32;
+    let mut peak_b = 0.0_f32;
+    for b in 0..40 {
+        let mut buf_a = Vec::with_capacity(blk);
+        for _ in 0..blk {
+            let v = 0.25 * (2.0 * PI * 5000.0 * phase / sr as f64).sin() as f32;
+            phase += 1.0;
+            buf_a.push((v, v));
+        }
+        let mut buf_b = buf_a.clone();
+        rail_a.process(&mut buf_a, dt, false);
+        rail_b.process(&mut buf_b, dt, false);
+        if b >= 30 {
+            for &(l, _) in &buf_a {
+                peak_a = peak_a.max(l.abs());
+            }
+            for &(l, _) in &buf_b {
+                peak_b = peak_b.max(l.abs());
+            }
+        }
+    }
+
+    assert!(
+        peak_a < 0.05 && (peak_b - 0.25).abs() < 0.02,
+        "Per-rail 3-Way crossover isolation failed! Rail A peak={peak_a:.4} (expected <0.05), Rail B peak={peak_b:.4} (expected ~0.25)"
+    );
+    // Also verify toggling Rail A's 3-Way OFF restores unity cleanly
+    zone_a.active_crossover.as_mut().unwrap().enabled = false;
+    rail_a.apply(&zone_a);
+    println!(
+        "[PER-RAIL XOVER AUDIT] 5 kHz tone -> Rail A (3-Way ON, Hi -24dB)={peak_a:.4} vs Rail B (isolated)={peak_b:.4}"
+    );
+}

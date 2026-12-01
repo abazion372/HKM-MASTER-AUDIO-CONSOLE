@@ -13,6 +13,7 @@ pub mod engine;
 mod state;
 mod ui_home;
 mod ui_stages;
+mod updater;
 mod widgets;
 mod win_rt;
 
@@ -30,10 +31,13 @@ use ui_stages::{
     render_stage_mixing, render_stage_speakers, render_tab_inputs, render_tab_speakers,
     SpectrumData, UiSelection,
 };
+use updater::{AutoUpdater, UpdateStatus, CURRENT_VERSION};
 use widgets::*;
 
 struct HkmNativeConsoleApp {
     engine: Arc<NativeEngine>,
+    updater: AutoUpdater,
+    show_update_modal: bool,
     state: ConsoleState,
     tab: ConsoleTab,
     sel: UiSelection,
@@ -59,11 +63,15 @@ impl HkmNativeConsoleApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_studio_theme(&cc.egui_ctx);
         let engine = NativeEngine::new();
+        let updater = AutoUpdater::new();
+        updater.check_async(); // Automatic non-blocking background update scan on startup
         let state = ConsoleState::load_from_disk();
         let devices = enumerate_devices();
         let ram_mb = win_rt::current_process_ram_mb();
         HkmNativeConsoleApp {
             engine,
+            updater,
+            show_update_modal: false,
             state,
             tab: ConsoleTab::Home,
             sel: UiSelection::default(),
@@ -336,6 +344,48 @@ impl eframe::App for HkmNativeConsoleApp {
                                 Err(e) => self.last_error = Some(format!("Save failed: {e}")),
                             }
                         }
+
+                        // Auto-Update Scanner Pill (mirrors former v1.4.2 top-bar badge)
+                        let upd_status = self.updater.status();
+                        let (upd_lbl, upd_active, upd_col) = match &upd_status {
+                            UpdateStatus::Checking => ("Scanning...".to_string(), false, ACCENT_CYAN),
+                            UpdateStatus::Available(info) => (
+                                format!("⬆ Update v{}", info.version),
+                                true,
+                                ACCENT_VIOLET_BRIGHT,
+                            ),
+                            UpdateStatus::Downloading { progress, .. } => (
+                                format!("Downloading {:.0}%", progress * 100.0),
+                                true,
+                                ACCENT_AMBER,
+                            ),
+                            UpdateStatus::ReadyToInstall { version, .. } => (
+                                format!("Install v{}", version),
+                                true,
+                                ACCENT_EMERALD,
+                            ),
+                            UpdateStatus::UpToDate => (
+                                format!("✓ v{CURRENT_VERSION}"),
+                                false,
+                                ACCENT_EMERALD,
+                            ),
+                            UpdateStatus::Error(_) => ("Update Check".to_string(), false, TEXT_MUTED),
+                            UpdateStatus::Idle => (format!("v{CURRENT_VERSION}"), false, TEXT_MUTED),
+                        };
+                        if console_button(ui, &upd_lbl, upd_active, upd_col, false).clicked() {
+                            match upd_status {
+                                UpdateStatus::Available(_)
+                                | UpdateStatus::Downloading { .. }
+                                | UpdateStatus::ReadyToInstall { .. }
+                                | UpdateStatus::Error(_) => {
+                                    self.show_update_modal = true;
+                                }
+                                _ => {
+                                    self.updater.check_async();
+                                    self.show_update_modal = true;
+                                }
+                            }
+                        }
                     });
                 });
             });
@@ -483,13 +533,111 @@ impl eframe::App for HkmNativeConsoleApp {
                 }
             });
 
+        // Auto-Update Modal (mirrors former UpdateNotificationModal with Ed25519 verification!)
+        if self.show_update_modal {
+            let mut open = self.show_update_modal;
+            let status = self.updater.status();
+            let mut trigger_exit = false;
+            egui::Window::new("HKM Audio System — Software Updater")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([440.0, 210.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("Installed Version: v{CURRENT_VERSION} (Pure Native 64-Bit)"))
+                            .monospace()
+                            .size(11.0)
+                            .color(ACCENT_CYAN),
+                    );
+                    ui.add_space(6.0);
+                    match status {
+                        UpdateStatus::Checking => {
+                            ui.label(RichText::new("Scanning GitHub Releases for signed updates...").color(TEXT_PRIMARY));
+                        }
+                        UpdateStatus::UpToDate | UpdateStatus::Idle => {
+                            ui.label(RichText::new("● HKM Audio System is up to date.").strong().color(ACCENT_EMERALD));
+                            ui.add_space(8.0);
+                            if console_button(ui, "Scan Again", false, ACCENT_CYAN, false).clicked() {
+                                self.updater.check_async();
+                            }
+                        }
+                        UpdateStatus::Available(info) => {
+                            ui.label(
+                                RichText::new(format!("New signed release available: v{}", info.version))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(ACCENT_VIOLET_BRIGHT),
+                            );
+                            if let Some(d) = &info.pub_date {
+                                ui.label(RichText::new(format!("Published: {d}")).size(10.0).color(TEXT_MUTED));
+                            }
+                            ui.add_space(6.0);
+                            if !info.notes.trim().is_empty() {
+                                egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
+                                    ui.label(RichText::new(&info.notes).size(10.5).color(TEXT_PRIMARY));
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if console_button(ui, "Download & Verify (Ed25519)", true, ACCENT_VIOLET, false).clicked() {
+                                    self.updater.download_and_verify_async(info.clone());
+                                }
+                                if console_button(ui, "Later", false, TEXT_MUTED, false).clicked() {
+                                    self.show_update_modal = false;
+                                }
+                            });
+                        }
+                        UpdateStatus::Downloading { version, progress } => {
+                            ui.label(RichText::new(format!("Downloading & verifying v{version}...")).color(ACCENT_AMBER));
+                            ui.add(egui::ProgressBar::new(progress).show_percentage());
+                        }
+                        UpdateStatus::ReadyToInstall { version, installer_path } => {
+                            ui.label(
+                                RichText::new(format!("✓ v{version} signature verified (Minisign Ed25519)"))
+                                    .strong()
+                                    .color(ACCENT_EMERALD),
+                            );
+                            ui.add_space(8.0);
+                            if console_button(ui, "Install Update & Restart", true, ACCENT_EMERALD, false).clicked() {
+                                match AutoUpdater::launch_installer(&installer_path) {
+                                    Ok(()) => trigger_exit = true,
+                                    Err(e) => self.last_error = Some(e),
+                                }
+                            }
+                        }
+                        UpdateStatus::Error(err) => {
+                            ui.label(RichText::new(err).size(10.5).color(ACCENT_ROSE));
+                            ui.add_space(8.0);
+                            if console_button(ui, "Retry Scan", false, ACCENT_CYAN, false).clicked() {
+                                self.updater.check_async();
+                            }
+                        }
+                    }
+                });
+            if !open {
+                self.show_update_modal = false;
+            }
+            if trigger_exit {
+                self.stop_engine();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
         // Zero-heat adaptive repaint scheduler:
-        // - Minimized / Stopped: 0 Hz (zero idle heat!)
+        // - Minimized / Stopped: 0 Hz (zero idle heat!), except while checking/downloading update
         // - Running + live audio: 30 Hz smooth hardware LED meters
         // - Running + silence: 4 Hz
-        if !minimized && self.running {
+        let updater_busy = matches!(
+            self.updater.status(),
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        );
+        if !minimized && (self.running || updater_busy) {
             let is_silent = self.meters.pre_rms_db <= -90.0 && self.meters.post_rms_db <= -90.0;
-            let delay = if is_silent {
+            let delay = if !self.running {
+                Duration::from_millis(200)
+            } else if is_silent {
                 Duration::from_millis(250)
             } else {
                 Duration::from_millis(33)
@@ -499,12 +647,40 @@ impl eframe::App for HkmNativeConsoleApp {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../../src-tauri/icons/128x128.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes.as_slice()));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in buf[..info.buffer_size()].chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("HKM Audio System v2.0 — Pure Native 64-Bit Console")
+        .with_inner_size([1360.0, 820.0])
+        .with_min_inner_size([1060.0, 680.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("HKM Audio System v2.0 — Pure Native 64-Bit Console")
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([1060.0, 680.0]),
+        viewport,
         vsync: true,
         ..Default::default()
     };

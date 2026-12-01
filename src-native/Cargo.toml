@@ -6,10 +6,14 @@ authors = ["HKM Audio Systems"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.77"
+build = "build.rs"
 
 [[bin]]
-name = "hkm-console-v2"
+name = "hkm-audio-system"
 path = "src/main.rs"
+
+[build-dependencies]
+winres = "0.1"
 
 [dependencies]
 # Ultra-lean GPU-accelerated pure-Rust UI (Zero WebView2, Zero HTTP Server, Zero JS)
@@ -21,6 +25,13 @@ eframe = { version = "0.31", default-features = false, features = [
   "x11",
 ] }
 egui = "0.31"
+
+# Pure-Rust cryptographic auto-updater (GitHub latest.json + Minisign Ed25519)
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+minisign-verify = "0.2"
+base64 = "0.22"
+semver = "1"
+png = "0.17"
 
 # Shared HKM 64-bit native DSP engine dependencies (exact match with core engine)
 arc-swap = "1"

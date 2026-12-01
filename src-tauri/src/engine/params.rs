@@ -581,6 +581,8 @@ pub struct SpeakerZone {
     pub eq_enabled: Option<bool>,
     pub eq_bands: Vec<EqBand>,
     pub crossover: Option<OutputCrossoverConfig>,
+    /// Optional per-rail 3-Way LR24 active crossover & Super Bass (strictly isolated to this rail).
+    pub active_crossover: Option<ActiveCrossoverConfig>,
     pub amp: Option<OutputAmpConfig>,
     pub hardware_output_id: Option<String>,
     /// `${deviceId}::jack::${slot}` discrete jack patch.
