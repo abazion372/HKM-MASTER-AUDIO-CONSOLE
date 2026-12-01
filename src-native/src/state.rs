@@ -6,11 +6,11 @@
 use crate::engine::fir::FirKernel;
 use crate::engine::params::{
     ActiveCrossoverConfig, AllPassPhaseBand, ClarityConfig, CleanStandbyConfig, CompressorConfig,
-    CrossoverBandConfig, DeEsserConfig, DspConfig, EngineConfig, EqBand, EqFilterType,
-    FxRackState, FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config, InputChannel,
-    LimiterConfig, MonitorParams, OutputAmpConfig, OutputCrossoverConfig, OutputCrossoverSlope,
-    QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig, SpeakerZone,
-    SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
+    CrossoverBandConfig, DeEsserConfig, DspConfig, EngineConfig, EngineDeviceInfo, EqBand,
+    EqFilterType, FxRackState, FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config,
+    InputChannel, LimiterConfig, MonitorParams, OutputAmpConfig, OutputCrossoverConfig,
+    OutputCrossoverSlope, QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig,
+    SpeakerZone, SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -101,7 +101,7 @@ pub struct ChannelModel {
 }
 
 impl ChannelModel {
-    pub fn default_channel(idx: usize) -> Self {
+    pub fn from_hardware(idx: usize, id: String, label: String, unmuted: bool) -> Self {
         let mut fx_slots = BTreeMap::new();
         let insert_slot =
             |map: &mut BTreeMap<String, FxPedalModel>, id: &str, pairs: &[(&str, f64)]| {
@@ -130,22 +130,17 @@ impl ChannelModel {
         insert_slot(&mut fx_slots, "delay", &[("mode", 0.0), ("subdivision", 2.0), ("bpm", 100.0), ("feedback", 0.35), ("mix", 0.35), ("tone", 3500.0)]);
         insert_slot(&mut fx_slots, "reverb", &[("type", 1.0), ("decay", 2.4), ("predelay", 20.0), ("mix", 0.3), ("lowCut", 140.0), ("highCut", 8000.0)]);
 
+        let is_loopback = id == crate::engine::io::DESKTOP_LOOPBACK_ID;
         ChannelModel {
             id: format!("ch-{}", idx + 1),
-            name: match idx {
-                0 => "Default Audio In".into(),
-                1 => "Lead Vocal Mic".into(),
-                2 => "Pastor / Pulpit".into(),
-                3 => "Keys / Media L/R".into(),
-                _ => format!("Input CH {}", idx + 1),
-            },
-            gain_db: 0.0,
+            name: label,
+            gain_db: if is_loopback { 0.0 } else { 24.0 },
             fader_db: 0.0,
-            mute: idx > 0,
+            mute: !unmuted,
             solo: false,
             pad_db: false,
             polarity_inverted: false,
-            hpf_hz: if idx == 0 { 20.0 } else { 80.0 },
+            hpf_hz: if is_loopback { 20.0 } else { 60.0 },
             pan: 0.0,
             comp_enabled: false,
             comp_threshold_db: -18.0,
@@ -154,11 +149,7 @@ impl ChannelModel {
             eq_mid_db: 0.0,
             eq_mid_freq_hz: 1200.0,
             eq_high_db: 0.0,
-            hardware_input_id: if idx == 0 {
-                crate::engine::io::DESKTOP_LOOPBACK_ID.into()
-            } else {
-                String::new()
-            },
+            hardware_input_id: id,
             fx_enabled: false,
             fx_slots,
         }
@@ -330,6 +321,15 @@ pub struct ZoneModel {
     pub limiter_ceiling_db: f64,
     pub standby: bool,
     pub hardware_output_id: String,
+    /// Whether this real hardware speaker output is actively routed ON (Primary is always routed).
+    #[serde(default = "default_true")]
+    pub routed_enabled: bool,
+    /// Detected physical channel count of this hardware speaker endpoint.
+    #[serde(skip)]
+    pub hw_channels: u32,
+    /// Detected native sample rate of this hardware speaker endpoint.
+    #[serde(skip)]
+    pub hw_sample_rate: u32,
     /// Discrete multichannel channel-pair patch (`""` = Auto, `"channels-0-1"`, `"channels-2-3"`, ...).
     #[serde(default)]
     pub output_channel_pair: String,
@@ -342,6 +342,79 @@ pub struct ZoneModel {
 }
 
 impl ZoneModel {
+    pub fn from_hardware_device(
+        idx: usize,
+        dev: &EngineDeviceInfo,
+        is_primary: bool,
+        in_count: usize,
+    ) -> Self {
+        let eq_bands: Vec<EqBandModel> = ZONE_EQ_20_HZ
+            .iter()
+            .enumerate()
+            .map(|(i, &hz)| EqBandModel {
+                enabled: true,
+                filter_type: if i == 0 {
+                    "lowshelf".into()
+                } else if i == 19 {
+                    "highshelf".into()
+                } else {
+                    "peaking".into()
+                },
+                frequency: hz,
+                gain_db: 0.0,
+                q: if i == 0 || i == 19 { 0.71 } else { 2.2 },
+            })
+            .collect();
+        let mut matrix_sends_db = vec![-96.0; in_count.max(1)];
+        matrix_sends_db[0] = 0.0;
+        ZoneModel {
+            id: format!("out-{}", idx + 1),
+            name: dev.label.clone(),
+            role: if is_primary { "main-lr".into() } else { "aux".into() },
+            level_db: 0.0,
+            delay_ms: 0.0,
+            mute: false,
+            polarity_inverted: false,
+            eq_enabled: true,
+            eq_bands,
+            xover_enabled: false,
+            hpf_enabled: false,
+            hpf_hz: 30.0,
+            hpf_lr24: true,
+            hpf_slope: "LR24".into(),
+            lpf_enabled: false,
+            lpf_hz: 20000.0,
+            lpf_lr24: true,
+            lpf_slope: "LR24".into(),
+            phase_ap: [AllPassPhaseBand::default(), AllPassPhaseBand::default()],
+            fir_enabled: false,
+            fir_label: String::new(),
+            fir_taps: Vec::new(),
+            fir_kernel: None,
+            three_way_enabled: false,
+            three_way_sub_mid_hz: 85.0,
+            three_way_mid_high_hz: 2500.0,
+            three_way_sub_gain_db: 0.0,
+            three_way_mid_gain_db: 0.0,
+            three_way_high_gain_db: 0.0,
+            three_way_sub_delay_ms: 0.0,
+            three_way_mid_delay_ms: 0.0,
+            three_way_high_delay_ms: 0.0,
+            super_bass_enabled: false,
+            super_bass_boost_db: 0.0,
+            limiter_enabled: true,
+            limiter_ceiling_db: -1.0,
+            standby: false,
+            hardware_output_id: dev.id.clone(),
+            routed_enabled: is_primary,
+            hw_channels: dev.channels.max(2),
+            hw_sample_rate: dev.sample_rate.max(44_100),
+            output_channel_pair: String::new(),
+            matrix_enabled: false,
+            matrix_sends_db,
+        }
+    }
+
     pub fn resolved_hpf_slope(&self) -> OutputCrossoverSlope {
         if !self.hpf_slope.is_empty() {
             OutputCrossoverSlope::from_code(&self.hpf_slope)
@@ -376,81 +449,6 @@ impl ZoneModel {
             self.fir_label.clone()
         };
         self.fir_kernel = Some(FirKernel::from_taps(id, &self.fir_taps, sample_rate, label));
-    }
-
-    pub fn default_zones() -> Vec<Self> {
-        let mk_eq = || -> Vec<EqBandModel> {
-            ZONE_EQ_20_HZ
-                .iter()
-                .enumerate()
-                .map(|(i, &hz)| EqBandModel {
-                    enabled: true,
-                    filter_type: if i == 0 {
-                        "lowshelf".into()
-                    } else if i == 19 {
-                        "highshelf".into()
-                    } else {
-                        "peaking".into()
-                    },
-                    frequency: hz,
-                    gain_db: 0.0,
-                    q: if i == 0 || i == 19 { 0.71 } else { 2.2 },
-                })
-                .collect()
-        };
-        let specs = [
-            ("zone-main", "Main PA L/R", "main-lr", false, 30.0, false, 20000.0),
-            ("zone-sub", "Subwoofer Array", "sub", true, 30.0, true, 90.0),
-            ("zone-delay", "Rear Delay Fill", "delay", true, 95.0, false, 20000.0),
-            ("zone-mon", "Stage Monitors", "monitor", true, 100.0, false, 18000.0),
-            ("zone-stream", "Broadcast / Stream", "livestream", false, 25.0, false, 20000.0),
-        ];
-        specs
-            .iter()
-            .map(|&(id, name, role, hpf_on, hpf_hz, lpf_on, lpf_hz)| ZoneModel {
-                id: id.into(),
-                name: name.into(),
-                role: role.into(),
-                level_db: 0.0,
-                delay_ms: 0.0,
-                mute: false,
-                polarity_inverted: false,
-                eq_enabled: true,
-                eq_bands: mk_eq(),
-                xover_enabled: hpf_on || lpf_on,
-                hpf_enabled: hpf_on,
-                hpf_hz,
-                hpf_lr24: true,
-                hpf_slope: "LR24".into(),
-                lpf_enabled: lpf_on,
-                lpf_hz,
-                lpf_lr24: true,
-                lpf_slope: "LR24".into(),
-                phase_ap: [AllPassPhaseBand::default(), AllPassPhaseBand::default()],
-                fir_enabled: false,
-                fir_label: String::new(),
-                fir_taps: Vec::new(),
-                fir_kernel: None,
-                three_way_enabled: false,
-                three_way_sub_mid_hz: 85.0,
-                three_way_mid_high_hz: 2500.0,
-                three_way_sub_gain_db: 0.0,
-                three_way_mid_gain_db: 0.0,
-                three_way_high_gain_db: 0.0,
-                three_way_sub_delay_ms: 0.0,
-                three_way_mid_delay_ms: 0.0,
-                three_way_high_delay_ms: 0.0,
-                super_bass_enabled: false,
-                super_bass_boost_db: 0.0,
-                limiter_enabled: true,
-                limiter_ceiling_db: -1.0,
-                standby: false,
-                hardware_output_id: if role == "main-lr" { "default".into() } else { String::new() },
-                output_channel_pair: String::new(),
-                matrix_enabled: false,
-                matrix_sends_db: vec![0.0, -96.0, -96.0, -96.0],
-            })
-            .collect()
     }
 }
 
@@ -509,7 +507,7 @@ impl Default for ConsoleState {
     fn default() -> Self {
         ConsoleState {
             source_mode: "desktop-audio".into(),
-            channels: (0..4).map(ChannelModel::default_channel).collect(),
+            channels: Vec::new(), // Populated strictly from real detected hardware inputs!
             dsp_bypassed: false,
             input_trim_db: 0.0,
             master_output_gain_db: 0.0,
@@ -537,8 +535,8 @@ impl Default for ConsoleState {
             zero_latency_mode: true,
             geq31_enabled: false,
             geq31_gains: vec![0.0; 31],
-            zones: ZoneModel::default_zones(),
-            output_endpoint_id: "default".into(),
+            zones: Vec::new(), // Populated strictly from real detected hardware speakers!
+            output_endpoint_id: String::new(),
             exclusive_mode: false,
             isolation_enabled: true,
             monitor_gain_db: 0.0,
@@ -550,6 +548,105 @@ impl Default for ConsoleState {
 }
 
 impl ConsoleState {
+    /// Synchronize `channels` and `zones` strictly against the REAL currently available
+    /// Windows WASAPI / ASIO hardware devices. Zero hardcoded or disconnected endpoints
+    /// ever appear, while preserving saved per-device EQ/Crossover/FIR/Delay/Mix settings!
+    pub fn sync_with_hardware_devices(&mut self, devices: &[EngineDeviceInfo]) {
+        // 1. REAL AVAILABLE INPUTS (Desktop Loopback if render exists + all real capture devices)
+        let prev_channels = std::mem::take(&mut self.channels);
+        let has_render = devices.iter().any(|d| d.direction == "render");
+
+        let mut real_inputs: Vec<(String, String)> = Vec::new();
+        if has_render {
+            real_inputs.push((
+                crate::engine::io::DESKTOP_LOOPBACK_ID.to_string(),
+                "PC Desktop Audio".to_string(),
+            ));
+        }
+        for d in devices.iter().filter(|d| d.direction == "capture") {
+            real_inputs.push((d.id.clone(), d.label.clone()));
+        }
+
+        let had_any_unmuted = prev_channels.iter().any(|c| !c.mute);
+        for (idx, (id, label)) in real_inputs.into_iter().enumerate() {
+            if let Some(mut existing) = prev_channels
+                .iter()
+                .find(|c| c.hardware_input_id == id)
+                .cloned()
+            {
+                existing.id = format!("ch-{}", idx + 1);
+                existing.name = label;
+                self.channels.push(existing);
+            } else {
+                let unmuted = if had_any_unmuted { false } else { idx == 0 };
+                self.channels
+                    .push(ChannelModel::from_hardware(idx, id, label, unmuted));
+            }
+        }
+        // Guarantee at least the first real input is active if all were muted after device unplug
+        if !self.channels.is_empty() && self.channels.iter().all(|c| c.mute) {
+            self.channels[0].mute = false;
+        }
+
+        // 2. REAL AVAILABLE OUTPUTS / SPEAKERS (only real detected render devices!)
+        let prev_zones = std::mem::take(&mut self.zones);
+        let mut renders: Vec<&EngineDeviceInfo> =
+            devices.iter().filter(|d| d.direction == "render").collect();
+        // Put system default speaker first for clean UX
+        renders.sort_by_key(|d| (!d.is_default, d.label.to_lowercase()));
+
+        // Resolve active Primary Speaker endpoint strictly to an available real device
+        let primary_valid = !self.output_endpoint_id.is_empty()
+            && self.output_endpoint_id != "default"
+            && renders.iter().any(|d| d.id == self.output_endpoint_id);
+        if !primary_valid {
+            if let Some(first) = renders.first() {
+                self.output_endpoint_id = first.id.clone();
+            } else {
+                self.output_endpoint_id.clear();
+            }
+        }
+
+        let in_count = self.channels.len().max(1);
+        for (idx, dev) in renders.into_iter().enumerate() {
+            let is_primary = dev.id == self.output_endpoint_id;
+            if let Some(mut existing) = prev_zones
+                .iter()
+                .find(|z| z.hardware_output_id == dev.id)
+                .cloned()
+            {
+                existing.id = format!("out-{}", idx + 1);
+                existing.name = dev.label.clone();
+                existing.hw_channels = dev.channels.max(2);
+                existing.hw_sample_rate = dev.sample_rate.max(44_100);
+                if is_primary {
+                    existing.routed_enabled = true;
+                    existing.role = "main-lr".into();
+                } else if existing.role == "main-lr" {
+                    existing.role = "aux".into();
+                }
+                existing.matrix_sends_db.resize(in_count, -96.0);
+                self.zones.push(existing);
+            } else {
+                self.zones.push(ZoneModel::from_hardware_device(
+                    idx, dev, is_primary, in_count,
+                ));
+            }
+        }
+    }
+
+    /// Promote one real detected output speaker to be the Primary Master DAC.
+    pub fn set_primary_speaker(&mut self, endpoint_id: &str) {
+        self.output_endpoint_id = endpoint_id.to_string();
+        for z in &mut self.zones {
+            if z.hardware_output_id == endpoint_id {
+                z.routed_enabled = true;
+                z.role = "main-lr".into();
+            } else if z.role == "main-lr" {
+                z.role = "aux".into();
+            }
+        }
+    }
     pub fn reset_clean_unity(&mut self) {
         self.dsp_bypassed = false;
         self.input_trim_db = 0.0;
@@ -654,13 +751,15 @@ impl ConsoleState {
                 } else {
                     None
                 };
+                let is_primary = z.hardware_output_id == self.output_endpoint_id;
+                let active_route = is_primary || z.routed_enabled;
                 SpeakerZone {
                     id: z.id.clone(),
                     name: z.name.clone(),
-                    role: z.role.clone(),
+                    role: if is_primary { "main-lr".into() } else { z.role.clone() },
                     level_db: z.level_db,
                     delay_ms: z.delay_ms,
-                    mute: z.mute,
+                    mute: z.mute || !active_route,
                     polarity_inverted: z.polarity_inverted,
                     eq_enabled: Some(z.eq_enabled),
                     eq_bands: z
@@ -721,12 +820,12 @@ impl ConsoleState {
                         limiter_ceiling_db: z.limiter_ceiling_db,
                         standby: z.standby,
                     }),
-                    hardware_output_id: if z.hardware_output_id.is_empty() {
+                    hardware_output_id: if !active_route || z.hardware_output_id.is_empty() {
                         None
                     } else {
                         Some(z.hardware_output_id.clone())
                     },
-                    output_jack_id,
+                    output_jack_id: if active_route { output_jack_id } else { None },
                 }
             })
             .collect();
@@ -839,12 +938,6 @@ impl ConsoleState {
         let path = Self::session_path();
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(mut parsed) = serde_json::from_str::<ConsoleState>(&text) {
-                if parsed.channels.is_empty() {
-                    parsed.channels = (0..4).map(ChannelModel::default_channel).collect();
-                }
-                if parsed.zones.is_empty() {
-                    parsed.zones = ZoneModel::default_zones();
-                }
                 if parsed.geq31_gains.len() < 31 {
                     parsed.geq31_gains.resize(31, 0.0);
                 }

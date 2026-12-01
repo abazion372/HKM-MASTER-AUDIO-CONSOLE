@@ -332,8 +332,11 @@ impl HkmNativeConsoleApp {
     }
 
     fn launch_room_sweep(&mut self) {
-        if self.cal.running {
+        if self.cal.running || self.state.zones.is_empty() {
             return;
+        }
+        if self.cal.target_zone_idx >= self.state.zones.len() {
+            self.cal.target_zone_idx = 0;
         }
         // If live Exclusive WASAPI is active, pause cleanly so the 2 s sweep can open the DAC cleanly!
         let need_pause = self.running && self.state.exclusive_mode;
@@ -347,7 +350,7 @@ impl HkmNativeConsoleApp {
         self.cal.status_msg = Some(
             "Playing 25 Hz – 20 kHz Farina log sweep & analyzing room IR...".into(),
         );
-        let mic_ep = if self.cal.mic_endpoint_id == "default" {
+        let mic_ep = if self.cal.mic_endpoint_id.is_empty() || self.cal.mic_endpoint_id == "default" {
             None
         } else {
             Some(self.cal.mic_endpoint_id.clone())
@@ -416,9 +419,13 @@ impl HkmNativeConsoleApp {
                     self.ctrl_busy = false;
                     let n = devs.len();
                     let had_devices = !self.devices.is_empty();
+                    self.state.sync_with_hardware_devices(&devs);
                     self.devices = devs;
+                    if self.running {
+                        self.config_dirty = true;
+                    }
                     if had_devices {
-                        self.set_toast(format!("Scanned {n} audio endpoints"));
+                        self.set_toast(format!("Synced {n} live hardware endpoints"));
                     }
                 }
             }
@@ -429,6 +436,9 @@ impl HkmNativeConsoleApp {
         let live_out = self.state.output_endpoint_id.clone();
         let live_excl = self.state.exclusive_mode;
         let mut recalled = ConsoleState::load_from_disk();
+        if !self.devices.is_empty() {
+            recalled.sync_with_hardware_devices(&self.devices);
+        }
         if self.running {
             recalled.output_endpoint_id = live_out;
             recalled.exclusive_mode = live_excl;
@@ -440,15 +450,29 @@ impl HkmNativeConsoleApp {
 
     fn switch_source_mode(&mut self, mode: &str) {
         self.state.source_mode = mode.to_string();
-        if let Some(ch0) = self.state.channels.first_mut() {
-            if mode == "desktop-audio"
-                && (ch0.hardware_input_id.is_empty() || ch0.hardware_input_id == "default")
+        for ch in &mut self.state.channels {
+            let is_lb = ch.hardware_input_id == engine::io::DESKTOP_LOOPBACK_ID;
+            if mode == "desktop-audio" {
+                ch.mute = !is_lb;
+            } else if mode == "live-mic" && is_lb {
+                ch.mute = true;
+            }
+        }
+        if mode == "live-mic"
+            && self
+                .state
+                .channels
+                .iter()
+                .filter(|c| c.hardware_input_id != engine::io::DESKTOP_LOOPBACK_ID)
+                .all(|c| c.mute)
+        {
+            if let Some(mic) = self
+                .state
+                .channels
+                .iter_mut()
+                .find(|c| c.hardware_input_id != engine::io::DESKTOP_LOOPBACK_ID)
             {
-                ch0.hardware_input_id = engine::io::DESKTOP_LOOPBACK_ID.to_string();
-            } else if mode == "live-mic"
-                && ch0.hardware_input_id == engine::io::DESKTOP_LOOPBACK_ID
-            {
-                ch0.hardware_input_id = "default".to_string();
+                mic.mute = false;
             }
         }
         self.config_dirty = true;
@@ -1164,7 +1188,6 @@ impl eframe::App for HkmNativeConsoleApp {
                         ui,
                         &mut self.state,
                         &mut self.sel,
-                        &self.devices,
                         &self.meters,
                         self.running,
                     ),
@@ -1211,6 +1234,7 @@ impl eframe::App for HkmNativeConsoleApp {
                         &mut rescan,
                         &mut save_now,
                         &mut trigger_sweep,
+                        &mut navigate_to,
                         &mut toast_out,
                     ),
                 };

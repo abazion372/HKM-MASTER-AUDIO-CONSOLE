@@ -1,13 +1,7 @@
 //! `Overview` — Fixed-Viewport Aurora Studio OS Dashboard for HKM Audio System v2.0.
 //!
-//! ZERO scrolling (`up/down` or `left/right`)! Every row height & column width is computed
-//! proportionally from `ui.available_size()` so the entire Overview locks crisply into the
-//! 3-Panel Studio OS frame:
-//! - Header bar (`Overview` + live status + quick session/unity actions)
-//! - Row 1: 4 live sparkline KPI cards (`Active Channels`, `DSP Load`, `DSP Latency`, `Memory`)
-//! - Row 2: Left `Spectrum Analyzer` (1/6-oct green bars + violet peak caps) | Right `Output`
-//!   (tall dual L/R segmented meters + `PEAK L`, `PEAK R`, `RMS`, `LOUDNESS (LUFS)`)
-//! - Row 3: Left interactive `Channel Strips` (live mini faders/mute/solo) | Right `Engine Performance`
+//! Uses `studio_card` / `studio_inner_card` (strict explicit `top_down` layout inside
+//! every horizontal grid row!) so ZERO cards ever stretch or clip, with ZERO scrolling!
 
 use crate::engine::analyzer::SignalTelemetry;
 use crate::engine::params::CallbackStats;
@@ -63,7 +57,7 @@ impl OverviewHistory {
         self.signal[23] = ((rms_db + 60.0) / 60.0).clamp(0.08, 0.95);
 
         self.memory.rotate_left(1);
-        self.memory[23] = (ram_mb / 128.0).clamp(0.12, 0.88);
+        self.memory[23] = (ram_mb / 256.0).clamp(0.12, 0.88);
 
         if post_peak_l >= self.peak_l_hold_db {
             self.peak_l_hold_db = post_peak_l;
@@ -147,12 +141,12 @@ pub fn render_overview_dashboard(
     };
 
     let avail = ui.available_size();
-    let total_w = avail.x.max(680.0);
-    let total_h = avail.y.max(500.0);
+    let total_w = avail.x.max(660.0);
+    let total_h = avail.y.max(480.0);
     let gap = 10.0_f32;
 
     // -----------------------------------------------------------------------
-    // 1. HEADER BAR (`38 px`) — Matches Aurora Studio OS "Overview" top header
+    // 1. HEADER BAR (`38 px`) — Exact Aurora Studio OS "Overview" header
     // -----------------------------------------------------------------------
     let header_h = 38.0_f32;
     ui.allocate_ui_with_layout(
@@ -185,7 +179,6 @@ pub fn render_overview_dashboard(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Electric Violet primary CTA (matches Aurora "+ New Session")
                 if ui
                     .add_enabled(
                         !locked,
@@ -208,7 +201,6 @@ pub fn render_overview_dashboard(
                     act.save_now = true;
                 }
 
-                // Segmented Mode Pill: Zero-Lat | 5ms Lookahead
                 let zl = state.zero_latency_mode;
                 if console_button(
                     ui,
@@ -236,6 +228,12 @@ pub fn render_overview_dashboard(
 
     let active_ch = state.channels.iter().filter(|c| !c.mute).count();
     let total_ch = state.channels.len();
+    let routed_out = state
+        .zones
+        .iter()
+        .filter(|z| z.routed_enabled || z.hardware_output_id == state.output_endpoint_id)
+        .count();
+    let total_out = state.zones.len();
     let dsp_pct = if engine_running {
         diag.cpu_load_pct
     } else {
@@ -244,6 +242,7 @@ pub fn render_overview_dashboard(
     let max_zone_delay = state
         .zones
         .iter()
+        .filter(|z| z.routed_enabled || z.hardware_output_id == state.output_endpoint_id)
         .map(|z| z.delay_ms)
         .fold(0.0_f64, f64::max);
     let dsp_ms = (if state.zero_latency_mode || !state.limiter_enabled {
@@ -262,10 +261,10 @@ pub fn render_overview_dashboard(
         ui.spacing_mut().item_spacing.x = gap;
         kpi_metric_card(
             ui,
-            "Active Channels",
+            "Active Inputs",
             &format!("{active_ch}"),
             &format!("/ {total_ch}"),
-            &format!("{} rails", state.zones.len()),
+            &format!("{routed_out}/{total_out} spk"),
             ACCENT_EMERALD,
             &hist.signal,
             ACCENT_VIOLET_BRIGHT,
@@ -320,9 +319,9 @@ pub fn render_overview_dashboard(
 
     ui.add_space(gap);
 
-    // Compute exact remaining height split between Row 2 (58%) and Row 3 (42%) — ZERO overflow!
-    let rem_h = (total_h - header_h - kpi_h - gap * 3.0).max(260.0);
-    let mid_h = (rem_h * 0.58).max(175.0);
+    // Exact proportional split between Row 2 (58%) and Row 3 (42%)
+    let rem_h = (total_h - header_h - kpi_h - gap * 3.0).max(280.0);
+    let mid_h = (rem_h * 0.58).max(185.0);
     let bot_h = (rem_h - mid_h - gap).max(125.0);
     let left_w = ((total_w - gap) * 0.63).max(360.0);
     let right_w = (total_w - gap - left_w).max(240.0);
@@ -334,16 +333,12 @@ pub fn render_overview_dashboard(
         ui.spacing_mut().item_spacing.x = gap;
 
         // Left Card: Spectrum Analyzer
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(11))
-            .show(ui, |ui| {
-                ui.set_min_size(Vec2::new(left_w - 22.0, mid_h - 22.0));
-                ui.set_max_size(Vec2::new(left_w - 22.0, mid_h - 22.0));
-
-                ui.horizontal(|ui| {
+        studio_card(ui, left_w, mid_h, BORDER_SUBTLE, |ui| {
+            let iw = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(iw, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Spectrum Analyzer")
@@ -353,7 +348,7 @@ pub fn render_overview_dashboard(
                         );
                         ui.label(
                             RichText::new("Master bus · post-fader · 1/6 octave")
-                                .size(10.0)
+                                .size(9.5)
                                 .color(TEXT_MUTED),
                         );
                     });
@@ -381,150 +376,144 @@ pub fn render_overview_dashboard(
                             .color(ACCENT_CYAN),
                         );
                     });
-                });
+                },
+            );
 
-                ui.add_space(4.0);
-                let plot_h = (mid_h - 68.0).max(96.0);
-                bar_spectrum_analyzer(
-                    ui,
-                    left_w - 24.0,
-                    plot_h,
-                    &hist.spec_bars_db,
-                    &hist.spec_peaks_db,
-                );
-            });
+            ui.add_space(4.0);
+            let plot_h = (mid_h - 60.0).max(100.0);
+            bar_spectrum_analyzer(
+                ui,
+                iw,
+                plot_h,
+                &hist.spec_bars_db,
+                &hist.spec_peaks_db,
+            );
+        });
 
         // Right Card: Output Tall L/R Meter + 4 Metric Well Tiles
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(11))
-            .show(ui, |ui| {
-                ui.set_min_size(Vec2::new(right_w - 22.0, mid_h - 22.0));
-                ui.set_max_size(Vec2::new(right_w - 22.0, mid_h - 22.0));
+        studio_card(ui, right_w, mid_h, BORDER_SUBTLE, |ui| {
+            let iw = ui.available_width();
+            ui.label(
+                RichText::new("Output")
+                    .size(13.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.label(
+                RichText::new("Master bus · peak hold 1.5 s")
+                    .size(9.5)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
 
-                ui.label(
-                    RichText::new("Output")
-                        .size(13.5)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Master bus · peak hold 1.5 s")
-                        .size(10.0)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(4.0);
+            let tiles_h = 88.0_f32;
+            let meter_h = (mid_h - 66.0 - tiles_h).max(66.0);
 
-                let inner_w = right_w - 24.0;
-                let tiles_h = 92.0_f32;
-                let meter_h = (mid_h - 66.0 - tiles_h).max(66.0);
+            let post_l = if engine_running { meters.post_rms_db } else { -60.0 };
+            let post_r = if engine_running {
+                (meters.post_rms_db - 0.6).max(-60.0)
+            } else {
+                -60.0
+            };
+            let pk_l = if engine_running {
+                hist.peak_l_hold_db.max(meters.post_peak_db)
+            } else {
+                -60.0
+            };
+            let pk_r = if engine_running {
+                hist.peak_r_hold_db.max(meters.post_peak_db - 0.4)
+            } else {
+                -60.0
+            };
+            studio_tall_lr_meter(ui, iw, meter_h, post_l, post_r, pk_l, pk_r);
 
-                let post_l = if engine_running { meters.post_rms_db } else { -60.0 };
-                let post_r = if engine_running {
-                    (meters.post_rms_db - 0.6).max(-60.0)
-                } else {
-                    -60.0
-                };
-                let pk_l = if engine_running {
-                    hist.peak_l_hold_db.max(meters.post_peak_db)
-                } else {
-                    -60.0
-                };
-                let pk_r = if engine_running {
-                    hist.peak_r_hold_db.max(meters.post_peak_db - 0.4)
-                } else {
-                    -60.0
-                };
-                studio_tall_lr_meter(ui, inner_w, meter_h, post_l, post_r, pk_l, pk_r);
-
-                ui.add_space(4.0);
-                let tile_w = ((inner_w - 6.0) * 0.5).max(88.0);
-                let fmt_db = |v: f32| {
-                    if !engine_running || v <= -59.5 {
-                        "-inf".to_string()
-                    } else {
-                        format!("{v:.1}")
-                    }
-                };
-                let lufs_val = if engine_running && telemetry.short_term_lufs > -85.0 {
-                    format!("{:.1}", telemetry.short_term_lufs)
-                } else {
+            ui.add_space(4.0);
+            let tile_w = ((iw - 6.0) * 0.5).max(80.0);
+            let fmt_db = |v: f32| {
+                if !engine_running || v <= -59.5 {
                     "-inf".to_string()
-                };
+                } else {
+                    format!("{v:.1}")
+                }
+            };
+            let lufs_val = if engine_running && telemetry.short_term_lufs > -85.0 {
+                format!("{:.1}", telemetry.short_term_lufs)
+            } else {
+                "-inf".to_string()
+            };
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    metric_well_tile(ui, "PEAK L", &fmt_db(pk_l), "dBFS", TEXT_PRIMARY, tile_w, 42.0);
-                    metric_well_tile(ui, "PEAK R", &fmt_db(pk_r), "dBFS", TEXT_PRIMARY, tile_w, 42.0);
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    metric_well_tile(ui, "RMS", &fmt_db(post_l), "dBFS", ACCENT_CYAN, tile_w, 42.0);
-                    metric_well_tile(ui, "LOUDNESS", &lufs_val, "LUFS", ACCENT_VIOLET_BRIGHT, tile_w, 42.0);
-                });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                metric_well_tile(ui, "PEAK L", &fmt_db(pk_l), "dBFS", TEXT_PRIMARY, tile_w, 40.0);
+                metric_well_tile(ui, "PEAK R", &fmt_db(pk_r), "dBFS", TEXT_PRIMARY, tile_w, 40.0);
             });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                metric_well_tile(ui, "RMS", &fmt_db(post_l), "dBFS", ACCENT_CYAN, tile_w, 40.0);
+                metric_well_tile(ui, "LOUDNESS", &lufs_val, "LUFS", ACCENT_VIOLET_BRIGHT, tile_w, 40.0);
+            });
+        });
     });
 
     ui.add_space(gap);
 
     // -----------------------------------------------------------------------
-    // 4. ROW 3: CHANNEL STRIPS (LEFT 63%) + ENGINE PERFORMANCE (RIGHT 37%)
+    // 4. ROW 3: AVAILABLE INPUT STRIPS (LEFT 63%) + ENGINE PERFORMANCE (RIGHT 37%)
     // -----------------------------------------------------------------------
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
 
-        // Left Card: Mini Interactive Channel Strips
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(11))
-            .show(ui, |ui| {
-                ui.set_min_size(Vec2::new(left_w - 22.0, bot_h - 22.0));
-                ui.set_max_size(Vec2::new(left_w - 22.0, bot_h - 22.0));
-
-                ui.horizontal(|ui| {
+        // Left Card: Real Available Input Channel Strips
+        studio_card(ui, left_w, bot_h, BORDER_SUBTLE, |ui| {
+            let iw = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(iw, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
                     ui.label(
-                        RichText::new("Channel Strips")
+                        RichText::new("Available Inputs")
                             .size(13.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new(format!(
-                            "Main PA — {active_ch} of {total_ch} channels armed"
-                        ))
-                        .size(10.0)
-                        .color(TEXT_MUTED),
+                        RichText::new(format!("{active_ch} of {total_ch} active"))
+                            .size(10.0)
+                            .color(TEXT_MUTED),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let any_solo = state.channels.iter().any(|c| c.solo);
-                        if any_solo {
+                        if console_button(ui, "Open Inputs ->", false, ACCENT_VIOLET_BRIGHT, false)
+                            .clicked()
+                        {
+                            act.navigate_to = Some(ConsoleTab::Inputs);
+                        }
+                        if state.channels.iter().any(|c| c.solo) {
                             ui.label(
-                                RichText::new("SOLO ACTIVE")
+                                RichText::new("SOLO")
                                     .monospace()
                                     .size(9.5)
                                     .strong()
                                     .color(ACCENT_AMBER),
                             );
                         }
-                        if console_button(ui, "Open Mixer ->", false, ACCENT_VIOLET_BRIGHT, false)
-                            .clicked()
-                        {
-                            act.navigate_to = Some(ConsoleTab::Inputs);
-                        }
                     });
+                },
+            );
+
+            ui.add_space(6.0);
+            let n_ch = state.channels.len().min(4);
+            let strip_h = (bot_h - 54.0).max(74.0);
+            if n_ch == 0 {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Scanning available Windows audio inputs...")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
                 });
-
-                ui.add_space(6.0);
-                let n_ch = state.channels.len().min(4);
-                let inner_w = left_w - 24.0;
-                let strip_w = ((inner_w - (n_ch as f32 - 1.0) * 8.0) / n_ch.max(1) as f32).max(100.0);
-                let strip_h = (bot_h - 56.0).max(74.0);
-
+            } else {
+                let strip_w = ((iw - (n_ch as f32 - 1.0) * 8.0) / n_ch as f32).max(100.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     for (idx, ch) in state.channels.iter_mut().enumerate().take(n_ch) {
@@ -533,94 +522,71 @@ pub fn render_overview_dashboard(
                         } else {
                             -60.0
                         };
-                        egui::Frame::new()
-                            .fill(BG_PANEL_DARK)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 42, 66)))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.set_min_size(Vec2::new(strip_w - 16.0, strip_h - 12.0));
-                                ui.set_max_size(Vec2::new(strip_w - 16.0, strip_h - 12.0));
-
-                                ui.horizontal(|ui| {
-                                    let short = if ch.name.len() > 14 {
-                                        format!("{}..", &ch.name[..12])
-                                    } else {
-                                        ch.name.clone()
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(short)
-                                                    .size(10.5)
-                                                    .strong()
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .frame(false),
+                        studio_inner_card(ui, strip_w, strip_h, Color32::from_rgb(32, 42, 66), |ui| {
+                            let sw = ui.available_width();
+                            ui.horizontal(|ui| {
+                                let short = if ch.name.chars().count() > 14 {
+                                    format!("{}..", ch.name.chars().take(12).collect::<String>())
+                                } else {
+                                    ch.name.clone()
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(short)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
                                         )
-                                        .clicked()
-                                    {
-                                        act.open_channel = Some(idx);
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:+.0}dB", ch.fader_db))
-                                                .monospace()
-                                                .size(9.5)
-                                                .color(ACCENT_CYAN),
-                                        );
-                                    });
-                                });
-
-                                ui.add_space(2.0);
-                                horizontal_led_meter(ui, ch_db, strip_w - 18.0, 6.0, 14);
-                                ui.add_space(3.0);
-                                if violet_slider_bar(
-                                    ui,
-                                    &mut ch.fader_db,
-                                    -48.0,
-                                    12.0,
-                                    strip_w - 18.0,
-                                    locked,
-                                ) {
-                                    act.changed = true;
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    act.open_channel = Some(idx);
                                 }
-                                ui.add_space(2.0);
-                                ui.horizontal(|ui| {
-                                    if console_button(ui, "M", ch.mute, ACCENT_ROSE, locked).clicked()
-                                    {
-                                        ch.mute = !ch.mute;
-                                        act.changed = true;
-                                    }
-                                    if console_button(ui, "S", ch.solo, ACCENT_AMBER, locked)
-                                        .clicked()
-                                    {
-                                        ch.solo = !ch.solo;
-                                        act.changed = true;
-                                    }
-                                    if console_button(ui, "FX", ch.fx_enabled, ACCENT_CYAN, locked)
-                                        .clicked()
-                                    {
-                                        ch.fx_enabled = !ch.fx_enabled;
-                                        act.changed = true;
-                                    }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:+.0}dB", ch.fader_db))
+                                            .monospace()
+                                            .size(9.0)
+                                            .color(ACCENT_CYAN),
+                                    );
                                 });
                             });
+                            ui.add_space(2.0);
+                            horizontal_led_meter(ui, ch_db, sw, 6.0, 14);
+                            ui.add_space(3.0);
+                            if violet_slider_bar(ui, &mut ch.fader_db, -48.0, 12.0, sw, locked) {
+                                act.changed = true;
+                            }
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                if console_button(ui, "M", ch.mute, ACCENT_ROSE, locked).clicked() {
+                                    ch.mute = !ch.mute;
+                                    act.changed = true;
+                                }
+                                if console_button(ui, "S", ch.solo, ACCENT_AMBER, locked).clicked() {
+                                    ch.solo = !ch.solo;
+                                    act.changed = true;
+                                }
+                                if console_button(ui, "FX", ch.fx_enabled, ACCENT_CYAN, locked).clicked() {
+                                    ch.fx_enabled = !ch.fx_enabled;
+                                    act.changed = true;
+                                }
+                            });
+                        });
                     }
                 });
-            });
+            }
+        });
 
-        // Right Card: Engine Performance + Quick Shortcuts
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(11))
-            .show(ui, |ui| {
-                ui.set_min_size(Vec2::new(right_w - 22.0, bot_h - 22.0));
-                ui.set_max_size(Vec2::new(right_w - 22.0, bot_h - 22.0));
-
-                ui.horizontal(|ui| {
+        // Right Card: Engine Performance + Quick Jump Pills
+        studio_card(ui, right_w, bot_h, BORDER_SUBTLE, |ui| {
+            let iw = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(iw, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
                     ui.label(
                         RichText::new("Engine Performance")
                             .size(13.0)
@@ -629,59 +595,60 @@ pub fn render_overview_dashboard(
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "Peak {} us",
-                                diag.max_exec_us
-                            ))
-                            .monospace()
-                            .size(9.5)
-                            .color(ACCENT_CYAN),
+                            RichText::new(format!("Peak {} us", diag.max_exec_us))
+                                .monospace()
+                                .size(9.5)
+                                .color(ACCENT_CYAN),
                         );
                     });
-                });
+                },
+            );
 
-                ui.add_space(4.0);
-                perf_bar_row(
-                    ui,
-                    "DSP CORE LOAD",
-                    &format!("{dsp_pct:.1}%"),
-                    dsp_pct / 100.0,
-                    ACCENT_VIOLET_BRIGHT,
-                );
-                let headroom = if engine_running {
-                    (1.0 - (dsp_pct / 100.0)).clamp(0.05, 1.0)
+            ui.add_space(4.0);
+            perf_bar_row(
+                ui,
+                "DSP CORE LOAD",
+                &format!("{dsp_pct:.1}%"),
+                dsp_pct / 100.0,
+                ACCENT_VIOLET_BRIGHT,
+            );
+            let headroom = if engine_running {
+                (1.0 - (dsp_pct / 100.0)).clamp(0.05, 1.0)
+            } else {
+                1.0
+            };
+            perf_bar_row(
+                ui,
+                "REALTIME HEADROOM",
+                &format!("{:.0}%", headroom * 100.0),
+                headroom,
+                ACCENT_EMERALD,
+            );
+            perf_bar_row(
+                ui,
+                "SPEAKERS ROUTED",
+                &format!("{routed_out} / {total_out}"),
+                if total_out > 0 {
+                    routed_out as f32 / total_out as f32
                 } else {
-                    1.0
-                };
-                perf_bar_row(
-                    ui,
-                    "REALTIME HEADROOM",
-                    &format!("{:.0}%", headroom * 100.0),
-                    headroom,
-                    ACCENT_EMERALD,
-                );
-                let active_rails = state.zones.iter().filter(|z| !z.mute && !z.standby).count();
-                perf_bar_row(
-                    ui,
-                    "OUTPUT RAILS ONLINE",
-                    &format!("{active_rails} / {}", state.zones.len()),
-                    active_rails as f32 / state.zones.len().max(1) as f32,
-                    ACCENT_CYAN,
-                );
+                    0.0
+                },
+                ACCENT_CYAN,
+            );
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if console_button(ui, "Crossover", false, ACCENT_SKY, false).clicked() {
-                        act.navigate_to = Some(ConsoleTab::Crossover);
-                    }
-                    if console_button(ui, "Matrix", false, ACCENT_VIOLET_BRIGHT, false).clicked() {
-                        act.navigate_to = Some(ConsoleTab::Routing);
-                    }
-                    if console_button(ui, "Calibrate", false, ACCENT_EMERALD, false).clicked() {
-                        act.open_calibration = true;
-                    }
-                });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if console_button(ui, "Speakers", false, ACCENT_SKY, false).clicked() {
+                    act.navigate_to = Some(ConsoleTab::Routing);
+                }
+                if console_button(ui, "Crossover", false, ACCENT_VIOLET_BRIGHT, false).clicked() {
+                    act.navigate_to = Some(ConsoleTab::Crossover);
+                }
+                if console_button(ui, "Calibrate", false, ACCENT_EMERALD, false).clicked() {
+                    act.open_calibration = true;
+                }
             });
+        });
     });
 
     act

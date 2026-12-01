@@ -35,25 +35,29 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 
 pub fn apply_studio_theme(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
+    visuals.dark_mode = true;
     visuals.window_fill = BG_CHASSIS;
     visuals.panel_fill = BG_CHASSIS;
-    visuals.extreme_bg_color = Color32::from_rgb(10, 14, 24);
+    visuals.extreme_bg_color = Color32::from_rgb(13, 18, 32);
     visuals.faint_bg_color = BG_PANEL_DARK;
     visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    visuals.override_text_color = Some(TEXT_PRIMARY);
 
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 32, 52);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(24, 32, 52);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(20, 27, 45);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(20, 27, 45);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 42, 68);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(32, 42, 68);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(30, 40, 66);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(30, 40, 66);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
@@ -62,14 +66,73 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_VIOLET_BRIGHT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
-    visuals.widgets.open.bg_fill = Color32::from_rgb(32, 42, 68);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(32, 42, 68);
+    visuals.widgets.open.bg_fill = Color32::from_rgb(28, 36, 58);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(28, 36, 58);
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(124, 58, 237, 110);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
+
+    // Force identical obsidian dark visuals on BOTH Dark and Light theme slots so
+    // Windows Light Mode can NEVER turn Menu Buttons, ComboBoxes, or TextEdits white!
+    ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
+    ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
     ctx.set_visuals(visuals);
+}
+
+/// Fixed-size Studio OS panel card that ALWAYS establishes an explicit `top_down`
+/// layout even when placed inside a parent `ui.horizontal(...)` row!
+pub fn studio_card(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    stroke_col: Color32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let w = width.max(60.0);
+    let h = height.max(60.0);
+    let pad = 10_i8;
+    let inner_w = (w - 20.0).max(40.0);
+    let inner_h = (h - 20.0).max(40.0);
+    ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::top_down(Align::LEFT), |ui| {
+        egui::Frame::new()
+            .fill(BG_PANEL)
+            .stroke(Stroke::new(1.0_f32, stroke_col))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(pad))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(inner_w, inner_h));
+                ui.set_max_size(Vec2::new(inner_w, inner_h));
+                ui.with_layout(Layout::top_down(Align::LEFT), add_contents);
+            });
+    });
+}
+
+/// Recessed dark inner sub-card (also strictly `top_down` inside horizontal rows!).
+pub fn studio_inner_card(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    stroke_col: Color32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let w = width.max(50.0);
+    let h = height.max(50.0);
+    let inner_w = (w - 16.0).max(34.0);
+    let inner_h = (h - 12.0).max(34.0);
+    ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::top_down(Align::LEFT), |ui| {
+        egui::Frame::new()
+            .fill(BG_PANEL_DARK)
+            .stroke(Stroke::new(1.0_f32, stroke_col))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(inner_w, inner_h));
+                ui.set_max_size(Vec2::new(inner_w, inner_h));
+                ui.with_layout(Layout::top_down(Align::LEFT), add_contents);
+            });
+    });
 }
 
 /// Studio module card frame with crisp hairline slate-indigo border.
@@ -204,6 +267,7 @@ pub fn pedal_tile(
 }
 
 /// Sleek Aurora Studio OS interchangeable workspace sub-tab pill strip.
+/// Always lays out tabs strictly left-to-right even inside a `right_to_left` header!
 pub fn studio_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool {
     let mut switched = false;
     egui::Frame::new()
@@ -212,7 +276,7 @@ pub fn studio_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool
         .corner_radius(CornerRadius::same(7))
         .inner_margin(egui::Margin::symmetric(4, 3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, &lbl) in labels.iter().enumerate() {
                     let is_act = *active == i;
@@ -314,7 +378,7 @@ pub fn violet_slider_bar(
     changed
 }
 
-/// Compact vertical fader slider (ideal for channel strips, 31-band GEQ & 10-band PEQ banks).
+/// Compact vertical fader slider with configurable width (for channel strips, 31-band GEQ & PEQ).
 #[allow(clippy::too_many_arguments)]
 pub fn fader_slider(
     ui: &mut Ui,
@@ -326,9 +390,25 @@ pub fn fader_slider(
     accent: Color32,
     disabled: bool,
 ) -> bool {
+    fader_slider_w(ui, value, min, max, default_val, 16.0, height, accent, disabled)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fader_slider_w(
+    ui: &mut Ui,
+    value: &mut f64,
+    min: f64,
+    max: f64,
+    default_val: f64,
+    width: f32,
+    height: f32,
+    accent: Color32,
+    disabled: bool,
+) -> bool {
     let mut changed = false;
+    let w = width.clamp(10.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(16.0, height.max(48.0)),
+        Vec2::new(w, height.max(48.0)),
         if disabled {
             Sense::hover()
         } else {
@@ -369,10 +449,44 @@ pub fn fader_slider(
         CornerRadius::same(2),
         accent,
     );
-    let cap = Rect::from_center_size(Pos2::new(cx, ky), Vec2::new(13.0, 7.0));
+    let cap_w = (w - 2.0).clamp(8.0, 15.0);
+    let cap = Rect::from_center_size(Pos2::new(cx, ky), Vec2::new(cap_w, 6.5));
     p.rect_filled(cap, CornerRadius::same(2), Color32::from_rgb(230, 236, 248));
     p.rect_stroke(cap, CornerRadius::same(2), Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
     changed
+}
+
+/// Compact dual vertical LED strip meter for narrow channel strips (zero wasted width).
+pub fn compact_vertical_lr_meter(ui: &mut Ui, height: f32, left_db: f32, right_db: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(22.0, height.max(60.0)), Sense::hover());
+    let p = ui.painter();
+    let segs = 16usize;
+    let gap = 2.0_f32;
+    let seg_h = ((rect.height() - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+    let bar_w = 8.0_f32;
+    for (ci, db) in [(0usize, left_db), (1usize, right_db)] {
+        let x0 = rect.left() + ci as f32 * (bar_w + 4.0) + 1.0;
+        let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let lit = (norm * segs as f32).round() as usize;
+        for i in 0..segs {
+            let y1 = rect.bottom() - i as f32 * (seg_h + gap);
+            let y0 = y1 - seg_h;
+            let srect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + bar_w, y1));
+            let frac = (i as f32 + 1.0) / segs as f32;
+            let col = if i < lit {
+                if frac > 0.88 {
+                    ACCENT_ROSE
+                } else if frac > 0.72 {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_EMERALD
+                }
+            } else {
+                Color32::from_rgb(24, 32, 52)
+            };
+            p.rect_filled(srect, CornerRadius::same(1), col);
+        }
+    }
 }
 
 /// GPU-painted minimalist icon for the Left Studio Navigation Rail.
@@ -650,8 +764,8 @@ pub fn rotary_knob(
     disabled: bool,
 ) -> bool {
     let mut changed = false;
-    let box_w = (size + 26.0).max(74.0);
-    let box_h = size + 34.0;
+    let box_w = (size + 20.0).max(58.0);
+    let box_h = size + 30.0;
     let (full_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, box_h), Sense::hover());
 
     let dial_center = Pos2::new(full_rect.center().x, full_rect.top() + 14.0 + size * 0.5);
