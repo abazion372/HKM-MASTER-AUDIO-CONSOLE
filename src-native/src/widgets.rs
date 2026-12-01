@@ -39,15 +39,34 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
     visuals.panel_fill = BG_CHASSIS;
     visuals.extreme_bg_color = Color32::from_rgb(10, 14, 24);
     visuals.faint_bg_color = BG_PANEL_DARK;
+    visuals.popup_shadow = egui::epaint::Shadow::NONE;
+
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 32, 52);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(24, 32, 52);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 42, 68);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(32, 42, 68);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
     visuals.widgets.active.bg_fill = ACCENT_VIOLET;
+    visuals.widgets.active.weak_bg_fill = ACCENT_VIOLET;
     visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT_VIOLET_BRIGHT);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(124, 58, 237, 90);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+    visuals.widgets.open.bg_fill = Color32::from_rgb(32, 42, 68);
+    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(32, 42, 68);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(124, 58, 237, 110);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT);
     ctx.set_visuals(visuals);
 }
@@ -321,28 +340,6 @@ pub fn paint_horizontal_led_meter(
             Color32::from_rgb(35, 45, 65)
         };
         painter.rect_filled(srect, CornerRadius::same(1), col);
-    }
-}
-
-/// Smooth glowing horizontal progress/level bar (top-right `Master Output` indicator).
-pub fn horizontal_level_bar(ui: &mut Ui, db: f32, width: f32, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(34, 43, 64));
-    let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    if norm > 0.01 {
-        let fill = Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.left() + rect.width() * norm, rect.bottom()),
-        );
-        let col = if db > -1.0 {
-            ACCENT_ROSE
-        } else if db > -6.0 {
-            ACCENT_AMBER
-        } else {
-            ACCENT_EMERALD
-        };
-        p.rect_filled(fill, CornerRadius::same(3), col);
     }
 }
 
@@ -830,4 +827,35 @@ pub fn frequency_plot(
         FontId::monospace(10.0),
         curve_color,
     );
+}
+
+/// Atomic fixed-size "Master Out" label + level bar widget (`88 x 26 px`) that
+/// can NEVER expand or push neighbors in a `right_to_left` header layout!
+pub fn master_output_meter(ui: &mut Ui, db: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(88.0, 26.0), Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        Pos2::new(rect.left(), rect.top() + 5.5),
+        Align2::LEFT_CENTER,
+        "Master Out",
+        FontId::proportional(9.5),
+        TEXT_MUTED,
+    );
+    let bar = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.bottom() - 8.0),
+        Vec2::new(rect.width(), 6.5),
+    );
+    painter.rect_filled(bar, CornerRadius::same(3), Color32::from_rgb(31, 41, 66));
+    let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    if norm > 0.01 {
+        let fill_col = if db > -3.0 {
+            ACCENT_ROSE
+        } else if db > -10.0 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_EMERALD
+        };
+        let filled = Rect::from_min_size(bar.min, Vec2::new(bar.width() * norm, bar.height()));
+        painter.rect_filled(filled, CornerRadius::same(3), fill_col);
+    }
 }

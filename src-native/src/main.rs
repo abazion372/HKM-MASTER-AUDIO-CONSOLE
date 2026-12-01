@@ -20,9 +20,10 @@ mod win_rt;
 use egui::{Align, Layout, RichText, Stroke};
 use engine::analyzer::SignalTelemetry;
 use engine::io::enumerate_devices;
-use engine::params::{CallbackStats, EngineDeviceInfo};
+use engine::params::{CallbackStats, EngineConfig, EngineDeviceInfo, EngineStatus};
 use engine::{FastMeters, NativeEngine};
 use state::{ConsoleState, ConsoleTab};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ui_home::render_home_overview;
@@ -34,10 +35,184 @@ use ui_stages::{
 use updater::{AutoUpdater, UpdateStatus, CURRENT_VERSION};
 use widgets::*;
 
+// ---------------------------------------------------------------------------
+// Dedicated MTA Audio Control Worker (matches v1.4.2 spawn_blocking + catch_unwind!)
+// Keeps EVERY WASAPI/COM/Isolation call off the winit/eframe STA GUI thread so
+// the UI NEVER freezes and COM apartments NEVER collide (`RPC_E_CHANGED_MODE`)!
+// ---------------------------------------------------------------------------
+
+enum ControlCmd {
+    Start {
+        cfg: EngineConfig,
+        want_isolation: bool,
+    },
+    Stop,
+    ApplyConfig {
+        cfg: EngineConfig,
+        want_isolation: bool,
+    },
+    RescanDevices,
+    Shutdown,
+}
+
+enum ControlEvent {
+    Started(Result<EngineStatus, String>),
+    Stopped,
+    ConfigApplied(EngineStatus),
+    DevicesScanned(Vec<EngineDeviceInfo>),
+}
+
+struct AudioControlWorker {
+    tx: Sender<ControlCmd>,
+    rx: Receiver<ControlEvent>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AudioControlWorker {
+    fn spawn(engine: Arc<NativeEngine>) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
+        let (ev_tx, ev_rx) = mpsc::channel::<ControlEvent>();
+
+        let join = std::thread::Builder::new()
+            .name("hkm-v2-audio-ctrl".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    // Startup hygiene on this MTA worker (never poisons main GUI STA thread!)
+                    win_rt::ensure_self_sessions_unmuted();
+                    let initial_devices = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        enumerate_devices,
+                    ))
+                    .unwrap_or_default();
+                    let _ = ev_tx.send(ControlEvent::DevicesScanned(initial_devices));
+
+                    while let Ok(mut cmd) = cmd_rx.recv() {
+                        // Coalesce burst ApplyConfig commands so rapid knob drags never backlog!
+                        if matches!(cmd, ControlCmd::ApplyConfig { .. }) {
+                            while let Ok(next) = cmd_rx.try_recv() {
+                                match next {
+                                    ControlCmd::ApplyConfig { .. } => cmd = next,
+                                    other => {
+                                        // Process latest ApplyConfig first, then handle `other`
+                                        Self::exec_cmd(&engine, &ev_tx, cmd);
+                                        cmd = other;
+                                        if matches!(cmd, ControlCmd::Shutdown) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if matches!(cmd, ControlCmd::Shutdown) {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                engine.stop();
+                                let _ = win_rt::isolation().set_enabled(false);
+                                win_rt::set_realtime_audio_hardening(false);
+                            }));
+                            break;
+                        }
+                        Self::exec_cmd(&engine, &ev_tx, cmd);
+                    }
+                }));
+            })
+            .ok();
+
+        AudioControlWorker {
+            tx: cmd_tx,
+            rx: ev_rx,
+            join,
+        }
+    }
+
+    fn exec_cmd(engine: &Arc<NativeEngine>, ev_tx: &Sender<ControlEvent>, cmd: ControlCmd) {
+        match cmd {
+            ControlCmd::Start {
+                cfg,
+                want_isolation,
+            } => {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    win_rt::ensure_self_sessions_unmuted();
+                    win_rt::set_realtime_audio_hardening(true);
+                    if want_isolation {
+                        let _ = win_rt::isolation().set_enabled(true);
+                    } else if win_rt::isolation().is_enabled() {
+                        let _ = win_rt::isolation().set_enabled(false);
+                    }
+                    match engine.start(cfg) {
+                        Ok(status) => Ok(status),
+                        Err(err) => {
+                            win_rt::set_realtime_audio_hardening(false);
+                            let _ = win_rt::isolation().set_enabled(false);
+                            Err(err)
+                        }
+                    }
+                }))
+                .unwrap_or_else(|_| {
+                    win_rt::set_realtime_audio_hardening(false);
+                    let _ = win_rt::isolation().set_enabled(false);
+                    Err("Recovered cleanly from transient audio startup fault; please retry."
+                        .into())
+                });
+                let _ = ev_tx.send(ControlEvent::Started(res));
+            }
+            ControlCmd::Stop => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine.stop();
+                    let _ = win_rt::isolation().set_enabled(false);
+                    win_rt::set_realtime_audio_hardening(false);
+                }));
+                let _ = ev_tx.send(ControlEvent::Stopped);
+            }
+            ControlCmd::ApplyConfig {
+                cfg,
+                want_isolation,
+            } => {
+                let fallback = engine.status();
+                let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if want_isolation {
+                        if !win_rt::isolation().is_enabled() {
+                            let _ = win_rt::isolation().set_enabled(true);
+                        }
+                    } else if win_rt::isolation().is_enabled() {
+                        let _ = win_rt::isolation().set_enabled(false);
+                    }
+                    engine.apply_config(cfg)
+                }))
+                .unwrap_or_else(|_| {
+                    let mut st = fallback;
+                    st.last_error = Some(
+                        "Recovered cleanly from transient audio route fault during config update."
+                            .into(),
+                    );
+                    st
+                });
+                let _ = ev_tx.send(ControlEvent::ConfigApplied(status));
+            }
+            ControlCmd::RescanDevices => {
+                let devices =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(enumerate_devices))
+                        .unwrap_or_default();
+                let _ = ev_tx.send(ControlEvent::DevicesScanned(devices));
+            }
+            ControlCmd::Shutdown => {}
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.send(ControlCmd::Shutdown);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
 struct HkmNativeConsoleApp {
     engine: Arc<NativeEngine>,
+    ctrl: AudioControlWorker,
+    ctrl_busy: bool,
     updater: AutoUpdater,
     show_update_modal: bool,
+    show_about_modal: bool,
     state: ConsoleState,
     tab: ConsoleTab,
     sel: UiSelection,
@@ -63,19 +238,22 @@ impl HkmNativeConsoleApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_studio_theme(&cc.egui_ctx);
         let engine = NativeEngine::new();
+        let ctrl = AudioControlWorker::spawn(engine.clone());
         let updater = AutoUpdater::new();
         updater.check_async(); // Automatic non-blocking background update scan on startup
         let state = ConsoleState::load_from_disk();
-        let devices = enumerate_devices();
         let ram_mb = win_rt::current_process_ram_mb();
         HkmNativeConsoleApp {
             engine,
+            ctrl,
+            ctrl_busy: true, // initial async device scan in flight
             updater,
             show_update_modal: false,
+            show_about_modal: false,
             state,
             tab: ConsoleTab::Home,
             sel: UiSelection::default(),
-            devices,
+            devices: Vec::new(),
             running: false,
             render_mode: "wasapi".into(),
             sample_rate: 48_000,
@@ -107,62 +285,121 @@ impl HkmNativeConsoleApp {
 
     fn start_engine(&mut self) {
         self.last_error = None;
-        win_rt::set_realtime_audio_hardening(true);
-        if self.state.source_mode == "desktop-audio" && self.state.isolation_enabled {
-            let _ = win_rt::isolation().set_enabled(true);
-        }
+        self.ctrl_busy = true;
         let cfg = self.state.to_engine_config();
-        match self.engine.start(cfg) {
-            Ok(status) => {
-                self.running = status.running;
-                self.render_mode = status
-                    .render_mode
-                    .unwrap_or_else(|| "shared".to_string());
-                self.sample_rate = status.sample_rate.max(44_100);
-                self.last_error = status.last_error;
-                self.set_toast(format!(
-                    "Audio ONLINE ({} · {} kHz)",
-                    self.render_mode.to_uppercase(),
-                    self.sample_rate / 1000
-                ));
-            }
-            Err(err) => {
-                self.running = false;
-                win_rt::set_realtime_audio_hardening(false);
-                let _ = win_rt::isolation().set_enabled(false);
-                self.last_error = Some(err);
-            }
-        }
+        let want_isolation =
+            self.state.source_mode == "desktop-audio" && self.state.isolation_enabled;
+        let _ = self.ctrl.tx.send(ControlCmd::Start {
+            cfg,
+            want_isolation,
+        });
+        self.set_toast("Starting 64-bit audio engine...");
     }
 
     fn stop_engine(&mut self) {
-        self.engine.stop();
         self.running = false;
-        let _ = win_rt::isolation().set_enabled(false);
-        win_rt::set_realtime_audio_hardening(false);
+        self.ctrl_busy = true;
+        let _ = self.ctrl.tx.send(ControlCmd::Stop);
         self.set_toast("Audio Standby (Zero-Heat Idle)");
+    }
+
+    fn request_device_rescan(&mut self) {
+        self.ctrl_busy = true;
+        let _ = self.ctrl.tx.send(ControlCmd::RescanDevices);
     }
 
     fn push_config_now(&mut self) {
         self.config_dirty = false;
         self.last_apply_at = Instant::now();
         if self.running {
-            if self.state.source_mode == "desktop-audio" && self.state.isolation_enabled {
-                if !win_rt::isolation().is_enabled() {
-                    let _ = win_rt::isolation().set_enabled(true);
-                }
-            } else if win_rt::isolation().is_enabled() {
-                let _ = win_rt::isolation().set_enabled(false);
-            }
             let cfg = self.state.to_engine_config();
-            let status = self.engine.apply_config(cfg);
-            self.running = status.running;
-            self.render_mode = status
-                .render_mode
-                .unwrap_or_else(|| "shared".to_string());
-            self.sample_rate = status.sample_rate.max(44_100);
-            self.last_error = status.last_error;
+            // Instant (< 1 us) lock-free DSP parameter swap on the very next audio block!
+            self.engine.plane().store_config(cfg.clone());
+            // Any COM/isolation/secondary-hot-swap work runs asynchronously on the MTA worker!
+            let want_isolation =
+                self.state.source_mode == "desktop-audio" && self.state.isolation_enabled;
+            let _ = self.ctrl.tx.send(ControlCmd::ApplyConfig {
+                cfg,
+                want_isolation,
+            });
         }
+    }
+
+    fn drain_control_events(&mut self) {
+        while let Ok(ev) = self.ctrl.rx.try_recv() {
+            match ev {
+                ControlEvent::Started(Ok(status)) => {
+                    self.ctrl_busy = false;
+                    self.running = status.running;
+                    self.render_mode = status
+                        .render_mode
+                        .unwrap_or_else(|| "shared".to_string());
+                    self.sample_rate = status.sample_rate.max(44_100);
+                    self.last_error = status.last_error;
+                    self.set_toast(format!(
+                        "Audio ONLINE ({} · {} kHz)",
+                        self.render_mode.to_uppercase(),
+                        self.sample_rate / 1000
+                    ));
+                }
+                ControlEvent::Started(Err(err)) => {
+                    self.ctrl_busy = false;
+                    self.running = false;
+                    self.last_error = Some(err);
+                }
+                ControlEvent::Stopped => {
+                    self.ctrl_busy = false;
+                    self.running = false;
+                }
+                ControlEvent::ConfigApplied(status) => {
+                    self.running = status.running;
+                    self.render_mode = status
+                        .render_mode
+                        .unwrap_or_else(|| "shared".to_string());
+                    self.sample_rate = status.sample_rate.max(44_100);
+                    self.last_error = status.last_error;
+                }
+                ControlEvent::DevicesScanned(devs) => {
+                    self.ctrl_busy = false;
+                    let n = devs.len();
+                    let had_devices = !self.devices.is_empty();
+                    self.devices = devs;
+                    if had_devices {
+                        self.set_toast(format!("Scanned {n} audio endpoints"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn recall_session_live_safe(&mut self) {
+        let live_out = self.state.output_endpoint_id.clone();
+        let live_excl = self.state.exclusive_mode;
+        let mut recalled = ConsoleState::load_from_disk();
+        // Preserve active Primary PA speaker & Exclusive mode while live so
+        // recalling a studio mix preset NEVER disconnects live PA audio!
+        if self.running {
+            recalled.output_endpoint_id = live_out;
+            recalled.exclusive_mode = live_excl;
+        }
+        self.state = recalled;
+        self.config_dirty = true;
+        self.set_toast("Session recalled (live audio uninterrupted)");
+    }
+
+    fn switch_source_mode(&mut self, mode: &str) {
+        self.state.source_mode = mode.to_string();
+        if let Some(ch0) = self.state.channels.first_mut() {
+            if mode == "desktop-audio"
+                && (ch0.hardware_input_id.is_empty() || ch0.hardware_input_id == "default")
+            {
+                ch0.hardware_input_id = engine::io::DESKTOP_LOOPBACK_ID.to_string();
+            } else if mode == "live-mic" && ch0.hardware_input_id == engine::io::DESKTOP_LOOPBACK_ID
+            {
+                ch0.hardware_input_id = "default".to_string();
+            }
+        }
+        self.config_dirty = true;
     }
 
     fn poll_live_telemetry(&mut self) {
@@ -201,13 +438,15 @@ impl HkmNativeConsoleApp {
 impl Drop for HkmNativeConsoleApp {
     fn drop(&mut self) {
         let _ = self.state.save_to_disk();
-        self.stop_engine();
+        self.ctrl.shutdown();
     }
 }
 
 impl eframe::App for HkmNativeConsoleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+
+        self.drain_control_events();
 
         if self.config_dirty && self.last_apply_at.elapsed() >= Duration::from_millis(16) {
             self.push_config_now();
@@ -218,10 +457,170 @@ impl eframe::App for HkmNativeConsoleApp {
         }
 
         // -------------------------------------------------------------------
-        // TOP BROADCAST HEADER BAR (Zero overlap down to 980 px + zero □ glyphs!)
+        // NATIVE TOP MENU BAR (File | Audio | View | Tools | Help)
+        // -------------------------------------------------------------------
+        let mut menu_exit = false;
+        egui::TopBottomPanel::top("hkm_menu_bar")
+            .exact_height(26.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL_DARK)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(8, 2)),
+            )
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Save Session").clicked() {
+                            match self.state.save_to_disk() {
+                                Ok(()) => self.set_toast("Session saved"),
+                                Err(e) => self.last_error = Some(format!("Save failed: {e}")),
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Recall Session (Live-Safe)").clicked() {
+                            self.recall_session_live_safe();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(!self.sel.locked, egui::Button::new("Reset Clean Unity"))
+                            .clicked()
+                        {
+                            self.state.reset_clean_unity();
+                            self.config_dirty = true;
+                            self.set_toast("Reset to clean unity gain");
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            menu_exit = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("Audio", |ui| {
+                        let power_lbl = if self.running {
+                            "Stop Audio Engine"
+                        } else {
+                            "Turn On Audio Engine"
+                        };
+                        if ui.button(power_lbl).clicked() {
+                            self.toggle_engine();
+                            ui.close_menu();
+                        }
+                        let dsp_lbl = if self.state.dsp_bypassed {
+                            "Enable Master DSP Processing"
+                        } else {
+                            "Bypass Master DSP (Wire)"
+                        };
+                        if ui
+                            .add_enabled(!self.sel.locked, egui::Button::new(dsp_lbl))
+                            .clicked()
+                        {
+                            self.state.dsp_bypassed = !self.state.dsp_bypassed;
+                            self.config_dirty = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for (mode, lbl) in [
+                            ("desktop-audio", "Source: PC Desktop Audio (Loopback)"),
+                            ("live-mic", "Source: Live Mic / Board"),
+                            ("pink-noise", "Source: Pink Noise Test"),
+                        ] {
+                            let active = self.state.source_mode == mode;
+                            if ui.selectable_label(active, lbl).clicked() {
+                                self.switch_source_mode(mode);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut self.state.isolation_enabled, "Desktop Source Isolation")
+                            .changed()
+                        {
+                            self.config_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.state.exclusive_mode, "WASAPI Exclusive Mode")
+                            .changed()
+                        {
+                            self.config_dirty = true;
+                        }
+                        ui.separator();
+                        if ui.button("Rescan Audio Devices").clicked() {
+                            self.request_device_rescan();
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("View", |ui| {
+                        for tab in ConsoleTab::ALL {
+                            if ui
+                                .selectable_label(self.tab == tab, tab.label())
+                                .clicked()
+                            {
+                                self.tab = tab;
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut self.sel.locked, "Lock Console Controls")
+                            .changed()
+                        {
+                            self.set_toast(if self.sel.locked {
+                                "Console controls LOCKED"
+                            } else {
+                                "Console controls UNLOCKED"
+                            });
+                        }
+                    });
+
+                    ui.menu_button("Tools", |ui| {
+                        if ui.button("Check for Updates...").clicked() {
+                            self.updater.check_async();
+                            self.show_update_modal = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Hardware Patchbay & Diagnostics").clicked() {
+                            self.tab = ConsoleTab::Patchbay;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("Help", |ui| {
+                        if ui.button("About HKM Audio System v2.0").clicked() {
+                            self.show_about_modal = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "RAM {:.1} MB | DSP {:.1}% | Pure Native 64-Bit",
+                                self.ram_mb, self.diag.cpu_load_pct
+                            ))
+                            .monospace()
+                            .size(9.5)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
+            });
+        if menu_exit {
+            self.stop_engine();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // -------------------------------------------------------------------
+        // TOP BROADCAST HEADER BAR (Exact fixed widths — ZERO overlap ever!)
         // -------------------------------------------------------------------
         egui::TopBottomPanel::top("hkm_broadcast_header")
-            .exact_height(50.0)
+            .exact_height(48.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_HEADER)
@@ -242,7 +641,33 @@ impl eframe::App for HkmNativeConsoleApp {
                     );
                     ui.separator();
 
-                    // Main PA · Live Source Mode Selector
+                    // Prominent TURN ON / STOP AUDIO power button (always visible & unmistakable!)
+                    let (pwr_lbl, pwr_col) = if self.running {
+                        ("STOP AUDIO", ACCENT_ROSE)
+                    } else {
+                        ("TURN ON AUDIO", ACCENT_EMERALD)
+                    };
+                    if console_button(ui, pwr_lbl, true, pwr_col, false).clicked() {
+                        self.toggle_engine();
+                    }
+
+                    // Live clock status indicator
+                    let status_txt = if self.running {
+                        format!("● LIVE {}kHz", self.sample_rate / 1000)
+                    } else {
+                        "○ STANDBY".to_string()
+                    };
+                    ui.label(
+                        RichText::new(status_txt)
+                            .monospace()
+                            .size(10.5)
+                            .strong()
+                            .color(if self.running { ACCENT_EMERALD } else { TEXT_MUTED }),
+                    );
+
+                    ui.separator();
+
+                    // Main PA · Live Source Mode Selector (dark obsidian styled!)
                     let mode_label = match self.state.source_mode.as_str() {
                         "live-mic" => "Main PA · Mic",
                         "pink-noise" => "Main PA · Pink",
@@ -250,45 +675,36 @@ impl eframe::App for HkmNativeConsoleApp {
                     };
                     egui::ComboBox::from_id_salt("header_mode_combo")
                         .selected_text(RichText::new(mode_label).size(11.0).color(TEXT_PRIMARY))
-                        .width(114.0)
+                        .width(118.0)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_value(&mut self.state.source_mode, "desktop-audio".to_string(), "Main PA · Live (PC Audio)").changed() {
-                                if let Some(ch0) = self.state.channels.first_mut() {
-                                    if ch0.hardware_input_id.is_empty() || ch0.hardware_input_id == "default" {
-                                        ch0.hardware_input_id = engine::io::DESKTOP_LOOPBACK_ID.to_string();
-                                    }
-                                }
-                                self.config_dirty = true;
+                            if ui
+                                .selectable_label(
+                                    self.state.source_mode == "desktop-audio",
+                                    "Main PA · Live (PC Audio)",
+                                )
+                                .clicked()
+                            {
+                                self.switch_source_mode("desktop-audio");
                             }
-                            if ui.selectable_value(&mut self.state.source_mode, "live-mic".to_string(), "Main PA · Live Mic / Board").changed() {
-                                if let Some(ch0) = self.state.channels.first_mut() {
-                                    if ch0.hardware_input_id == engine::io::DESKTOP_LOOPBACK_ID {
-                                        ch0.hardware_input_id = "default".to_string();
-                                    }
-                                }
-                                self.config_dirty = true;
+                            if ui
+                                .selectable_label(
+                                    self.state.source_mode == "live-mic",
+                                    "Main PA · Live Mic / Board",
+                                )
+                                .clicked()
+                            {
+                                self.switch_source_mode("live-mic");
                             }
-                            if ui.selectable_value(&mut self.state.source_mode, "pink-noise".to_string(), "Main PA · Pink Noise Test").changed() {
-                                self.config_dirty = true;
+                            if ui
+                                .selectable_label(
+                                    self.state.source_mode == "pink-noise",
+                                    "Main PA · Pink Noise Test",
+                                )
+                                .clicked()
+                            {
+                                self.switch_source_mode("pink-noise");
                             }
                         });
-
-                    ui.separator();
-
-                    // Status Pills: ONLINE | 48 kHz | DSP SYNCED (compact & non-overlapping!)
-                    let online_col = if self.running { ACCENT_EMERALD } else { ACCENT_AMBER };
-                    let online_lbl = if self.running { "● ONLINE" } else { "○ START" };
-                    if console_button(ui, online_lbl, self.running, online_col, false).clicked() {
-                        self.toggle_engine();
-                    }
-
-                    ui.label(
-                        RichText::new(format!("{}kHz", self.sample_rate / 1000))
-                            .monospace()
-                            .size(10.5)
-                            .strong()
-                            .color(if self.running { ACCENT_EMERALD } else { TEXT_MUTED }),
-                    );
 
                     let dsp_active = !self.state.dsp_bypassed;
                     let dsp_lbl = if dsp_active { "● DSP ON" } else { "○ BYPASS" };
@@ -305,7 +721,8 @@ impl eframe::App for HkmNativeConsoleApp {
                         self.config_dirty = true;
                     }
 
-                    // Right side: Master Output | Recall | Save | Update pill (pure ASCII, zero □!)
+                    // Right side: exact fixed-size Master Out block + Recall + Save + Version pill
+                    // (NEVER use unconstrained `ui.vertical` inside `right_to_left`!)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -327,36 +744,15 @@ impl eframe::App for HkmNativeConsoleApp {
                                 .color(TEXT_PRIMARY),
                         );
 
-                        ui.vertical(|ui| {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Master Out")
-                                    .size(9.0)
-                                    .color(TEXT_MUTED),
-                            );
-                            horizontal_level_bar(
-                                ui,
-                                if self.running { self.meters.post_rms_db } else { -96.0 },
-                                68.0,
-                                6.0,
-                            );
-                        });
+                        master_output_meter(
+                            ui,
+                            if self.running { self.meters.post_rms_db } else { -96.0 },
+                        );
 
                         ui.separator();
 
                         if console_button(ui, "Recall", false, ACCENT_VIOLET_BRIGHT, self.sel.locked).clicked() {
-                            let live_out = self.state.output_endpoint_id.clone();
-                            let live_excl = self.state.exclusive_mode;
-                            let mut recalled = ConsoleState::load_from_disk();
-                            // Preserve active Primary PA speaker & Exclusive mode while live so
-                            // recalling a studio mix preset NEVER disconnects live PA audio!
-                            if self.running {
-                                recalled.output_endpoint_id = live_out;
-                                recalled.exclusive_mode = live_excl;
-                            }
-                            self.state = recalled;
-                            self.config_dirty = true;
-                            self.set_toast("Session recalled (live audio uninterrupted)");
+                            self.recall_session_live_safe();
                         }
                         if console_button(ui, "Save", false, ACCENT_CYAN, false).clicked() {
                             match self.state.save_to_disk() {
@@ -365,7 +761,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             }
                         }
 
-                        // Auto-Update Scanner Pill (pure ASCII — zero missing-glyph boxes!)
+                        // Auto-Update Scanner Pill
                         let upd_status = self.updater.status();
                         let (upd_lbl, upd_active, upd_col) = match &upd_status {
                             UpdateStatus::Checking => ("Scan...".to_string(), false, ACCENT_CYAN),
@@ -542,8 +938,7 @@ impl eframe::App for HkmNativeConsoleApp {
                     self.config_dirty = true;
                 }
                 if rescan {
-                    self.devices = enumerate_devices();
-                    self.set_toast(format!("Scanned {} audio endpoints", self.devices.len()));
+                    self.request_device_rescan();
                 }
                 if save_now {
                     match self.state.save_to_disk() {
@@ -645,6 +1040,44 @@ impl eframe::App for HkmNativeConsoleApp {
             }
         }
 
+        if self.show_about_modal {
+            let mut open = self.show_about_modal;
+            egui::Window::new("About HKM Audio System v2.0")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([400.0, 180.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("HKM Audio System v{CURRENT_VERSION}"))
+                            .size(15.0)
+                            .strong()
+                            .color(ACCENT_VIOLET_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new("Ultra-Lean Pure Native 64-Bit Rust GPU Pro-Audio Console")
+                            .monospace()
+                            .size(10.5)
+                            .color(ACCENT_CYAN),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "• 64-Bit SVF DSP Engine (WASAPI + Steinberg ASIO)\n\
+                             • Zero WebView2 / Zero Local HTTP Server\n\
+                             • 24/7 Multi-Output Clock-Locked PLL & Zero-Disconnect Live Control\n\
+                             • Cryptographic Ed25519 Signed Auto-Updater",
+                        )
+                        .size(10.5)
+                        .color(TEXT_PRIMARY),
+                    );
+                });
+            if !open {
+                self.show_about_modal = false;
+            }
+        }
+
         // Zero-heat adaptive repaint scheduler:
         // - Minimized / Stopped: 0 Hz (zero idle heat!), except while checking/downloading update
         // - Running + live audio: 30 Hz smooth hardware LED meters
@@ -653,9 +1086,11 @@ impl eframe::App for HkmNativeConsoleApp {
             self.updater.status(),
             UpdateStatus::Checking | UpdateStatus::Downloading { .. }
         );
-        if !minimized && (self.running || updater_busy) {
+        if !minimized && (self.running || updater_busy || self.ctrl_busy) {
             let is_silent = self.meters.pre_rms_db <= -90.0 && self.meters.post_rms_db <= -90.0;
-            let delay = if !self.running {
+            let delay = if self.ctrl_busy {
+                Duration::from_millis(40)
+            } else if !self.running {
                 Duration::from_millis(200)
             } else if is_silent {
                 Duration::from_millis(250)
@@ -692,6 +1127,13 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    // 1. Install crash + Windows SEH evidence logger (mirrors v1.4.2 resilience)
+    win_rt::install_crash_hook();
+    // 2. Enforce single running instance (prevents duplicate WASAPI/loopback fights!)
+    if !win_rt::acquire_single_instance_or_focus() {
+        return Ok(());
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("HKM Audio System v2.0 — Pure Native 64-Bit Console")
         .with_inner_size([1360.0, 820.0])

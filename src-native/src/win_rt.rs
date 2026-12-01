@@ -7,12 +7,144 @@
 //! - Provides Windows Audio Session source isolation for clean Desktop Audio processing
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 static HIGH_RES_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+// ---------------------------------------------------------------------------
+// Single-instance guard (prevents two consoles fighting over WASAPI devices!)
+// ---------------------------------------------------------------------------
+
+/// Acquires a per-user Windows named mutex. Returns `true` if this is the sole
+/// running instance; if another HKM Audio System v2.0 instance is already open,
+/// brings its window to the foreground and returns `false`.
+pub fn acquire_single_instance_or_focus() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+
+        let name: Vec<u16> = "Local\\HKM_Audio_System_v2_SingleInstance\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            // Intentionally leaked for process lifetime so OS releases it on exit.
+            let _handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()));
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let title: Vec<u16> = "HKM Audio System v2.0 — Pure Native 64-Bit Console\0"
+                    .encode_utf16()
+                    .collect();
+                if let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) {
+                    if !hwnd.is_invalid() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crash / SEH logger (mirrors v1.4.2 resilience — never vanishes silently!)
+// ---------------------------------------------------------------------------
+
+fn crash_log_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let dir = PathBuf::from(local).join("HKM.Audio.System");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir.join("hkm-crash.log");
+        }
+    }
+    std::env::temp_dir().join("hkm-audio-system-crash.log")
+}
+
+pub fn install_crash_hook() {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ExceptionRecord {
+            exception_code: u32,
+            exception_flags: u32,
+            exception_record: *const ExceptionRecord,
+            exception_address: *const std::ffi::c_void,
+            number_parameters: u32,
+        }
+        #[repr(C)]
+        struct ExceptionPointers {
+            exception_record: *const ExceptionRecord,
+            context_record: *const std::ffi::c_void,
+        }
+        type FilterFn = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+        extern "system" {
+            fn SetUnhandledExceptionFilter(filter: FilterFn) -> *const std::ffi::c_void;
+        }
+        unsafe extern "system" fn seh_handler(ptrs: *const ExceptionPointers) -> i32 {
+            let (code, addr) = if !ptrs.is_null() {
+                let rec = (*ptrs).exception_record;
+                if !rec.is_null() {
+                    ((*rec).exception_code, (*rec).exception_address as usize)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            let report = format!(
+                "---- v2 native SEH exception ----\ncode: 0x{:08X}\naddress: 0x{:016X}\n\n",
+                code, addr
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(crash_log_path())
+            {
+                use std::io::Write;
+                let _ = f.write_all(report.as_bytes());
+                let _ = f.flush();
+            }
+            0 // EXCEPTION_CONTINUE_SEARCH
+        }
+        unsafe {
+            let _ = SetUnhandledExceptionFilter(seh_handler);
+        }
+    }
+
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("[hkm-audio-v2] panic: {info}");
+        let report = format!(
+            "---- v2 panic ----\npanic: {info}\nlocation: {}\n\n",
+            info.location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into())
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crash_log_path())
+        {
+            use std::io::Write;
+            let _ = f.write_all(report.as_bytes());
+            let _ = f.flush();
+        }
+    }));
+}
 
 /// Hardens or restores the Windows process scheduling priority, EcoQoS power
 /// throttling state, system awake state, and 1 ms kernel timer resolution.
@@ -232,6 +364,58 @@ impl SourceIsolation {
     }
 }
 
+/// Ensures HKM's own Windows Volume Mixer session is never left muted.
+/// Must be called from an MTA worker thread (never the GUI STA thread!).
+pub fn ensure_self_sessions_unmuted() {
+    #[cfg(windows)]
+    {
+        use windows::core::Interface;
+        use windows::Win32::Media::Audio::{
+            eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+            ISimpleAudioVolume, MMDeviceEnumerator,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+        };
+
+        let self_pid = std::process::id();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return;
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+                return;
+            };
+            let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+                return;
+            };
+            let Ok(list) = mgr.GetSessionEnumerator() else {
+                return;
+            };
+            let count = list.GetCount().unwrap_or(0);
+            for i in 0..count {
+                let Ok(ctrl) = list.GetSession(i) else {
+                    continue;
+                };
+                let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                    continue;
+                };
+                if ctrl2.GetProcessId().unwrap_or(0) != self_pid {
+                    continue;
+                }
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                        let _ = vol.SetMute(false, std::ptr::null());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn isolate_other_sessions(iso: &SourceIsolation) -> u32 {
     use windows::core::Interface;
@@ -269,16 +453,23 @@ fn isolate_other_sessions(iso: &SourceIsolation) -> u32 {
             let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
                 continue;
             };
-            if ctrl2.IsSystemSoundsSession().is_ok() {
-                continue;
-            }
             let pid = ctrl2.GetProcessId().unwrap_or(0);
-            if pid == 0 || pid == self_pid {
+            // NOTE: Never check `IsSystemSoundsSession().is_ok()` — in COM,
+            // BOTH S_OK (system sounds) AND S_FALSE (normal apps!) map to `Ok(())`!
+            // Skipping `pid == 0` already skips the Windows System Sounds session cleanly.
+            if pid == 0 {
                 continue;
             }
             let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
                 continue;
             };
+            if pid == self_pid {
+                // Guarantee HKM's own playback session is NEVER muted!
+                if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                    let _ = vol.SetMute(false, std::ptr::null());
+                }
+                continue;
+            }
             let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             if !already_muted && vol.SetMute(true, std::ptr::null()).is_ok() {
                 if let Ok(mut set) = iso.muted_pids.lock() {

@@ -67,8 +67,8 @@ opt-level = 2
 opt-level = 3
 
 [profile.release]
-codegen-units = 1
+codegen-units = 8
 lto = "thin"
 opt-level = 3
-panic = "abort"
+panic = "unwind"
 strip = true
