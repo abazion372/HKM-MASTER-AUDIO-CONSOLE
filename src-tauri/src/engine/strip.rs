@@ -172,6 +172,22 @@ impl ChannelStrip {
     /// Process one <=128-frame chunk with per-sample smoothing (zero zipper noise!);
     /// adds directly into the stereo bus accumulator.
     pub fn process_into_bus(&mut self, input: &[(f32, f32)], bus: &mut [(f32, f32)], dt: f32) {
+        self.process_into_bus_with_tap(input, bus, None, dt);
+    }
+
+    /// Process one <=128-frame chunk into `bus` AND optionally capture this strip's
+    /// exact post-fader stereo output into `strip_tap` (for `N x M` Matrix Routing!).
+    pub fn process_into_bus_with_tap(
+        &mut self,
+        input: &[(f32, f32)],
+        bus: &mut [(f32, f32)],
+        mut strip_tap: Option<&mut Vec<(f32, f32)>>,
+        dt: f32,
+    ) {
+        if let Some(tap) = strip_tap.as_mut() {
+            tap.clear();
+            tap.resize(input.len(), (0.0, 0.0));
+        }
         if input.is_empty() {
             return;
         }
@@ -234,9 +250,16 @@ impl ChannelStrip {
                 let _ = self.fader.next_sample(a_fad);
                 let bf = self.bypass_fader.next_sample(a_bfad) as f32;
                 self.dry.push((rl, rr));
+                let ol = rl * bf;
+                let or = rr * bf;
+                if let Some(tap) = strip_tap.as_mut() {
+                    if let Some(slot) = tap.get_mut(i) {
+                        *slot = (ol, or);
+                    }
+                }
                 if let Some(dst) = bus.get_mut(i) {
-                    dst.0 += rl * bf;
-                    dst.1 += rr * bf;
+                    dst.0 += ol;
+                    dst.1 += or;
                 }
             }
             if self.active {
@@ -306,11 +329,16 @@ impl ChannelStrip {
             let bfad = self.bypass_fader.next_sample(a_bfad);
             let (dl, dr) = self.dry[i];
             let (wl, wr) = self.scratch[i];
-            let out_l = (wl as f64) * ch_g * fad + (dl as f64) * wr_g * bfad;
-            let out_r = (wr as f64) * ch_g * fad + (dr as f64) * wr_g * bfad;
+            let out_l = ((wl as f64) * ch_g * fad + (dl as f64) * wr_g * bfad) as f32;
+            let out_r = ((wr as f64) * ch_g * fad + (dr as f64) * wr_g * bfad) as f32;
+            if let Some(tap) = strip_tap.as_mut() {
+                if let Some(slot) = tap.get_mut(i) {
+                    *slot = (out_l, out_r);
+                }
+            }
             if let Some(dst) = bus.get_mut(i) {
-                dst.0 += out_l as f32;
-                dst.1 += out_r as f32;
+                dst.0 += out_l;
+                dst.1 += out_r;
             }
         }
     }

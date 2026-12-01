@@ -86,6 +86,9 @@ pub struct EngineGraph {
     master_out: Vec<(f32, f32)>,
     monitor_feed: Vec<(f32, f32)>,
     rail_scratch: Vec<(f32, f32)>,
+    /// Per-strip post-fader taps for independent `N x M` Matrix Routing (zero alloc!).
+    strip_outs: Vec<Vec<(f32, f32)>>,
+    any_matrix_rail: bool,
     fc_lpf: Biquad,
     fc_hpf: Biquad,
     fc_fs: f32,
@@ -136,6 +139,10 @@ impl EngineGraph {
             master_out: Vec::with_capacity(CHUNK),
             monitor_feed: Vec::with_capacity(CHUNK),
             rail_scratch: Vec::with_capacity(CHUNK),
+            strip_outs: (0..super::control::MAX_STRIPS)
+                .map(|_| Vec::with_capacity(CHUNK))
+                .collect(),
+            any_matrix_rail: false,
             fc_lpf: Biquad::new(BiquadCoeffs::design(
                 BiquadKind::Lowpass,
                 fs,
@@ -211,9 +218,14 @@ impl EngineGraph {
         // All MAX_RAILS (32) rails are pre-allocated; rebind zone IDs in place (ZERO heap alloc!)
         let zone_n = cfg.zones.len().min(super::control::MAX_RAILS);
         self.active_rail_count = zone_n;
+        self.any_matrix_rail = false;
         for (rail, zone) in self.rails.iter_mut().zip(cfg.zones.iter().take(zone_n)) {
             rail.rebind_zone_id(&zone.id);
+            rail.set_limiter_zero_latency(cfg.dsp.limiter.zero_latency);
             rail.apply(zone);
+            if rail.is_matrix_enabled() {
+                self.any_matrix_rail = true;
+            }
         }
 
         self.compute_routes(cfg, ctx);
@@ -421,7 +433,16 @@ impl EngineGraph {
             if input.is_empty() {
                 continue;
             }
-            strip.process_into_bus(input, &mut self.bus, dt);
+            if self.any_matrix_rail {
+                strip.process_into_bus_with_tap(
+                    input,
+                    &mut self.bus,
+                    self.strip_outs.get_mut(i),
+                    dt,
+                );
+            } else {
+                strip.process_into_bus(input, &mut self.bus, dt);
+            }
         }
 
         // 2. Master DSP Chain (defer brickwall limiter to primary OutputRail if active!)
@@ -498,8 +519,25 @@ impl EngineGraph {
                 continue;
             }
 
-            self.rail_scratch.clear();
-            self.rail_scratch.extend_from_slice(&self.monitor_feed);
+            if self.rails[rail_idx].is_matrix_enabled() {
+                // Independent N x M Matrix sub-mix from individual input strips,
+                // honoring Control Room Mute / Dim / Monitor Level cleanly!
+                self.rails[rail_idx].mix_matrix_strips(
+                    &self.strip_outs,
+                    self.strip_count,
+                    n,
+                    &mut self.rail_scratch,
+                    fs,
+                );
+                let mg = self.monitor_gain.value();
+                for s in self.rail_scratch.iter_mut() {
+                    s.0 *= mg;
+                    s.1 *= mg;
+                }
+            } else {
+                self.rail_scratch.clear();
+                self.rail_scratch.extend_from_slice(&self.monitor_feed);
+            }
             self.rails[rail_idx].process(&mut self.rail_scratch, dt, dsp_bypassed);
 
             match route {
@@ -818,8 +856,12 @@ impl GraphValidator {
             });
         }
 
-        // Exact algorithmic latency budget
-        let lookahead_samples = ((0.005 * fs as f64).round() as u32).clamp(32, 1023);
+        // Exact algorithmic latency budget (0 samples when zero_latency = true!)
+        let lookahead_samples = if cfg.dsp.limiter.zero_latency {
+            0
+        } else {
+            ((0.005 * fs as f64).round() as u32).clamp(32, 1023)
+        };
         let primary_rail_has_limiter = cfg
             .zones
             .first()
@@ -988,7 +1030,13 @@ fn zone_sink(zone: &SpeakerZone) -> Option<&str> {
 
 fn jack_belongs_to(jack_id: &str, endpoint: Option<&str>) -> bool {
     match jack_id.split_once("::jack::") {
-        Some((dev, _)) => endpoint.map(|e| e == dev).unwrap_or(false),
+        Some((dev, _)) => {
+            if dev == "default" {
+                true
+            } else {
+                endpoint.map(|e| e == dev).unwrap_or(false)
+            }
+        }
         None => false,
     }
 }

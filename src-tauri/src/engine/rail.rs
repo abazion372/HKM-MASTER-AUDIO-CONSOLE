@@ -12,7 +12,8 @@
 //!    the filter stages instead of leaving 1000 Hz Allpass phase shifters in path!
 
 use super::dsp::*;
-use super::params::{ActiveCrossoverConfig, OutputCrossoverSlope, SpeakerZone};
+use super::fir::PartitionedFirConvolver;
+use super::params::{ActiveCrossoverConfig, SpeakerZone};
 
 const GAIN_TAU: f32 = 0.015;
 const BYPASS_TAU: f32 = 0.012;
@@ -217,11 +218,13 @@ pub const OUTPUT_EQ_20_FREQUENCIES: [f32; 20] = [
 pub struct OutputRail {
     pub zone_id: String,
     eq: Vec<SmoothBiquad>,
-    hpf_a: SmoothBiquad,
-    hpf_b: SmoothBiquad,
-    lpf_a: SmoothBiquad,
-    lpf_b: SmoothBiquad,
+    hpf: [SmoothBiquad; 4],
+    lpf: [SmoothBiquad; 4],
+    phase_ap: [SmoothBiquad; 2],
     three_way: Option<Box<RailThreeWayCrossover>>,
+    fir: Option<Box<PartitionedFirConvolver>>,
+    matrix_enabled: bool,
+    matrix_sends: Vec<Smoother>,
     delay: DelayLine,
     amp_gain: Smoother,
     bypass_mute_gain: Smoother,
@@ -252,23 +255,34 @@ impl OutputRail {
             eq.push(mk(kind, *f, q, 0.0, false));
         }
         let bw = std::f32::consts::FRAC_1_SQRT_2;
-        let mut hpf_a = mk(BiquadKind::Highpass, 20.0, bw, 0.0, false);
-        let mut hpf_b = mk(BiquadKind::Highpass, 20.0, bw, 0.0, false);
-        let mut lpf_a = mk(BiquadKind::Lowpass, 20000.0, bw, 0.0, false);
-        let mut lpf_b = mk(BiquadKind::Lowpass, 20000.0, bw, 0.0, false);
-        hpf_a.snap_bypassed(true);
-        hpf_b.snap_bypassed(true);
-        lpf_a.snap_bypassed(true);
-        lpf_b.snap_bypassed(true);
+        let hpf = std::array::from_fn(|_| {
+            let mut f = mk(BiquadKind::Highpass, 20.0, bw, 0.0, false);
+            f.snap_bypassed(true);
+            f
+        });
+        let lpf = std::array::from_fn(|_| {
+            let mut f = mk(BiquadKind::Lowpass, 20000.0, bw, 0.0, false);
+            f.snap_bypassed(true);
+            f
+        });
+        let phase_ap = std::array::from_fn(|_| {
+            let mut f = mk(BiquadKind::Allpass, 100.0, bw, 0.0, false);
+            f.snap_bypassed(true);
+            f
+        });
 
         OutputRail {
             zone_id,
             eq,
-            hpf_a,
-            hpf_b,
-            lpf_a,
-            lpf_b,
+            hpf,
+            lpf,
+            phase_ap,
             three_way: None,
+            fir: None,
+            matrix_enabled: false,
+            matrix_sends: (0..super::control::MAX_STRIPS)
+                .map(|_| Smoother::new(0.0, GAIN_TAU))
+                .collect(),
             delay: DelayLine::new(fs, 2.0),
             amp_gain: Smoother::new(1.0, GAIN_TAU),
             bypass_mute_gain: Smoother::new(1.0, GAIN_TAU),
@@ -284,8 +298,49 @@ impl OutputRail {
         }
     }
 
+    pub fn set_limiter_zero_latency(&mut self, zero_latency: bool) {
+        self.limiter.set_zero_latency(zero_latency);
+    }
+
     pub fn limiter_enabled(&self) -> bool {
         self.limiter.is_enabled()
+    }
+
+    #[inline]
+    pub fn is_matrix_enabled(&self) -> bool {
+        self.matrix_enabled
+    }
+
+    /// Mix per-strip post-fader buffers into `dst` using per-sample smoothed `N x M`
+    /// matrix send gains (zero zipper noise, zero allocations!).
+    pub fn mix_matrix_strips(
+        &mut self,
+        strip_outs: &[Vec<(f32, f32)>],
+        strip_count: usize,
+        n: usize,
+        dst: &mut Vec<(f32, f32)>,
+        fs: f64,
+    ) {
+        dst.clear();
+        dst.resize(n, (0.0, 0.0));
+        let count = strip_count
+            .min(strip_outs.len())
+            .min(self.matrix_sends.len());
+        for (si, send) in self.matrix_sends.iter_mut().enumerate().take(count) {
+            if send.is_settled() && send.value_f64() <= 1e-7 {
+                continue;
+            }
+            let src = &strip_outs[si];
+            if src.len() < n {
+                continue;
+            }
+            let alpha = send.sample_alpha(fs);
+            for (d, &(sl, sr)) in dst.iter_mut().zip(src.iter().take(n)) {
+                let g = send.next_sample(alpha) as f32;
+                d.0 += sl * g;
+                d.1 += sr * g;
+            }
+        }
     }
 
     /// Rebind this pre-allocated rail slot to a different zone ID in-place
@@ -299,12 +354,20 @@ impl OutputRail {
         for band in self.eq.iter_mut() {
             band.reset_and_snap();
         }
-        self.hpf_a.reset_and_snap();
-        self.hpf_b.reset_and_snap();
-        self.lpf_a.reset_and_snap();
-        self.lpf_b.reset_and_snap();
+        for s in self.hpf.iter_mut() {
+            s.reset_and_snap();
+        }
+        for s in self.lpf.iter_mut() {
+            s.reset_and_snap();
+        }
+        for s in self.phase_ap.iter_mut() {
+            s.reset_and_snap();
+        }
         if let Some(tw) = self.three_way.as_mut() {
             tw.reset();
+        }
+        if let Some(fir) = self.fir.as_mut() {
+            fir.reset();
         }
         self.delay.reset();
         self.limiter.reset();
@@ -361,55 +424,90 @@ impl OutputRail {
             band.set(f, q, gain, GAIN_TAU);
         }
 
-        // Stage 5 crossover (exact Butterworth Q = 0.70710678 for LR24; genuine bypass when OFF)
+        // Stage 5 Pro Crossover Library (6–48 dB/oct Linkwitz-Riley, Butterworth & Bessel;
+        // genuine zero-phase-shift bypass when OFF!)
         let x = zone.crossover.clone().unwrap_or_default();
         let invalid_passband =
             x.enabled && x.hpf_enabled && x.lpf_enabled && x.hpf_hz >= x.lpf_hz;
         let passband_valid = !invalid_passband;
         let hp_on = x.enabled && passband_valid && x.hpf_enabled && x.hpf_hz > 20.5;
-        let lp_on = x.enabled && passband_valid && x.lpf_enabled && x.lpf_hz < (nominal_fs() as f64 * 0.47);
+        let lp_on =
+            x.enabled && passband_valid && x.lpf_enabled && x.lpf_hz < (nominal_fs() as f64 * 0.47);
         let hp_f = x.hpf_hz.clamp(20.0, 12000.0) as f32;
         let lp_f = x.lpf_hz.clamp(40.0, 20000.0) as f32;
-        let bw = std::f32::consts::FRAC_1_SQRT_2;
 
-        self.hpf_a.set_bypassed(!hp_on);
-        if hp_on {
-            match x.hpf_slope {
-                OutputCrossoverSlope::LR24 => {
-                    self.hpf_a.set_kind(BiquadKind::Highpass, false);
-                    self.hpf_b.set_kind(BiquadKind::Highpass, false);
-                    self.hpf_b.set_bypassed(false);
-                    self.hpf_a.set(hp_f, bw, 0.0, GAIN_TAU);
-                    self.hpf_b.set(hp_f, bw, 0.0, GAIN_TAU);
-                }
-                OutputCrossoverSlope::LR12 => {
-                    self.hpf_a.set_kind(BiquadKind::Highpass, false);
-                    self.hpf_b.set_bypassed(true);
-                    self.hpf_a.set(hp_f, 0.5, 0.0, GAIN_TAU);
-                }
+        let hp_stages = x.hpf_slope.stages();
+        for (i, filt) in self.hpf.iter_mut().enumerate() {
+            if hp_on && i < hp_stages.len() {
+                let st = hp_stages[i];
+                let kind = if st.first_order {
+                    BiquadKind::Highpass1
+                } else {
+                    BiquadKind::Highpass
+                };
+                filt.set_kind(kind, false);
+                filt.set_bypassed(false);
+                filt.set(hp_f, st.q, 0.0, GAIN_TAU);
+            } else {
+                filt.set_bypassed(true);
             }
-        } else {
-            self.hpf_b.set_bypassed(true);
         }
 
-        self.lpf_a.set_bypassed(!lp_on);
-        if lp_on {
-            match x.lpf_slope {
-                OutputCrossoverSlope::LR24 => {
-                    self.lpf_a.set_kind(BiquadKind::Lowpass, false);
-                    self.lpf_b.set_kind(BiquadKind::Lowpass, false);
-                    self.lpf_b.set_bypassed(false);
-                    self.lpf_a.set(lp_f, bw, 0.0, GAIN_TAU);
-                    self.lpf_b.set(lp_f, bw, 0.0, GAIN_TAU);
-                }
-                OutputCrossoverSlope::LR12 => {
-                    self.lpf_a.set_kind(BiquadKind::Lowpass, false);
-                    self.lpf_b.set_bypassed(true);
-                    self.lpf_a.set(lp_f, 0.5, 0.0, GAIN_TAU);
-                }
+        let lp_stages = x.lpf_slope.stages();
+        for (i, filt) in self.lpf.iter_mut().enumerate() {
+            if lp_on && i < lp_stages.len() {
+                let st = lp_stages[i];
+                let kind = if st.first_order {
+                    BiquadKind::Lowpass1
+                } else {
+                    BiquadKind::Lowpass
+                };
+                filt.set_kind(kind, false);
+                filt.set_bypassed(false);
+                filt.set(lp_f, st.q, 0.0, GAIN_TAU);
+            } else {
+                filt.set_bypassed(true);
             }
-        } else {
-            self.lpf_b.set_bypassed(true);
+        }
+
+        // Per-rail All-Pass Phase Alignment bank (1st or 2nd order, exact 0 dB magnitude!)
+        for (i, ap) in self.phase_ap.iter_mut().enumerate() {
+            if let Some(cfg_ap) = zone.phase_allpass.get(i).filter(|a| a.enabled) {
+                let kind = if cfg_ap.order <= 1 {
+                    BiquadKind::Allpass1
+                } else {
+                    BiquadKind::Allpass
+                };
+                let f = cfg_ap.frequency_hz.clamp(20.0, nominal_fs() as f64 * 0.46) as f32;
+                let q = cfg_ap.q.clamp(0.25, 12.0) as f32;
+                ap.set_kind(kind, false);
+                ap.set_bypassed(false);
+                ap.set(f, q, 0.0, GAIN_TAU);
+            } else {
+                ap.set_bypassed(true);
+            }
+        }
+
+        // Per-rail Linear-Phase Partitioned FIR Convolution (lock-free Arc swap!)
+        if zone.fir.enabled && zone.fir.kernel.is_some() {
+            let fir = self
+                .fir
+                .get_or_insert_with(|| Box::new(PartitionedFirConvolver::new()));
+            fir.apply(true, zone.fir.kernel.as_ref());
+        } else if let Some(fir) = self.fir.as_mut() {
+            fir.apply(false, zone.fir.kernel.as_ref());
+        }
+
+        // Per-rail N x M Matrix Send levels (per-sample smoothed, zero zipper noise!)
+        self.matrix_enabled = zone.matrix_enabled;
+        for (i, send) in self.matrix_sends.iter_mut().enumerate() {
+            let db = zone.matrix_sends_db.get(i).copied().unwrap_or(-96.0);
+            let lin = if !zone.matrix_enabled || !db.is_finite() || db <= -79.0 {
+                0.0
+            } else {
+                db_to_gain_f32(db.clamp(-78.0, 12.0) as f32)
+            };
+            send.set_target(lin);
         }
 
         if let Some(ax) = zone.active_crossover.as_ref() {
@@ -486,12 +584,20 @@ impl OutputRail {
                     for band in self.eq.iter_mut() {
                         band.reset_and_snap();
                     }
-                    self.hpf_a.reset_and_snap();
-                    self.hpf_b.reset_and_snap();
-                    self.lpf_a.reset_and_snap();
-                    self.lpf_b.reset_and_snap();
+                    for s in self.hpf.iter_mut() {
+                        s.reset_and_snap();
+                    }
+                    for s in self.lpf.iter_mut() {
+                        s.reset_and_snap();
+                    }
+                    for s in self.phase_ap.iter_mut() {
+                        s.reset_and_snap();
+                    }
                     if let Some(tw) = self.three_way.as_mut() {
                         tw.reset();
+                    }
+                    if let Some(fir) = self.fir.as_mut() {
+                        fir.reset();
                     }
                     self.delay.reset();
                     self.limiter.reset();
@@ -535,12 +641,20 @@ impl OutputRail {
             for band in self.eq.iter_mut() {
                 band.reset_and_snap();
             }
-            self.hpf_a.reset_and_snap();
-            self.hpf_b.reset_and_snap();
-            self.lpf_a.reset_and_snap();
-            self.lpf_b.reset_and_snap();
+            for s in self.hpf.iter_mut() {
+                s.reset_and_snap();
+            }
+            for s in self.lpf.iter_mut() {
+                s.reset_and_snap();
+            }
+            for s in self.phase_ap.iter_mut() {
+                s.reset_and_snap();
+            }
             if let Some(tw) = self.three_way.as_mut() {
                 tw.reset();
+            }
+            if let Some(fir) = self.fir.as_mut() {
+                fir.reset();
             }
         }
 
@@ -553,19 +667,34 @@ impl OutputRail {
         }
 
         for band in self.eq.iter_mut() {
-            band.tick(dt);
-            band.process_block(block);
+            if band.is_active_or_modulating() {
+                band.tick(dt);
+                band.process_block(block);
+            }
         }
-        self.hpf_a.tick(dt);
-        self.hpf_b.tick(dt);
-        self.lpf_a.tick(dt);
-        self.lpf_b.tick(dt);
-        self.hpf_a.process_block(block);
-        self.hpf_b.process_block(block);
-        self.lpf_a.process_block(block);
-        self.lpf_b.process_block(block);
+        for s in self.hpf.iter_mut() {
+            if s.is_active_or_modulating() {
+                s.tick(dt);
+                s.process_block(block);
+            }
+        }
+        for s in self.lpf.iter_mut() {
+            if s.is_active_or_modulating() {
+                s.tick(dt);
+                s.process_block(block);
+            }
+        }
+        for ap in self.phase_ap.iter_mut() {
+            if ap.is_active_or_modulating() {
+                ap.tick(dt);
+                ap.process_block(block);
+            }
+        }
         if let Some(tw) = self.three_way.as_mut() {
             tw.process(block, fs);
+        }
+        if let Some(fir) = self.fir.as_mut() {
+            fir.process_block(block, fs);
         }
         self.delay.process_block(block);
 

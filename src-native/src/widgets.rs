@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Custom GPU-accelerated pro-broadcast hardware widgets for HKM Audio System v2.0.
 //!
 //! Styled directly after the obsidian-slate + electric-violet + neon-cyan + vivid-emerald
@@ -202,101 +203,392 @@ pub fn pedal_tile(
     )
 }
 
-/// Full-width 9-tab hardware navigation strip right below the top bar (exact mockup style!).
-pub fn top_nav_tab_bar(ui: &mut Ui, active: &mut ConsoleTab) {
-    let total_w = ui.available_width().max(720.0);
-    let h = 38.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
-    let painter = ui.painter();
+/// Sleek Aurora Studio OS interchangeable workspace sub-tab pill strip.
+pub fn studio_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool {
+    let mut switched = false;
+    egui::Frame::new()
+        .fill(BG_PANEL_DARK)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(4, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, &lbl) in labels.iter().enumerate() {
+                    let is_act = *active == i;
+                    let fill = if is_act {
+                        ACCENT_VIOLET
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let txt_col = if is_act { Color32::WHITE } else { TEXT_MUTED };
+                    let resp = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(lbl)
+                                .size(11.0)
+                                .strong()
+                                .color(txt_col),
+                        )
+                        .fill(fill)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5)),
+                    );
+                    if resp.clicked() && !is_act {
+                        *active = i;
+                        switched = true;
+                    }
+                }
+            });
+        });
+    switched
+}
 
-    painter.rect_filled(rect, CornerRadius::ZERO, BG_TABBAR);
-    painter.line_segment(
-        [
-            Pos2::new(rect.left(), rect.bottom()),
-            Pos2::new(rect.right(), rect.bottom()),
-        ],
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
+/// Exact Aurora Studio OS Electric Violet sliding pill toggle switch.
+pub fn pill_toggle_switch(ui: &mut Ui, checked: &mut bool, disabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(36.0, 20.0),
+        if disabled { Sense::hover() } else { Sense::click() },
     );
+    let mut changed = false;
+    if !disabled && resp.clicked() {
+        *checked = !*checked;
+        changed = true;
+    }
+    let p = ui.painter();
+    let bg = if *checked {
+        ACCENT_VIOLET
+    } else {
+        Color32::from_rgb(44, 54, 78)
+    };
+    p.rect_filled(rect, CornerRadius::same(10), bg);
+    let kx = if *checked {
+        rect.right() - 10.0
+    } else {
+        rect.left() + 10.0
+    };
+    p.circle_filled(Pos2::new(kx, rect.center().y), 7.2, Color32::WHITE);
+    changed
+}
 
-    let n = ConsoleTab::ALL.len();
-    let tab_w = total_w / n as f32;
-
-    for (i, tab) in ConsoleTab::ALL.iter().enumerate() {
-        let x0 = rect.left() + i as f32 * tab_w;
-        let x1 = x0 + tab_w;
-        let trect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
-        let resp = ui.interact(trect, ui.id().with(("top_tab", i)), Sense::click());
-        if resp.clicked() {
-            *active = *tab;
-        }
-
-        let is_active = *active == *tab;
-        if is_active {
-            // Solid electric violet fill with bright top highlight (matches mockup HOME tab!)
-            painter.rect_filled(trect, CornerRadius::same(4), ACCENT_VIOLET);
-            painter.line_segment(
-                [
-                    Pos2::new(trect.left() + 2.0, trect.top() + 1.0),
-                    Pos2::new(trect.right() - 2.0, trect.top() + 1.0),
-                ],
-                Stroke::new(2.0_f32, ACCENT_VIOLET_BRIGHT),
-            );
-        } else if resp.hovered() {
-            painter.rect_filled(
-                trect,
-                CornerRadius::ZERO,
-                Color32::from_rgb(28, 36, 58),
-            );
-        }
-
-        // Subtle vertical divider between inactive tabs
-        if i > 0 && !is_active {
-            painter.line_segment(
-                [
-                    Pos2::new(x0, rect.top() + 8.0),
-                    Pos2::new(x0, rect.bottom() - 8.0),
-                ],
-                Stroke::new(1.0_f32, Color32::from_rgb(35, 44, 66)),
-            );
-        }
-
-        let text_col = if is_active {
-            Color32::WHITE
-        } else if resp.hovered() {
-            TEXT_PRIMARY
+/// Exact Aurora Control Room glowing violet horizontal slider bar.
+pub fn violet_slider_bar(
+    ui: &mut Ui,
+    value: &mut f64,
+    min: f64,
+    max: f64,
+    width: f32,
+    disabled: bool,
+) -> bool {
+    let mut changed = false;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(width.max(60.0), 18.0),
+        if disabled {
+            Sense::hover()
         } else {
-            Color32::from_rgb(180, 193, 214)
-        };
-        let label = format!("{}  {}", tab.icon(), tab.label());
-        painter.text(
-            trect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(11.5),
-            text_col,
-        );
+            Sense::click_and_drag()
+        },
+    );
+    if !disabled && (resp.clicked() || resp.dragged()) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            let next = min + t * (max - min);
+            if (next - *value).abs() > 1e-4 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+    let p = ui.painter();
+    let cy = rect.center().y;
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left(), cy - 2.5),
+        Pos2::new(rect.right(), cy + 2.5),
+    );
+    p.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(36, 46, 70));
+    let norm = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0) as f32;
+    let kx = rect.left() + norm * rect.width();
+    let filled = Rect::from_min_max(track.min, Pos2::new(kx, track.max.y));
+    p.rect_filled(filled, CornerRadius::same(3), ACCENT_VIOLET);
+    p.circle_filled(Pos2::new(kx, cy), 6.2, Color32::from_rgb(236, 233, 255));
+    p.circle_stroke(Pos2::new(kx, cy), 6.2, Stroke::new(1.5_f32, ACCENT_VIOLET_BRIGHT));
+    changed
+}
+
+/// Compact vertical fader slider (ideal for channel strips, 31-band GEQ & 10-band PEQ banks).
+#[allow(clippy::too_many_arguments)]
+pub fn fader_slider(
+    ui: &mut Ui,
+    value: &mut f64,
+    min: f64,
+    max: f64,
+    default_val: f64,
+    height: f32,
+    accent: Color32,
+    disabled: bool,
+) -> bool {
+    let mut changed = false;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(16.0, height.max(48.0)),
+        if disabled {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        },
+    );
+    if !disabled {
+        if resp.double_clicked() {
+            if (*value - default_val).abs() > 1e-6 {
+                *value = default_val;
+                changed = true;
+            }
+        } else if resp.clicked() || resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = (1.0 - (pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) as f64;
+                let next = min + t * (max - min);
+                if (next - *value).abs() > 1e-4 {
+                    *value = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let p = ui.painter();
+    let cx = rect.center().x;
+    let track = Rect::from_min_max(
+        Pos2::new(cx - 2.0, rect.top() + 4.0),
+        Pos2::new(cx + 2.0, rect.bottom() - 4.0),
+    );
+    p.rect_filled(track, CornerRadius::same(2), Color32::from_rgb(24, 32, 52));
+    let norm = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0) as f32;
+    let ky = track.bottom() - norm * track.height();
+    let zero_norm = ((0.0 - min) / (max - min).max(1e-6)).clamp(0.0, 1.0) as f32;
+    let zy = track.bottom() - zero_norm * track.height();
+    let (y0, y1) = if ky < zy { (ky, zy) } else { (zy, ky) };
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(cx - 2.0, y0), Pos2::new(cx + 2.0, y1)),
+        CornerRadius::same(2),
+        accent,
+    );
+    let cap = Rect::from_center_size(Pos2::new(cx, ky), Vec2::new(13.0, 7.0));
+    p.rect_filled(cap, CornerRadius::same(2), Color32::from_rgb(230, 236, 248));
+    p.rect_stroke(cap, CornerRadius::same(2), Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
+    changed
+}
+
+/// GPU-painted minimalist icon for the Left Studio Navigation Rail.
+fn paint_nav_icon(p: &egui::Painter, c: Pos2, kind: usize, col: Color32) {
+    let st = Stroke::new(1.5_f32, col);
+    match kind {
+        0 => {
+            // Overview: 2x2 rounded grid
+            for (dx, dy) in [(-4.5, -4.5), (4.5, -4.5), (-4.5, 4.5), (4.5, 4.5)] {
+                let r = Rect::from_center_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(6.0));
+                p.rect_stroke(r, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            }
+        }
+        1 => {
+            // Inputs: 3 vertical fader tracks with caps
+            for (dx, ky) in [(-5.5, -2.5), (0.0, 3.0), (5.5, -1.0)] {
+                p.line_segment([Pos2::new(c.x + dx, c.y - 7.0), Pos2::new(c.x + dx, c.y + 7.0)], st);
+                p.circle_filled(Pos2::new(c.x + dx, c.y + ky), 2.1, col);
+            }
+        }
+        2 => {
+            // DSP: 4-point spark / processor star
+            p.line_segment([Pos2::new(c.x, c.y - 7.5), Pos2::new(c.x, c.y + 7.5)], st);
+            p.line_segment([Pos2::new(c.x - 7.5, c.y), Pos2::new(c.x + 7.5, c.y)], st);
+            p.circle_filled(c, 2.8, col);
+        }
+        3 => {
+            // Output EQ: bell curve
+            let pts = [
+                Pos2::new(c.x - 7.5, c.y + 3.0),
+                Pos2::new(c.x - 3.5, c.y + 2.5),
+                Pos2::new(c.x, c.y - 5.5),
+                Pos2::new(c.x + 3.5, c.y + 2.5),
+                Pos2::new(c.x + 7.5, c.y + 3.0),
+            ];
+            p.add(Shape::line(pts.to_vec(), st));
+            p.circle_filled(Pos2::new(c.x, c.y - 5.5), 2.0, col);
+        }
+        4 => {
+            // Crossover: intersecting HPF + LPF curves
+            p.add(Shape::line(
+                vec![
+                    Pos2::new(c.x - 7.5, c.y - 4.0),
+                    Pos2::new(c.x - 1.5, c.y - 4.0),
+                    Pos2::new(c.x + 4.5, c.y + 5.5),
+                ],
+                st,
+            ));
+            p.add(Shape::line(
+                vec![
+                    Pos2::new(c.x - 4.5, c.y + 5.5),
+                    Pos2::new(c.x + 1.5, c.y - 4.0),
+                    Pos2::new(c.x + 7.5, c.y - 4.0),
+                ],
+                st,
+            ));
+        }
+        5 => {
+            // Outputs: speaker cabinet + cone
+            let r = Rect::from_center_size(c, Vec2::new(13.0, 15.0));
+            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.circle_stroke(Pos2::new(c.x, c.y + 2.0), 3.2, st);
+            p.circle_filled(Pos2::new(c.x, c.y - 4.0), 1.4, col);
+        }
+        6 => {
+            // Routing: 3 connected matrix nodes
+            let a = Pos2::new(c.x - 5.5, c.y);
+            let b = Pos2::new(c.x + 5.5, c.y - 5.0);
+            let d = Pos2::new(c.x + 5.5, c.y + 5.0);
+            p.line_segment([a, b], st);
+            p.line_segment([a, d], st);
+            p.circle_filled(a, 2.3, col);
+            p.circle_filled(b, 2.3, col);
+            p.circle_filled(d, 2.3, col);
+        }
+        7 => {
+            // Calibrate: acoustic crosshair target
+            p.circle_stroke(c, 6.2, st);
+            p.circle_filled(c, 2.0, col);
+            p.line_segment([Pos2::new(c.x, c.y - 8.5), Pos2::new(c.x, c.y - 5.0)], st);
+            p.line_segment([Pos2::new(c.x, c.y + 5.0), Pos2::new(c.x, c.y + 8.5)], st);
+        }
+        _ => {
+            // Lock: padlock
+            let body = Rect::from_center_size(Pos2::new(c.x, c.y + 2.5), Vec2::new(11.0, 8.5));
+            p.rect_stroke(body, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            p.line_segment([Pos2::new(c.x - 3.2, c.y - 1.5), Pos2::new(c.x - 3.2, c.y - 5.0)], st);
+            p.line_segment([Pos2::new(c.x + 3.2, c.y - 1.5), Pos2::new(c.x + 3.2, c.y - 5.0)], st);
+            p.line_segment([Pos2::new(c.x - 3.2, c.y - 5.0), Pos2::new(c.x + 3.2, c.y - 5.0)], st);
+        }
     }
 }
 
-/// GPU-painted waveform brand badge (left of `AUDIO SYSTEM` in the header).
+/// Aurora Studio OS Left Icon Navigation Rail (`70 px` fixed width, zero scroll).
+pub fn left_nav_rail(
+    ui: &mut Ui,
+    active: &mut ConsoleTab,
+    open_calibration: &mut bool,
+    locked: &mut bool,
+) {
+    let avail_h = ui.available_height();
+    ui.with_layout(Layout::top_down(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add_space(4.0);
+
+        for (i, tab) in ConsoleTab::ALL.iter().enumerate() {
+            let is_act = *active == *tab;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(58.0, 50.0), Sense::click());
+            if resp.clicked() {
+                *active = *tab;
+            }
+            let p = ui.painter();
+            if is_act {
+                p.rect_filled(rect, CornerRadius::same(10), ACCENT_VIOLET);
+            } else if resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(26, 33, 52));
+            }
+            let fg = if is_act {
+                Color32::WHITE
+            } else if resp.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            paint_nav_icon(p, Pos2::new(rect.center().x, rect.top() + 19.0), i, fg);
+            p.text(
+                Pos2::new(rect.center().x, rect.bottom() - 10.0),
+                Align2::CENTER_CENTER,
+                tab.label(),
+                FontId::proportional(9.5),
+                fg,
+            );
+        }
+
+        // Push bottom utility actions cleanly to the footer without ever overflowing
+        let used = 4.0 + ConsoleTab::ALL.len() as f32 * 54.0 + 108.0;
+        if avail_h > used {
+            ui.add_space(avail_h - used);
+        } else {
+            ui.add_space(4.0);
+        }
+
+        // Calibrate shortcut
+        let (crect, cresp) = ui.allocate_exact_size(Vec2::new(58.0, 46.0), Sense::click());
+        if cresp.clicked() {
+            *open_calibration = true;
+        }
+        let p = ui.painter();
+        if cresp.hovered() {
+            p.rect_filled(crect, CornerRadius::same(9), Color32::from_rgb(26, 33, 52));
+        }
+        let ccol = if cresp.hovered() { ACCENT_CYAN } else { TEXT_MUTED };
+        paint_nav_icon(p, Pos2::new(crect.center().x, crect.top() + 17.0), 7, ccol);
+        p.text(
+            Pos2::new(crect.center().x, crect.bottom() - 9.0),
+            Align2::CENTER_CENTER,
+            "Calibrate",
+            FontId::proportional(9.0),
+            ccol,
+        );
+
+        // Safety Lock button
+        let (lrect, lresp) = ui.allocate_exact_size(Vec2::new(58.0, 46.0), Sense::click());
+        if lresp.clicked() {
+            *locked = !*locked;
+        }
+        let p = ui.painter();
+        if *locked {
+            p.rect_filled(
+                lrect,
+                CornerRadius::same(9),
+                Color32::from_rgba_unmultiplied(245, 158, 11, 45),
+            );
+            p.rect_stroke(
+                lrect,
+                CornerRadius::same(9),
+                Stroke::new(1.0_f32, ACCENT_AMBER),
+                egui::StrokeKind::Inside,
+            );
+        } else if lresp.hovered() {
+            p.rect_filled(lrect, CornerRadius::same(9), Color32::from_rgb(26, 33, 52));
+        }
+        let lcol = if *locked { ACCENT_AMBER } else { TEXT_MUTED };
+        paint_nav_icon(p, Pos2::new(lrect.center().x, lrect.top() + 17.0), 8, lcol);
+        p.text(
+            Pos2::new(lrect.center().x, lrect.bottom() - 9.0),
+            Align2::CENTER_CENTER,
+            if *locked { "Locked" } else { "Unlock" },
+            FontId::proportional(9.0),
+            lcol,
+        );
+    });
+}
+
+/// Glowing Violet rounded square brand logo matching the Aurora Studio OS header.
 pub fn paint_brand_waveform(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
     let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), ACCENT_VIOLET);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT),
+        egui::StrokeKind::Inside,
+    );
     let cy = rect.center().y;
     let pts = [
-        Pos2::new(rect.left() + 1.0, cy),
-        Pos2::new(rect.left() + 5.0, cy),
-        Pos2::new(rect.left() + 8.0, cy - 8.0),
-        Pos2::new(rect.left() + 11.5, cy + 8.0),
-        Pos2::new(rect.left() + 15.0, cy - 5.0),
-        Pos2::new(rect.left() + 18.0, cy + 5.0),
-        Pos2::new(rect.left() + 21.0, cy),
-        Pos2::new(rect.right() - 1.0, cy),
+        Pos2::new(rect.left() + 4.0, cy),
+        Pos2::new(rect.left() + 8.0, cy),
+        Pos2::new(rect.left() + 11.0, cy - 7.0),
+        Pos2::new(rect.left() + 14.0, cy + 7.0),
+        Pos2::new(rect.left() + 17.5, cy - 4.5),
+        Pos2::new(rect.left() + 20.5, cy + 3.5),
+        Pos2::new(rect.right() - 4.0, cy),
     ];
-    p.add(Shape::line(
-        pts.to_vec(),
-        Stroke::new(2.2_f32, ACCENT_VIOLET_BRIGHT),
-    ));
+    p.add(Shape::line(pts.to_vec(), Stroke::new(1.9_f32, Color32::WHITE)));
 }
 
 /// Horizontal segmented LED bar meter (used inside `SYSTEM OVERVIEW` cards, `LIVE OUTPUTS`, and header).
@@ -829,6 +1121,292 @@ pub fn frequency_plot(
     );
 }
 
+/// Dual-axis Magnitude (dB) + Acoustic Phase (-180°..+180°) response plot for
+/// the Pro Crossover + All-Pass Phase Alignment stage.
+#[allow(clippy::too_many_arguments)]
+pub fn crossover_mag_phase_graph(
+    ui: &mut Ui,
+    height: f32,
+    rta_freqs: &[f32],
+    rta_post_db: &[f32],
+    mag_db: &[(f32, f32)],
+    phase_deg: &[(f32, f32)],
+    mag_color: Color32,
+    phase_color: Color32,
+    title: &str,
+) {
+    let w = ui.available_width().max(320.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(10, 14, 24));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad_l = 34.0;
+    let pad_r = 38.0;
+    let pad_t = 22.0;
+    let pad_b = 20.0;
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
+        Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
+    );
+    let f_min = 20.0_f32.ln();
+    let f_max = 20_000.0_f32.ln();
+    let hz_to_x = |hz: f32| -> f32 {
+        let t = ((hz.clamp(20.0, 20_000.0).ln() - f_min) / (f_max - f_min)).clamp(0.0, 1.0);
+        plot.left() + t * plot.width()
+    };
+
+    for hz in [30.0, 60.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0] {
+        let x = hz_to_x(hz);
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.0_f32, Color32::from_rgb(26, 34, 54)),
+        );
+        let lbl = if hz >= 1000.0 {
+            format!("{}k", (hz / 1000.0) as u32)
+        } else {
+            format!("{}", hz as u32)
+        };
+        painter.text(
+            Pos2::new(x, rect.bottom() - 9.0),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::monospace(8.5),
+            TEXT_MUTED,
+        );
+    }
+
+    // Left axis: Magnitude (-24..+6 dB) | Right axis: Phase (-180..+180 deg)
+    for (db, deg) in [
+        (-24.0_f32, "-180"),
+        (-18.0, "-120"),
+        (-12.0, "-60"),
+        (-6.0, "0"),
+        (0.0, "+60"),
+        (6.0, "+180"),
+    ] {
+        let norm = (db + 24.0) / 30.0;
+        let y = plot.bottom() - norm * plot.height();
+        let col = if db.abs() < 0.1 {
+            BORDER_BRIGHT
+        } else {
+            Color32::from_rgb(26, 34, 54)
+        };
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0_f32, col),
+        );
+        painter.text(
+            Pos2::new(rect.left() + 17.0, y),
+            Align2::CENTER_CENTER,
+            format!("{:+.0}", db),
+            FontId::monospace(8.5),
+            TEXT_MUTED,
+        );
+        painter.text(
+            Pos2::new(rect.right() - 19.0, y),
+            Align2::CENTER_CENTER,
+            format!("{deg}d"),
+            FontId::monospace(8.0),
+            Color32::from_rgba_unmultiplied(phase_color.r(), phase_color.g(), phase_color.b(), 170),
+        );
+    }
+
+    // Live RTA overlay
+    if rta_freqs.len() == rta_post_db.len() && rta_freqs.len() > 8 {
+        let mut pts = Vec::with_capacity(180);
+        let step = (rta_freqs.len() / 160).max(1);
+        for i in (1..rta_freqs.len()).step_by(step) {
+            let hz = rta_freqs[i];
+            if !(20.0..=20_000.0).contains(&hz) {
+                continue;
+            }
+            let norm = ((rta_post_db[i].clamp(-100.0, 12.0) + 100.0) / 112.0).clamp(0.0, 1.0);
+            pts.push(Pos2::new(hz_to_x(hz), plot.bottom() - norm * plot.height()));
+        }
+        if pts.len() >= 2 {
+            painter.add(Shape::line(
+                pts,
+                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 80)),
+            ));
+        }
+    }
+
+    // Phase response (-180..+180 deg, broken cleanly at wrap jumps > 150 deg!)
+    if phase_deg.len() >= 2 {
+        let mut seg = Vec::with_capacity(phase_deg.len());
+        let mut prev_deg = phase_deg[0].1;
+        for &(hz, deg) in phase_deg {
+            if (deg - prev_deg).abs() > 150.0 && seg.len() >= 2 {
+                painter.add(Shape::line(
+                    std::mem::take(&mut seg),
+                    Stroke::new(
+                        1.5_f32,
+                        Color32::from_rgba_unmultiplied(
+                            phase_color.r(),
+                            phase_color.g(),
+                            phase_color.b(),
+                            190,
+                        ),
+                    ),
+                ));
+            } else if (deg - prev_deg).abs() > 150.0 {
+                seg.clear();
+            }
+            let norm = ((deg.clamp(-180.0, 180.0) + 180.0) / 360.0).clamp(0.0, 1.0);
+            seg.push(Pos2::new(hz_to_x(hz), plot.bottom() - norm * plot.height()));
+            prev_deg = deg;
+        }
+        if seg.len() >= 2 {
+            painter.add(Shape::line(
+                seg,
+                Stroke::new(
+                    1.5_f32,
+                    Color32::from_rgba_unmultiplied(
+                        phase_color.r(),
+                        phase_color.g(),
+                        phase_color.b(),
+                        190,
+                    ),
+                ),
+            ));
+        }
+    }
+
+    // Magnitude curve (-24..+6 dB)
+    if mag_db.len() >= 2 {
+        let pts: Vec<Pos2> = mag_db
+            .iter()
+            .map(|&(hz, db)| {
+                let norm = ((db.clamp(-24.0, 6.0) + 24.0) / 30.0).clamp(0.0, 1.0);
+                Pos2::new(hz_to_x(hz), plot.bottom() - norm * plot.height())
+            })
+            .collect();
+        painter.add(Shape::line(pts, Stroke::new(2.4_f32, mag_color)));
+    }
+
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 11.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::monospace(10.0),
+        mag_color,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 10.0, rect.top() + 11.0),
+        Align2::RIGHT_CENTER,
+        "MAG (dB) | PHASE (deg)",
+        FontId::monospace(9.0),
+        phase_color,
+    );
+}
+
+/// Room Calibration Response Graph (Measured = Amber, Target = Slate/White, Corrected = Emerald).
+pub fn calibration_response_graph(
+    ui: &mut Ui,
+    height: f32,
+    freqs_hz: &[f64],
+    measured_db: &[f64],
+    target_db: &[f64],
+    predicted_db: &[f64],
+) {
+    let w = ui.available_width().max(320.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(10, 14, 24));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 34.0, rect.top() + 20.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 20.0),
+    );
+    let f_min = 25.0_f64.ln();
+    let f_max = 18_000.0_f64.ln();
+    let hz_to_x = |hz: f64| -> f32 {
+        let t = ((hz.clamp(25.0, 18_000.0).ln() - f_min) / (f_max - f_min)).clamp(0.0, 1.0);
+        plot.left() + (t as f32) * plot.width()
+    };
+    let db_to_y = |db: f64| -> f32 {
+        let norm = ((db.clamp(-18.0, 18.0) + 18.0) / 36.0).clamp(0.0, 1.0);
+        plot.bottom() - (norm as f32) * plot.height()
+    };
+
+    for hz in [30.0, 60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0] {
+        let x = hz_to_x(hz);
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.0_f32, Color32::from_rgb(26, 34, 54)),
+        );
+        let lbl = if hz >= 1000.0 {
+            format!("{}k", (hz / 1000.0) as u32)
+        } else {
+            format!("{}", hz as u32)
+        };
+        painter.text(
+            Pos2::new(x, rect.bottom() - 9.0),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::monospace(8.5),
+            TEXT_MUTED,
+        );
+    }
+    for db in [-12.0_f64, -6.0, 0.0, 6.0, 12.0] {
+        let y = db_to_y(db);
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(
+                1.0_f32,
+                if db.abs() < 0.1 {
+                    BORDER_BRIGHT
+                } else {
+                    Color32::from_rgb(26, 34, 54)
+                },
+            ),
+        );
+        painter.text(
+            Pos2::new(rect.left() + 17.0, y),
+            Align2::CENTER_CENTER,
+            format!("{:+.0}", db),
+            FontId::monospace(8.5),
+            TEXT_MUTED,
+        );
+    }
+
+    let draw_curve = |vals: &[f64], color: Color32, width: f32| {
+        if freqs_hz.len() == vals.len() && vals.len() >= 2 {
+            let pts: Vec<Pos2> = freqs_hz
+                .iter()
+                .zip(vals.iter())
+                .map(|(&f, &d)| Pos2::new(hz_to_x(f), db_to_y(d)))
+                .collect();
+            painter.add(Shape::line(pts, Stroke::new(width, color)));
+        }
+    };
+    draw_curve(target_db, TEXT_MUTED, 1.5);
+    draw_curve(measured_db, ACCENT_AMBER, 2.0);
+    draw_curve(predicted_db, ACCENT_EMERALD, 2.4);
+
+    painter.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
+        Align2::LEFT_CENTER,
+        "MEASURED (AMBER)  |  TARGET (GRAY)  |  TuneEQ PREDICTED (GREEN)",
+        FontId::monospace(9.5),
+        ACCENT_CYAN,
+    );
+}
+
 /// Atomic fixed-size "Master Out" label + level bar widget (`88 x 26 px`) that
 /// can NEVER expand or push neighbors in a `right_to_left` header layout!
 pub fn master_output_meter(ui: &mut Ui, db: f32) {
@@ -858,4 +1436,320 @@ pub fn master_output_meter(ui: &mut Ui, db: f32) {
         let filled = Rect::from_min_size(bar.min, Vec2::new(bar.width() * norm, bar.height()));
         painter.rect_filled(filled, CornerRadius::same(3), fill_col);
     }
+}
+
+/// Exact Aurora Studio OS Overview KPI Metric Card with live sparkline!
+#[allow(clippy::too_many_arguments)]
+pub fn kpi_metric_card(
+    ui: &mut Ui,
+    title: &str,
+    big_val: &str,
+    unit: &str,
+    badge: &str,
+    badge_col: Color32,
+    spark: &[f32],
+    spark_col: Color32,
+    width: f32,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(120.0), height.max(76.0)), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), BG_PANEL);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad = 11.0;
+    // Title row
+    p.text(
+        Pos2::new(rect.left() + pad, rect.top() + 14.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(11.0),
+        TEXT_MUTED,
+    );
+
+    // Big metric value + unit + colored pill badge
+    let val_y = rect.top() + 38.0;
+    let val_galley = p.layout_no_wrap(big_val.to_string(), FontId::proportional(21.0), TEXT_PRIMARY);
+    let val_w = val_galley.size().x;
+    p.galley(Pos2::new(rect.left() + pad, val_y - val_galley.size().y * 0.5), val_galley, TEXT_PRIMARY);
+
+    let mut cur_x = rect.left() + pad + val_w + 4.0;
+    if !unit.is_empty() {
+        let u_galley = p.layout_no_wrap(unit.to_string(), FontId::proportional(11.5), TEXT_MUTED);
+        let uw = u_galley.size().x;
+        p.galley(Pos2::new(cur_x, val_y - u_galley.size().y * 0.35), u_galley, TEXT_MUTED);
+        cur_x += uw + 7.0;
+    } else {
+        cur_x += 4.0;
+    }
+
+    if !badge.is_empty() && cur_x + 36.0 < rect.right() - 6.0 {
+        let b_galley = p.layout_no_wrap(badge.to_string(), FontId::monospace(9.5), badge_col);
+        let bw = (b_galley.size().x + 12.0).min((rect.right() - cur_x - 8.0).max(28.0));
+        let brect = Rect::from_min_size(Pos2::new(cur_x, val_y - 9.0), Vec2::new(bw, 18.0));
+        p.rect_filled(
+            brect,
+            CornerRadius::same(9),
+            Color32::from_rgba_unmultiplied(badge_col.r(), badge_col.g(), badge_col.b(), 34),
+        );
+        p.text(
+            brect.center(),
+            Align2::CENTER_CENTER,
+            badge,
+            FontId::monospace(9.0),
+            badge_col,
+        );
+    }
+
+    // Bottom sparkline with translucent fill
+    let sp = Rect::from_min_max(
+        Pos2::new(rect.left() + pad, rect.bottom() - 24.0),
+        Pos2::new(rect.right() - pad, rect.bottom() - 8.0),
+    );
+    let fill_col = Color32::from_rgba_unmultiplied(spark_col.r(), spark_col.g(), spark_col.b(), 26);
+    p.rect_filled(
+        Rect::from_min_max(Pos2::new(sp.left(), sp.top() + 4.0), sp.max),
+        CornerRadius::same(2),
+        fill_col,
+    );
+    if spark.len() >= 2 {
+        let n = spark.len();
+        let pts: Vec<Pos2> = spark
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let tx = i as f32 / (n - 1) as f32;
+                let ty = v.clamp(0.05, 0.95);
+                Pos2::new(sp.left() + tx * sp.width(), sp.bottom() - ty * sp.height())
+            })
+            .collect();
+        p.add(Shape::line(pts, Stroke::new(1.6_f32, spark_col)));
+    }
+}
+
+/// Exact Aurora Studio OS 1/6-Octave Vertical Green Bar Spectrum Analyzer with Violet Peak-Hold Caps!
+pub fn bar_spectrum_analyzer(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    bars_db: &[f32; 31],
+    peaks_db: &[f32; 31],
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(220.0), height.max(110.0)), Sense::hover());
+    let p = ui.painter();
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 4.0, rect.top() + 4.0),
+        Pos2::new(rect.right() - 4.0, rect.bottom() - 18.0),
+    );
+    p.rect_filled(plot, CornerRadius::same(6), Color32::from_rgb(13, 18, 32));
+
+    // Horizontal faint guide lines
+    for i in 1..4 {
+        let y = plot.top() + plot.height() * (i as f32 / 4.0);
+        p.line_segment(
+            [Pos2::new(plot.left() + 2.0, y), Pos2::new(plot.right() - 2.0, y)],
+            Stroke::new(1.0_f32, Color32::from_rgb(24, 32, 52)),
+        );
+    }
+
+    let n = 31usize;
+    let inner_w = (plot.width() - 14.0).max(60.0);
+    let gap = 3.0_f32;
+    let bar_w = ((inner_w - gap * (n as f32 - 1.0)) / n as f32).max(2.5);
+    let x_start = plot.left() + 7.0;
+
+    for i in 0..n {
+        let x0 = x_start + i as f32 * (bar_w + gap);
+        let norm = ((bars_db[i] + 72.0) / 72.0).clamp(0.02, 0.98);
+        let bh = norm * (plot.height() - 10.0);
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(x0, plot.bottom() - 4.0 - bh),
+            Pos2::new(x0 + bar_w, plot.bottom() - 4.0),
+        );
+        let bar_col = if norm > 0.88 {
+            ACCENT_AMBER
+        } else {
+            Color32::from_rgb(26, 152, 85)
+        };
+        p.rect_filled(bar_rect, CornerRadius::same(2), bar_col);
+        // Subtle bright inner highlight strip
+        if bh > 6.0 {
+            let top_cap = Rect::from_min_size(bar_rect.min, Vec2::new(bar_w, 2.5));
+            p.rect_filled(top_cap, CornerRadius::same(1), ACCENT_EMERALD);
+        }
+
+        // Violet peak-hold cap floating above each bar (exact Aurora style!)
+        let pnorm = ((peaks_db[i] + 72.0) / 72.0).clamp(norm, 0.99);
+        let py = plot.bottom() - 4.0 - pnorm * (plot.height() - 10.0) - 3.5;
+        let cap_rect = Rect::from_min_size(Pos2::new(x0, py.max(plot.top() + 2.0)), Vec2::new(bar_w, 2.5));
+        p.rect_filled(cap_rect, CornerRadius::same(1), ACCENT_VIOLET_BRIGHT);
+    }
+
+    // Frequency scale labels along the bottom matching Aurora
+    let labels = [
+        (2usize, "31"),
+        (5, "62"),
+        (8, "125"),
+        (11, "250"),
+        (14, "500"),
+        (17, "1k"),
+        (20, "2k"),
+        (23, "4k"),
+        (26, "8k"),
+        (29, "16k Hz"),
+    ];
+    for &(idx, txt) in &labels {
+        let cx = x_start + idx as f32 * (bar_w + gap) + bar_w * 0.5;
+        p.text(
+            Pos2::new(cx.min(rect.right() - 18.0), rect.bottom() - 7.0),
+            Align2::CENTER_CENTER,
+            txt,
+            FontId::monospace(8.5),
+            TEXT_MUTED,
+        );
+    }
+}
+
+/// Exact Aurora Studio OS Tall Dual Segmented Vertical L/R Meter (`Output` panel).
+pub fn studio_tall_lr_meter(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    left_db: f32,
+    right_db: f32,
+    peak_l_db: f32,
+    peak_r_db: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(120.0), height.max(90.0)), Sense::hover());
+    let p = ui.painter();
+
+    let segs = 18usize;
+    let gap = 2.0_f32;
+    let meter_h = (rect.height() - 8.0).max(50.0);
+    let seg_h = ((meter_h - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+    let bar_w = 15.0_f32;
+    let cx = rect.center().x;
+
+    let draw_col = |x0: f32, db: f32, pk_db: f32| {
+        let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let lit = (norm * segs as f32).round() as usize;
+        let pk_idx = (((pk_db + 60.0) / 60.0).clamp(0.0, 1.0) * (segs as f32 - 1.0)).round() as usize;
+
+        for i in 0..segs {
+            let y1 = rect.bottom() - 4.0 - i as f32 * (seg_h + gap);
+            let y0 = y1 - seg_h;
+            let srect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + bar_w, y1));
+            let frac = (i as f32 + 1.0) / segs as f32;
+            let col = if i == pk_idx && pk_db > -58.0 {
+                Color32::from_rgb(235, 240, 250)
+            } else if i < lit {
+                if frac > 0.88 {
+                    ACCENT_ROSE
+                } else if frac > 0.70 {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_EMERALD
+                }
+            } else {
+                Color32::from_rgb(26, 34, 54)
+            };
+            p.rect_filled(srect, CornerRadius::same(1), col);
+        }
+
+        // Tick labels immediately left of each bar
+        for &(tick_db, lbl) in &[
+            (0.0_f32, "0"),
+            (-6.0, "-6"),
+            (-12.0, "-12"),
+            (-24.0, "-24"),
+            (-40.0, "-40"),
+            (-60.0, "-60"),
+        ] {
+            let tn = ((tick_db + 60.0) / 60.0).clamp(0.0, 1.0);
+            let ty = rect.bottom() - 4.0 - tn * meter_h;
+            p.text(
+                Pos2::new(x0 - 5.0, ty),
+                Align2::RIGHT_CENTER,
+                lbl,
+                FontId::monospace(8.0),
+                TEXT_MUTED,
+            );
+        }
+    };
+
+    draw_col(cx - 26.0, left_db, peak_l_db);
+    draw_col(cx + 28.0, right_db, peak_r_db);
+}
+
+/// Dark recessed metric well tile (`PEAK L`, `PEAK R`, `RMS`, `LOUDNESS`).
+pub fn metric_well_tile(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    unit: &str,
+    val_col: Color32,
+    width: f32,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(78.0), height.max(42.0)), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), BG_PANEL_DARK);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 60)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        Pos2::new(rect.left() + 8.0, rect.top() + 12.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::monospace(8.5),
+        TEXT_MUTED,
+    );
+    p.text(
+        Pos2::new(rect.left() + 8.0, rect.bottom() - 14.0),
+        Align2::LEFT_CENTER,
+        format!("{value} {unit}"),
+        FontId::monospace(12.0),
+        val_col,
+    );
+}
+
+/// Sleek horizontal performance bar row (`CPU`, `DSP`, `BUFFER HEADROOM`).
+pub fn perf_bar_row(ui: &mut Ui, label: &str, value_txt: &str, frac: f32, accent: Color32) {
+    let w = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
+    let p = ui.painter();
+    p.text(
+        Pos2::new(rect.left(), rect.top() + 6.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::monospace(9.5),
+        TEXT_MUTED,
+    );
+    p.text(
+        Pos2::new(rect.right(), rect.top() + 6.0),
+        Align2::RIGHT_CENTER,
+        value_txt,
+        FontId::monospace(10.0),
+        TEXT_PRIMARY,
+    );
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.bottom() - 8.0),
+        Pos2::new(rect.right(), rect.bottom() - 2.0),
+    );
+    p.rect_filled(track, CornerRadius::same(3), Color32::from_rgb(26, 34, 54));
+    let fw = track.width() * frac.clamp(0.02, 1.0);
+    p.rect_filled(
+        Rect::from_min_size(track.min, Vec2::new(fw, track.height())),
+        CornerRadius::same(3),
+        accent,
+    );
 }

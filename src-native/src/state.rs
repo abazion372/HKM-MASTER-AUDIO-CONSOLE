@@ -3,17 +3,22 @@
 //! Serializes cleanly to `%APPDATA%\HKM Audio System\console-v2.json` and maps
 //! 1:1 into `crate::engine::params::EngineConfig` with ZERO HTTP / ZERO IPC!
 
+use crate::engine::fir::FirKernel;
 use crate::engine::params::{
-    ActiveCrossoverConfig, ClarityConfig, CleanStandbyConfig, CompressorConfig,
+    ActiveCrossoverConfig, AllPassPhaseBand, ClarityConfig, CleanStandbyConfig, CompressorConfig,
     CrossoverBandConfig, DeEsserConfig, DspConfig, EngineConfig, EqBand, EqFilterType,
     FxRackState, FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config, InputChannel,
     LimiterConfig, MonitorParams, OutputAmpConfig, OutputCrossoverConfig, OutputCrossoverSlope,
-    QualityGateConfig, RawOutputConfig, SmartAgcConfig, SpeakerZone, SuperBassConfig,
-    ENGINE_CONFIG_SCHEMA_VERSION,
+    QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig, SpeakerZone,
+    SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static NEXT_FIR_KERNEL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const ISO_31_HZ: [f64; 31] = [
     20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0,
@@ -28,55 +33,39 @@ pub const ZONE_EQ_20_HZ: [f64; 20] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConsoleTab {
-    Home = 0,
+    #[serde(alias = "Home")]
+    Overview = 0,
+    #[serde(alias = "Mixer")]
     Inputs = 1,
-    Mixer = 2,
-    Dsp = 3,
-    OutputEq = 4,
-    Crossover = 5,
-    Amplifiers = 6,
-    Speakers = 7,
-    Patchbay = 8,
+    Dsp = 2,
+    OutputEq = 3,
+    Crossover = 4,
+    #[serde(alias = "Amplifiers", alias = "Speakers")]
+    Outputs = 5,
+    #[serde(alias = "Patchbay")]
+    Routing = 6,
 }
 
 impl ConsoleTab {
-    pub const ALL: [ConsoleTab; 9] = [
-        ConsoleTab::Home,
+    pub const ALL: [ConsoleTab; 7] = [
+        ConsoleTab::Overview,
         ConsoleTab::Inputs,
-        ConsoleTab::Mixer,
         ConsoleTab::Dsp,
         ConsoleTab::OutputEq,
         ConsoleTab::Crossover,
-        ConsoleTab::Amplifiers,
-        ConsoleTab::Speakers,
-        ConsoleTab::Patchbay,
+        ConsoleTab::Outputs,
+        ConsoleTab::Routing,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            ConsoleTab::Home => "HOME",
-            ConsoleTab::Inputs => "INPUTS",
-            ConsoleTab::Mixer => "MIXER",
+            ConsoleTab::Overview => "Overview",
+            ConsoleTab::Inputs => "Inputs",
             ConsoleTab::Dsp => "DSP",
-            ConsoleTab::OutputEq => "OUTPUT EQ",
-            ConsoleTab::Crossover => "CROSSOVER",
-            ConsoleTab::Amplifiers => "AMPLIFIERS",
-            ConsoleTab::Speakers => "SPEAKERS",
-            ConsoleTab::Patchbay => "PATCHBAY",
-        }
-    }
-
-    pub fn icon(self) -> &'static str {
-        match self {
-            ConsoleTab::Home => "[1]",
-            ConsoleTab::Inputs => "[2]",
-            ConsoleTab::Mixer => "[3]",
-            ConsoleTab::Dsp => "[4]",
-            ConsoleTab::OutputEq => "[5]",
-            ConsoleTab::Crossover => "[6]",
-            ConsoleTab::Amplifiers => "[7]",
-            ConsoleTab::Speakers => "[8]",
-            ConsoleTab::Patchbay => "[9]",
+            ConsoleTab::OutputEq => "Output EQ",
+            ConsoleTab::Crossover => "Crossover",
+            ConsoleTab::Outputs => "Outputs",
+            ConsoleTab::Routing => "Routing",
         }
     }
 }
@@ -295,9 +284,25 @@ pub struct ZoneModel {
     pub hpf_enabled: bool,
     pub hpf_hz: f64,
     pub hpf_lr24: bool,
+    #[serde(default)]
+    pub hpf_slope: String,
     pub lpf_enabled: bool,
     pub lpf_hz: f64,
     pub lpf_lr24: bool,
+    #[serde(default)]
+    pub lpf_slope: String,
+    /// Per-rail All-Pass Phase Alignment (up to 2 independent 1st/2nd-order stages)
+    #[serde(default)]
+    pub phase_ap: [AllPassPhaseBand; 2],
+    /// Per-rail Linear-Phase Partitioned FIR Convolution (compiled OFF audio thread!)
+    #[serde(default)]
+    pub fir_enabled: bool,
+    #[serde(default)]
+    pub fir_label: String,
+    #[serde(default)]
+    pub fir_taps: Vec<f32>,
+    #[serde(skip)]
+    pub fir_kernel: Option<Arc<FirKernel>>,
     /// Per-rail 3-Way LR24 Crossover & Super Bass (strictly isolated to this channel/rail!)
     #[serde(default)]
     pub three_way_enabled: bool,
@@ -325,9 +330,54 @@ pub struct ZoneModel {
     pub limiter_ceiling_db: f64,
     pub standby: bool,
     pub hardware_output_id: String,
+    /// Discrete multichannel channel-pair patch (`""` = Auto, `"channels-0-1"`, `"channels-2-3"`, ...).
+    #[serde(default)]
+    pub output_channel_pair: String,
+    /// Independent `N x M` Matrix Mixer mode for this output rail.
+    #[serde(default)]
+    pub matrix_enabled: bool,
+    /// Per-input-channel send levels in dB (`<= -79.0` = OFF) when `matrix_enabled == true`.
+    #[serde(default)]
+    pub matrix_sends_db: Vec<f64>,
 }
 
 impl ZoneModel {
+    pub fn resolved_hpf_slope(&self) -> OutputCrossoverSlope {
+        if !self.hpf_slope.is_empty() {
+            OutputCrossoverSlope::from_code(&self.hpf_slope)
+        } else if self.hpf_lr24 {
+            OutputCrossoverSlope::LR24
+        } else {
+            OutputCrossoverSlope::LR12
+        }
+    }
+
+    pub fn resolved_lpf_slope(&self) -> OutputCrossoverSlope {
+        if !self.lpf_slope.is_empty() {
+            OutputCrossoverSlope::from_code(&self.lpf_slope)
+        } else if self.lpf_lr24 {
+            OutputCrossoverSlope::LR24
+        } else {
+            OutputCrossoverSlope::LR12
+        }
+    }
+
+    /// Compile `self.fir_taps` into an immutable lock-free `Arc<FirKernel>` OFF the render thread!
+    pub fn compile_fir_kernel(&mut self, sample_rate: u32) {
+        if self.fir_taps.is_empty() {
+            self.fir_kernel = None;
+            self.fir_enabled = false;
+            return;
+        }
+        let id = NEXT_FIR_KERNEL_ID.fetch_add(1, Ordering::Relaxed);
+        let label = if self.fir_label.is_empty() {
+            format!("{} taps", self.fir_taps.len())
+        } else {
+            self.fir_label.clone()
+        };
+        self.fir_kernel = Some(FirKernel::from_taps(id, &self.fir_taps, sample_rate, label));
+    }
+
     pub fn default_zones() -> Vec<Self> {
         let mk_eq = || -> Vec<EqBandModel> {
             ZONE_EQ_20_HZ
@@ -371,9 +421,16 @@ impl ZoneModel {
                 hpf_enabled: hpf_on,
                 hpf_hz,
                 hpf_lr24: true,
+                hpf_slope: "LR24".into(),
                 lpf_enabled: lpf_on,
                 lpf_hz,
                 lpf_lr24: true,
+                lpf_slope: "LR24".into(),
+                phase_ap: [AllPassPhaseBand::default(), AllPassPhaseBand::default()],
+                fir_enabled: false,
+                fir_label: String::new(),
+                fir_taps: Vec::new(),
+                fir_kernel: None,
                 three_way_enabled: false,
                 three_way_sub_mid_hz: 85.0,
                 three_way_mid_high_hz: 2500.0,
@@ -389,9 +446,16 @@ impl ZoneModel {
                 limiter_ceiling_db: -1.0,
                 standby: false,
                 hardware_output_id: if role == "main-lr" { "default".into() } else { String::new() },
+                output_channel_pair: String::new(),
+                matrix_enabled: false,
+                matrix_sends_db: vec![0.0, -96.0, -96.0, -96.0],
             })
             .collect()
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -422,6 +486,9 @@ pub struct ConsoleState {
     pub limiter_enabled: bool,
     pub limiter_ceiling_db: f64,
     pub limiter_release_ms: f64,
+    /// Zero-Latency Live Mode (default: `true` = exact 0.00 ms DSP algorithmic latency out-of-box!)
+    #[serde(default = "default_true")]
+    pub zero_latency_mode: bool,
     pub geq31_enabled: bool,
     pub geq31_gains: Vec<f64>,
     pub zones: Vec<ZoneModel>,
@@ -430,6 +497,12 @@ pub struct ConsoleState {
     pub isolation_enabled: bool,
     pub monitor_gain_db: f64,
     pub monitor_muted: bool,
+    /// Control Room `-15 dB` Dim switch
+    #[serde(default)]
+    pub dim_active: bool,
+    /// Control Room Mono sum check (`stereo_width = 0.0`)
+    #[serde(default)]
+    pub mono_sum: bool,
 }
 
 impl Default for ConsoleState {
@@ -461,6 +534,7 @@ impl Default for ConsoleState {
             limiter_enabled: true,
             limiter_ceiling_db: -1.0,
             limiter_release_ms: 80.0,
+            zero_latency_mode: true,
             geq31_enabled: false,
             geq31_gains: vec![0.0; 31],
             zones: ZoneModel::default_zones(),
@@ -469,6 +543,8 @@ impl Default for ConsoleState {
             isolation_enabled: true,
             monitor_gain_db: 0.0,
             monitor_muted: false,
+            dim_active: false,
+            mono_sum: false,
         }
     }
 }
@@ -551,91 +627,109 @@ impl ConsoleState {
             })
             .collect();
 
-        let zones = self
-            .zones
-            .iter()
-            .map(|z| SpeakerZone {
-                id: z.id.clone(),
-                name: z.name.clone(),
-                role: z.role.clone(),
-                level_db: z.level_db,
-                delay_ms: z.delay_ms,
-                mute: z.mute,
-                polarity_inverted: z.polarity_inverted,
-                eq_enabled: Some(z.eq_enabled),
-                eq_bands: z
-                    .eq_bands
-                    .iter()
-                    .map(|b| EqBand {
-                        enabled: b.enabled,
-                        type_: parse_filter(&b.filter_type),
-                        frequency: b.frequency,
-                        gain_db: b.gain_db,
-                        q: b.q,
-                    })
-                    .collect(),
-                crossover: Some(OutputCrossoverConfig {
-                    enabled: z.xover_enabled,
-                    hpf_enabled: z.hpf_enabled,
-                    hpf_hz: z.hpf_hz,
-                    hpf_slope: if z.hpf_lr24 {
-                        OutputCrossoverSlope::LR24
-                    } else {
-                        OutputCrossoverSlope::LR12
-                    },
-                    lpf_enabled: z.lpf_enabled,
-                    lpf_hz: z.lpf_hz,
-                    lpf_slope: if z.lpf_lr24 {
-                        OutputCrossoverSlope::LR24
-                    } else {
-                        OutputCrossoverSlope::LR12
-                    },
-                }),
-                active_crossover: Some(ActiveCrossoverConfig {
-                    enabled: z.three_way_enabled,
-                    sub_to_mid_hz: z.three_way_sub_mid_hz,
-                    mid_to_high_hz: z.three_way_mid_high_hz,
-                    sub: CrossoverBandConfig {
-                        gain_db: z.three_way_sub_gain_db,
-                        delay_ms: z.three_way_sub_delay_ms,
-                        ..Default::default()
-                    },
-                    mid: CrossoverBandConfig {
-                        gain_db: z.three_way_mid_gain_db,
-                        delay_ms: z.three_way_mid_delay_ms,
-                        ..Default::default()
-                    },
-                    high: CrossoverBandConfig {
-                        gain_db: z.three_way_high_gain_db,
-                        delay_ms: z.three_way_high_delay_ms,
-                        ..Default::default()
-                    },
-                    super_bass: Some(SuperBassConfig {
-                        enabled: z.super_bass_enabled,
-                        boost_db: z.super_bass_boost_db,
-                        mode: 0,
-                        sub_infrasound_hpf_hz: 28.0,
-                    }),
-                }),
-                amp: Some(OutputAmpConfig {
-                    limiter_enabled: z.limiter_enabled,
-                    limiter_ceiling_db: z.limiter_ceiling_db,
-                    standby: z.standby,
-                }),
-                hardware_output_id: if z.hardware_output_id.is_empty() {
-                    None
-                } else {
-                    Some(z.hardware_output_id.clone())
-                },
-                output_jack_id: None,
-            })
-            .collect();
-
         let out_ep = if self.output_endpoint_id.is_empty() || self.output_endpoint_id == "default" {
             None
         } else {
             Some(self.output_endpoint_id.clone())
         };
+        let jack_owner = out_ep.as_deref().unwrap_or("default");
+        let mut verified_output_jack_ids: Vec<String> = Vec::new();
+        let mut required_multichannels: u16 = 0;
+
+        let zones = self
+            .zones
+            .iter()
+            .map(|z| {
+                let output_jack_id = if !z.output_channel_pair.is_empty() {
+                    if let Some(rest) = z.output_channel_pair.strip_prefix("channels-") {
+                        if let Some((a, b)) = rest.split_once('-') {
+                            if let (Ok(ca), Ok(cb)) = (a.parse::<u16>(), b.parse::<u16>()) {
+                                required_multichannels = required_multichannels.max(ca.max(cb) + 1);
+                            }
+                        }
+                    }
+                    let jid = format!("{jack_owner}::jack::{}", z.output_channel_pair);
+                    verified_output_jack_ids.push(jid.clone());
+                    Some(jid)
+                } else {
+                    None
+                };
+                SpeakerZone {
+                    id: z.id.clone(),
+                    name: z.name.clone(),
+                    role: z.role.clone(),
+                    level_db: z.level_db,
+                    delay_ms: z.delay_ms,
+                    mute: z.mute,
+                    polarity_inverted: z.polarity_inverted,
+                    eq_enabled: Some(z.eq_enabled),
+                    eq_bands: z
+                        .eq_bands
+                        .iter()
+                        .map(|b| EqBand {
+                            enabled: b.enabled,
+                            type_: parse_filter(&b.filter_type),
+                            frequency: b.frequency,
+                            gain_db: b.gain_db,
+                            q: b.q,
+                        })
+                        .collect(),
+                    crossover: Some(OutputCrossoverConfig {
+                        enabled: z.xover_enabled,
+                        hpf_enabled: z.hpf_enabled,
+                        hpf_hz: z.hpf_hz,
+                        hpf_slope: z.resolved_hpf_slope(),
+                        lpf_enabled: z.lpf_enabled,
+                        lpf_hz: z.lpf_hz,
+                        lpf_slope: z.resolved_lpf_slope(),
+                    }),
+                    active_crossover: Some(ActiveCrossoverConfig {
+                        enabled: z.three_way_enabled,
+                        sub_to_mid_hz: z.three_way_sub_mid_hz,
+                        mid_to_high_hz: z.three_way_mid_high_hz,
+                        sub: CrossoverBandConfig {
+                            gain_db: z.three_way_sub_gain_db,
+                            delay_ms: z.three_way_sub_delay_ms,
+                            ..Default::default()
+                        },
+                        mid: CrossoverBandConfig {
+                            gain_db: z.three_way_mid_gain_db,
+                            delay_ms: z.three_way_mid_delay_ms,
+                            ..Default::default()
+                        },
+                        high: CrossoverBandConfig {
+                            gain_db: z.three_way_high_gain_db,
+                            delay_ms: z.three_way_high_delay_ms,
+                            ..Default::default()
+                        },
+                        super_bass: Some(SuperBassConfig {
+                            enabled: z.super_bass_enabled,
+                            boost_db: z.super_bass_boost_db,
+                            mode: 0,
+                            sub_infrasound_hpf_hz: 28.0,
+                        }),
+                    }),
+                    phase_allpass: z.phase_ap.to_vec(),
+                    fir: RailFirConfig {
+                        enabled: z.fir_enabled && z.fir_kernel.is_some(),
+                        kernel: z.fir_kernel.clone(),
+                    },
+                    matrix_enabled: z.matrix_enabled,
+                    matrix_sends_db: z.matrix_sends_db.clone(),
+                    amp: Some(OutputAmpConfig {
+                        limiter_enabled: z.limiter_enabled,
+                        limiter_ceiling_db: z.limiter_ceiling_db,
+                        standby: z.standby,
+                    }),
+                    hardware_output_id: if z.hardware_output_id.is_empty() {
+                        None
+                    } else {
+                        Some(z.hardware_output_id.clone())
+                    },
+                    output_jack_id,
+                }
+            })
+            .collect();
 
         EngineConfig {
             schema_version: ENGINE_CONFIG_SCHEMA_VERSION,
@@ -661,6 +755,7 @@ impl ConsoleState {
                     enabled: self.limiter_enabled,
                     ceiling_db: self.limiter_ceiling_db,
                     release_ms: self.limiter_release_ms,
+                    zero_latency: self.zero_latency_mode,
                 },
                 gate: GateConfig {
                     enabled: self.gate_enabled,
@@ -673,7 +768,7 @@ impl ConsoleState {
                     threshold_db: self.de_esser_threshold_db,
                 },
                 polarity_inverted: self.polarity_inverted,
-                stereo_width: self.stereo_width,
+                stereo_width: if self.mono_sum { 0.0 } else { self.stereo_width },
                 master_delay_ms: self.master_delay_ms,
                 master_output_gain_db: self.master_output_gain_db,
                 smart_agc: SmartAgcConfig::default(),
@@ -711,19 +806,23 @@ impl ConsoleState {
                 },
             },
             zones,
-            verified_output_jack_ids: Vec::new(),
+            verified_output_jack_ids,
             monitor: MonitorParams {
                 audible: !self.monitor_muted,
-                level_db: self.monitor_gain_db,
+                level_db: self.monitor_gain_db - if self.dim_active { 15.0 } else { 0.0 },
                 talkback_active: false,
                 emergency_mute: false,
                 output_endpoint_id: out_ep.clone(),
                 stream_endpoint_id: None,
                 raw_output: RawOutputConfig {
-                    enabled: self.exclusive_mode || out_ep.is_some(),
+                    enabled: self.exclusive_mode || out_ep.is_some() || required_multichannels > 2,
                     endpoint_id: out_ep,
                     exclusive: self.exclusive_mode,
-                    channels: None,
+                    channels: if required_multichannels > 2 {
+                        Some(required_multichannels)
+                    } else {
+                        None
+                    },
                 },
             },
         }
@@ -748,6 +847,11 @@ impl ConsoleState {
                 }
                 if parsed.geq31_gains.len() < 31 {
                     parsed.geq31_gains.resize(31, 0.0);
+                }
+                for z in &mut parsed.zones {
+                    if !z.fir_taps.is_empty() {
+                        z.compile_fir_kernel(48_000);
+                    }
                 }
                 return parsed;
             }

@@ -698,7 +698,8 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
             wasapi::Direction::Render,
             wasapi::StreamMode::EventsShared {
                 autoconvert: false,
-                buffer_duration_hns: 200_000, // 20 ms (2x 10 ms periods): tight sync + zero DPC/occlusion crackle!
+                // Request Windows minimum shared event period (10 ms) for ultra-tight live feel!
+                buffer_duration_hns: 100_000,
             },
             None,
         )
@@ -751,9 +752,10 @@ fn open_render(
             let Ok(mut client) = device.get_iaudioclient() else {
                 break;
             };
-            let Ok((default_period, _min_period)) = client.get_device_period() else {
+            let Ok((default_period, min_period)) = client.get_device_period() else {
                 break;
             };
+            let target_period = if min_period > 0 { min_period } else { default_period };
             let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, ch, None);
             if client.is_supported(&fmt, wasapi::ShareMode::Exclusive).is_ok()
                 && client
@@ -761,7 +763,7 @@ fn open_render(
                         &fmt,
                         wasapi::Direction::Render,
                         wasapi::StreamMode::EventsExclusive {
-                            period_hns: default_period,
+                            period_hns: target_period,
                         },
                         None,
                     )
@@ -1521,12 +1523,12 @@ pub fn start_primary(
                         out.primary.resize(max_chunk_frames * channels, 0.0);
                     }
 
-                    // Zero-excess-latency startup sync (~14 ms prebuffer, ~16 ms target, ~55 ms overrun trim):
-                    // Keeps audio locked 1:1 with live input while Win11 HIGH_PRIORITY + EcoQoS OFF
-                    // + MMCSS Pro Audio prevents occlusion stalls with ZERO sound degradation!
-                    let min_prebuffer = (rate as usize * 14 / 1000).max(256);
-                    let target_fill = (rate as usize * 16 / 1000).max(256);
-                    let hard_overrun = (rate as usize * 55 / 1000).max(target_fill * 3);
+                    // Ultra-low-latency startup sync (3 ms prebuffer, 4 ms target, 22 ms overrun trim):
+                    // Slashes inbuilt ring delay by 4x while Win11 HIGH_PRIORITY + EcoQoS OFF
+                    // + MMCSS Pro Audio + 1ms timer prevents glitches with ZERO excess lag!
+                    let min_prebuffer = (rate as usize * 3 / 1000).max(96);
+                    let target_fill = (rate as usize * 4 / 1000).max(128);
+                    let hard_overrun = (rate as usize * 22 / 1000).max(target_fill * 4);
 
                     // Flush any stale capture backlog accumulated while the render stream was opening
                     // so sample #0 at startup is 100% synced with the live input signal (0 ms stale lag)!
@@ -1975,8 +1977,8 @@ impl SinkResampler {
         let src_sr = src_rate.max(8000) as f64;
         let dst_sr = dst_rate.max(8000) as f64;
         let base_step = src_sr / dst_sr;
-        let target = (src_sr * 0.024).round() as usize; // 24 ms lock center
-        let deadband = (src_sr * 0.010).round() as usize; // [14 ms, 34 ms] 1:1 deadband
+        let target = (src_sr * 0.008).round() as usize; // 8 ms ultra-tight lock center
+        let deadband = (src_sr * 0.004).round() as usize; // [4 ms, 12 ms] 1:1 deadband
 
         // Prime 4-sample Cubic Hermite history once on startup
         if !self.primed {
@@ -2139,9 +2141,9 @@ pub fn start_sink(
                     };
                     let sink_sr = stream.format.sample_rate.max(8000);
                     let src_sr_init = plane.target_engine_rate.load(Ordering::Relaxed).max(8000) as usize;
-                    let min_prebuf = (src_sr_init * 20 / 1000).max(512);
-                    let target_fill = (src_sr_init * 24 / 1000).max(512);
-                    let hard_overrun = (src_sr_init * 90 / 1000).max(target_fill * 3);
+                    let min_prebuf = (src_sr_init * 6 / 1000).max(192);
+                    let target_fill = (src_sr_init * 8 / 1000).max(256);
+                    let hard_overrun = (src_sr_init * 36 / 1000).max(target_fill * 4);
                     // Flush stale sink frames before starting so aux/stream sinks stay 100% in sync!
                     let stale = cons.slots();
                     if stale > target_fill {

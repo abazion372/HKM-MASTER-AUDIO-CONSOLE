@@ -238,9 +238,12 @@ impl Smoother {
 pub enum BiquadKind {
     Lowpass,
     Highpass,
+    Lowpass1,
+    Highpass1,
     Bandpass,
     Notch,
     Allpass,
+    Allpass1,
     Peaking,
     Lowshelf,
     Highshelf,
@@ -339,6 +342,45 @@ impl BiquadCoeffs {
                     is_identity: false,
                 }
             }
+            BiquadKind::Lowpass1 => {
+                // Exact 1st-order 6 dB/oct Cytomic TPT-SVF (-3.0103 dB at fc)
+                let a3 = g_base / (1.0 + g_base);
+                BiquadCoeffs {
+                    a1: 0.0,
+                    a2: 0.0,
+                    a3,
+                    m0: 0.0,
+                    m1: 0.0,
+                    m2: 1.0,
+                    is_identity: false,
+                }
+            }
+            BiquadKind::Highpass1 => {
+                // Exact 1st-order 6 dB/oct Cytomic TPT-SVF (-3.0103 dB at fc)
+                let a3 = g_base / (1.0 + g_base);
+                BiquadCoeffs {
+                    a1: 0.0,
+                    a2: 0.0,
+                    a3,
+                    m0: 1.0,
+                    m1: 0.0,
+                    m2: -1.0,
+                    is_identity: false,
+                }
+            }
+            BiquadKind::Allpass1 => {
+                // Exact 1st-order All-Pass (0.00 dB unity magnitude, -90 deg at fc, -180 deg Nyquist)
+                let a3 = g_base / (1.0 + g_base);
+                BiquadCoeffs {
+                    a1: 0.0,
+                    a2: 0.0,
+                    a3,
+                    m0: -1.0,
+                    m1: 0.0,
+                    m2: 2.0,
+                    is_identity: false,
+                }
+            }
             BiquadKind::Bandpass => {
                 // Constant 0 dB peak gain at center frequency
                 let a1 = 1.0 / (1.0 + g_base * (g_base + k_base));
@@ -431,6 +473,50 @@ impl BiquadCoeffs {
                     is_identity: false,
                 }
             }
+        }
+    }
+}
+
+/// Evaluate exact complex bilinear transfer function H(e^{j*w}) = (re, im)
+/// for any `BiquadKind` at `probe_hz` (used for live Magnitude + Phase plots!).
+pub fn eval_biquad_complex(
+    kind: BiquadKind,
+    fs: f64,
+    fc: f64,
+    q: f64,
+    gain_db: f64,
+    probe_hz: f64,
+) -> (f64, f64) {
+    let sr = fs.max(8000.0);
+    let f = fc.clamp(5.0, sr * 0.49);
+    let q_lin = q.clamp(0.05, 40.0);
+    let om = (PI64 * probe_hz.clamp(1.0, sr * 0.495) / sr).tan() / (PI64 * f / sr).tan();
+    let om2 = om * om;
+    let a = 10.0_f64.powf(gain_db.clamp(-30.0, 30.0) / 40.0);
+    let sq_a = a.sqrt();
+
+    let cdiv = |nr: f64, ni: f64, dr: f64, di: f64| -> (f64, f64) {
+        let den = (dr * dr + di * di).max(1e-30);
+        ((nr * dr + ni * di) / den, (ni * dr - nr * di) / den)
+    };
+
+    match kind {
+        BiquadKind::Lowpass => cdiv(1.0, 0.0, 1.0 - om2, om / q_lin),
+        BiquadKind::Highpass => cdiv(-om2, 0.0, 1.0 - om2, om / q_lin),
+        BiquadKind::Lowpass1 => cdiv(1.0, 0.0, 1.0, om),
+        BiquadKind::Highpass1 => cdiv(0.0, om, 1.0, om),
+        BiquadKind::Allpass1 => cdiv(1.0, -om, 1.0, om),
+        BiquadKind::Bandpass => cdiv(0.0, om / q_lin, 1.0 - om2, om / q_lin),
+        BiquadKind::Notch => cdiv(1.0 - om2, 0.0, 1.0 - om2, om / q_lin),
+        BiquadKind::Allpass => cdiv(1.0 - om2, -om / q_lin, 1.0 - om2, om / q_lin),
+        BiquadKind::Peaking => cdiv(1.0 - om2, om * a / q_lin, 1.0 - om2, om / (a * q_lin)),
+        BiquadKind::Lowshelf => {
+            let (r, i) = cdiv(a - om2, om * sq_a / q_lin, 1.0 - a * om2, om * sq_a / q_lin);
+            (r * a, i * a)
+        }
+        BiquadKind::Highshelf => {
+            let (r, i) = cdiv(1.0 - a * om2, om * sq_a / q_lin, a - om2, om * sq_a / q_lin);
+            (r * a, i * a)
         }
     }
 }
@@ -1118,6 +1204,10 @@ fn build_4x_sinc_phases() -> [[f64; TP_TAPS_PER_PHASE]; 4] {
 pub struct TruePeakLimiter {
     sample_rate: f64,
     enabled: bool,
+    /// When `true` (out-of-the-box default!), delivers EXACT 0-sample (0.00 ms)
+    /// algorithmic latency with instantaneous peak-hold + soft-ceiling protection!
+    /// When `false`, engages 5.0 ms lookahead + moving-average mastering smoothing.
+    zero_latency: bool,
     engage: Smoother,
     ceiling_lin: Smoother,
     lookahead_len: usize,
@@ -1176,6 +1266,7 @@ impl TruePeakLimiter {
         let mut lim = TruePeakLimiter {
             sample_rate: sr,
             enabled: true,
+            zero_latency: true,
             engage: Smoother::new(1.0, 0.006),
             ceiling_lin: Smoother::new(db_to_gain_f32(-1.0), 0.012),
             lookahead_len: 240,
@@ -1314,6 +1405,16 @@ impl TruePeakLimiter {
         if !enabled {
             self.last_gr_db = 0.0;
         }
+    }
+
+    #[inline(always)]
+    pub fn set_zero_latency(&mut self, zero_latency: bool) {
+        self.zero_latency = zero_latency;
+    }
+
+    #[inline(always)]
+    pub fn is_zero_latency(&self) -> bool {
+        self.zero_latency
     }
 
     #[inline(always)]
@@ -1483,24 +1584,34 @@ impl TruePeakLimiter {
         }
         let target_g = self.held_gain.clamp(1e-4, 1.0);
 
-        let oldest = self.ma_buf[self.ma_pos];
-        self.ma_buf[self.ma_pos] = target_g;
-        self.ma_pos += 1;
-        if self.ma_pos >= self.ma_len {
-            self.ma_pos = 0;
-        }
-        self.ma_sum += target_g - oldest;
-        if (self.sample_index & 4095) == 0 {
-            let mut exact = 0.0_f64;
-            for i in 0..self.ma_len {
-                exact += self.ma_buf[i];
+        let smooth_g = if self.zero_latency {
+            // Exact 0-sample (0.00 ms) algorithmic delay! Instant peak-hold + smooth release.
+            target_g
+        } else {
+            let oldest = self.ma_buf[self.ma_pos];
+            self.ma_buf[self.ma_pos] = target_g;
+            self.ma_pos += 1;
+            if self.ma_pos >= self.ma_len {
+                self.ma_pos = 0;
             }
-            self.ma_sum = exact;
-        }
-        let smooth_g = (self.ma_sum / self.ma_len as f64).clamp(1e-4, 1.0);
+            self.ma_sum += target_g - oldest;
+            if (self.sample_index & 4095) == 0 {
+                let mut exact = 0.0_f64;
+                for i in 0..self.ma_len {
+                    exact += self.ma_buf[i];
+                }
+                self.ma_sum = exact;
+            }
+            (self.ma_sum / self.ma_len as f64).clamp(1e-4, 1.0)
+        };
 
-        let lim_l = Self::soft_ceiling(out_l * smooth_g, ceiling);
-        let lim_r = Self::soft_ceiling(out_r * smooth_g, ceiling);
+        let (src_l, src_r) = if self.zero_latency {
+            (l, r)
+        } else {
+            (out_l, out_r)
+        };
+        let lim_l = Self::soft_ceiling(src_l * smooth_g, ceiling);
+        let lim_r = Self::soft_ceiling(src_r * smooth_g, ceiling);
 
         let final_l = if eng >= 0.9999 {
             lim_l
@@ -1535,7 +1646,8 @@ impl TruePeakLimiter {
         // Zero-CPU digital-silence fast path: once lookahead + moving-average +
         // FIR history have naturally drained to 0.0 and gain has returned to unity,
         // skip 4x 12-tap FIR oversampling completely (instant sample-0 wake!).
-        if block_peak_abs(block) < SILENCE_THRESH {
+        let pk_block = block_peak_abs(block);
+        if pk_block < SILENCE_THRESH {
             self.silent_samples = self.silent_samples.saturating_add(block.len());
             let drain_needed = self.lookahead_len + self.ma_len + TP_TAPS_PER_PHASE + 64;
             if self.silent_samples > drain_needed
@@ -1551,6 +1663,22 @@ impl TruePeakLimiter {
             }
         } else {
             self.silent_samples = 0;
+        }
+
+        // Zero-latency fast unity pass when disabled OR safely >6 dB below ceiling
+        // (guaranteed zero inter-sample overshoot, zero delay ring needed!)
+        if self.zero_latency
+            && self.engage.is_settled()
+            && self.ceiling_lin.is_settled()
+            && self.held_gain >= 0.999_95
+            && self.slow_gain >= 0.999_95
+        {
+            let ceil = self.ceiling_lin.value_f64();
+            if self.engage.value_f64() < 1e-6 || (pk_block as f64) < ceil * 0.45 {
+                self.last_true_peak = pk_block as f64;
+                self.last_gr_db = 0.0;
+                return;
+            }
         }
 
         let ceil_alpha = self.ceiling_lin.sample_alpha(self.sample_rate);

@@ -196,6 +196,9 @@ pub struct LimiterConfig {
     pub enabled: bool,
     pub ceiling_db: f64,
     pub release_ms: f64,
+    /// When `true` (out-of-the-box default!), delivers EXACT 0.00 ms (0 samples)
+    /// DSP algorithmic latency. Set `false` for optional 5.0 ms mastering lookahead.
+    pub zero_latency: bool,
 }
 
 impl Default for LimiterConfig {
@@ -204,6 +207,7 @@ impl Default for LimiterConfig {
             enabled: true,
             ceiling_db: -1.0,
             release_ms: 50.0,
+            zero_latency: true,
         }
     }
 }
@@ -500,11 +504,174 @@ impl Default for DspConfig {
 // Speaker zone (DSP + routing fields only)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Full pro-audio crossover slope & alignment library (6–48 dB/oct across
+/// Linkwitz-Riley, Butterworth, and Bessel — matching Audiotec Fischer / Lake!).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum OutputCrossoverSlope {
+    BW6,
+    LR12,
+    BW12,
+    BS12,
+    BW18,
+    BS18,
     #[default]
     LR24,
-    LR12,
+    BW24,
+    BS24,
+    LR36,
+    BW36,
+    BS36,
+    LR48,
+    BW48,
+    BS48,
+}
+
+/// One cascaded filter stage descriptor: `(is_first_order, pole_q)`.
+#[derive(Clone, Copy, Debug)]
+pub struct CrossoverStageSpec {
+    pub first_order: bool,
+    pub q: f32,
+}
+
+impl OutputCrossoverSlope {
+    pub const ALL: [OutputCrossoverSlope; 15] = [
+        OutputCrossoverSlope::BW6,
+        OutputCrossoverSlope::LR12,
+        OutputCrossoverSlope::BW12,
+        OutputCrossoverSlope::BS12,
+        OutputCrossoverSlope::BW18,
+        OutputCrossoverSlope::BS18,
+        OutputCrossoverSlope::LR24,
+        OutputCrossoverSlope::BW24,
+        OutputCrossoverSlope::BS24,
+        OutputCrossoverSlope::LR36,
+        OutputCrossoverSlope::BW36,
+        OutputCrossoverSlope::BS36,
+        OutputCrossoverSlope::LR48,
+        OutputCrossoverSlope::BW48,
+        OutputCrossoverSlope::BS48,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::BW6 => "BW6",
+            Self::LR12 => "LR12",
+            Self::BW12 => "BW12",
+            Self::BS12 => "BS12",
+            Self::BW18 => "BW18",
+            Self::BS18 => "BS18",
+            Self::LR24 => "LR24",
+            Self::BW24 => "BW24",
+            Self::BS24 => "BS24",
+            Self::LR36 => "LR36",
+            Self::BW36 => "BW36",
+            Self::BS36 => "BS36",
+            Self::LR48 => "LR48",
+            Self::BW48 => "BW48",
+            Self::BS48 => "BS48",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BW6 => "6 dB/oct Butterworth",
+            Self::LR12 => "12 dB/oct Linkwitz-Riley",
+            Self::BW12 => "12 dB/oct Butterworth",
+            Self::BS12 => "12 dB/oct Bessel",
+            Self::BW18 => "18 dB/oct Butterworth",
+            Self::BS18 => "18 dB/oct Bessel",
+            Self::LR24 => "24 dB/oct Linkwitz-Riley",
+            Self::BW24 => "24 dB/oct Butterworth",
+            Self::BS24 => "24 dB/oct Bessel",
+            Self::LR36 => "36 dB/oct Linkwitz-Riley",
+            Self::BW36 => "36 dB/oct Butterworth",
+            Self::BS36 => "36 dB/oct Bessel",
+            Self::LR48 => "48 dB/oct Linkwitz-Riley",
+            Self::BW48 => "48 dB/oct Butterworth",
+            Self::BS48 => "48 dB/oct Bessel",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "BW6" | "6" | "6DB" => Self::BW6,
+            "LR12" | "12" => Self::LR12,
+            "BW12" => Self::BW12,
+            "BS12" | "BESSEL12" => Self::BS12,
+            "BW18" | "18" => Self::BW18,
+            "BS18" | "BESSEL18" => Self::BS18,
+            "BW24" => Self::BW24,
+            "BS24" | "BESSEL24" => Self::BS24,
+            "LR36" | "36" => Self::LR36,
+            "BW36" => Self::BW36,
+            "BS36" | "BESSEL36" => Self::BS36,
+            "LR48" | "48" => Self::LR48,
+            "BW48" => Self::BW48,
+            "BS48" | "BESSEL48" => Self::BS48,
+            _ => Self::LR24,
+        }
+    }
+
+    /// Returns up to 4 cascaded textbook pole stages (`(first_order, Q)`).
+    pub fn stages(self) -> &'static [CrossoverStageSpec] {
+        const S1: CrossoverStageSpec = CrossoverStageSpec {
+            first_order: true,
+            q: 0.707_106_77,
+        };
+        const fn s2(q: f32) -> CrossoverStageSpec {
+            CrossoverStageSpec {
+                first_order: false,
+                q,
+            }
+        }
+        const BW6: &[CrossoverStageSpec] = &[S1];
+        const LR12: &[CrossoverStageSpec] = &[s2(0.5)];
+        const BW12: &[CrossoverStageSpec] = &[s2(0.707_106_77)];
+        const BS12: &[CrossoverStageSpec] = &[s2(0.577_350_26)];
+        const BW18: &[CrossoverStageSpec] = &[S1, s2(1.0)];
+        const BS18: &[CrossoverStageSpec] = &[S1, s2(0.691_046_6)];
+        const LR24: &[CrossoverStageSpec] = &[s2(0.707_106_77), s2(0.707_106_77)];
+        const BW24: &[CrossoverStageSpec] = &[s2(0.541_196_1), s2(1.306_563)];
+        const BS24: &[CrossoverStageSpec] = &[s2(0.521_934_6), s2(0.805_538_3)];
+        const LR36: &[CrossoverStageSpec] = &[S1, S1, s2(1.0), s2(1.0)];
+        const BW36: &[CrossoverStageSpec] = &[s2(0.517_638_1), s2(0.707_106_77), s2(1.931_851_7)];
+        const BS36: &[CrossoverStageSpec] = &[s2(0.510_317_8), s2(0.611_194_55), s2(1.023_314)];
+        const LR48: &[CrossoverStageSpec] = &[
+            s2(0.541_196_1),
+            s2(1.306_563),
+            s2(0.541_196_1),
+            s2(1.306_563),
+        ];
+        const BW48: &[CrossoverStageSpec] = &[
+            s2(0.509_795_6),
+            s2(0.601_344_9),
+            s2(0.899_976_2),
+            s2(2.562_915_6),
+        ];
+        const BS48: &[CrossoverStageSpec] = &[
+            s2(0.505_991_1),
+            s2(0.559_609_2),
+            s2(0.710_852_1),
+            s2(1.225_669_4),
+        ];
+        match self {
+            Self::BW6 => BW6,
+            Self::LR12 => LR12,
+            Self::BW12 => BW12,
+            Self::BS12 => BS12,
+            Self::BW18 => BW18,
+            Self::BS18 => BS18,
+            Self::LR24 => LR24,
+            Self::BW24 => BW24,
+            Self::BS24 => BS24,
+            Self::LR36 => LR36,
+            Self::BW36 => BW36,
+            Self::BS36 => BS36,
+            Self::LR48 => LR48,
+            Self::BW48 => BW48,
+            Self::BS48 => BS48,
+        }
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for OutputCrossoverSlope {
@@ -513,15 +680,40 @@ impl<'de> serde::Deserialize<'de> for OutputCrossoverSlope {
         D: serde::Deserializer<'de>,
     {
         let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-        Ok(match raw.trim().to_ascii_uppercase().as_str() {
-            // Legacy sessions advertised a non-standard 18 dB/octave
-            // implementation. Migrate to the nearest supported acoustic
-            // target instead of preserving a false filter label.
-            "BW18" | "18" => OutputCrossoverSlope::LR24,
-            "LR12" | "12" => OutputCrossoverSlope::LR12,
-            _ => OutputCrossoverSlope::LR24,
-        })
+        Ok(Self::from_code(&raw))
     }
+}
+
+/// Per-rail All-Pass Phase Alignment band (1st-order 90°/180° or 2nd-order 180°/360°
+/// acoustic phase rotation with exact 0.00 dB magnitude ripple!).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AllPassPhaseBand {
+    pub enabled: bool,
+    /// `1` = 1st-order All-Pass, `2` = 2nd-order All-Pass.
+    pub order: u8,
+    pub frequency_hz: f64,
+    pub q: f64,
+}
+
+impl Default for AllPassPhaseBand {
+    fn default() -> Self {
+        AllPassPhaseBand {
+            enabled: false,
+            order: 2,
+            frequency_hz: 100.0,
+            q: 0.707,
+        }
+    }
+}
+
+/// Per-rail real-time Linear-Phase FIR Convolution slot (kernel compiled OFF audio thread!).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RailFirConfig {
+    pub enabled: bool,
+    #[serde(skip)]
+    pub kernel: Option<std::sync::Arc<super::fir::FirKernel>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -583,6 +775,15 @@ pub struct SpeakerZone {
     pub crossover: Option<OutputCrossoverConfig>,
     /// Optional per-rail 3-Way LR24 active crossover & Super Bass (strictly isolated to this rail).
     pub active_crossover: Option<ActiveCrossoverConfig>,
+    /// Per-rail All-Pass Phase Alignment filters (up to 2 independent 1st/2nd-order stages).
+    pub phase_allpass: Vec<AllPassPhaseBand>,
+    /// Per-rail Linear-Phase Partitioned FIR Convolution filter (up to 4096 taps).
+    pub fir: RailFirConfig,
+    /// When `true`, this rail receives an independent `N x M` custom mix from input strips
+    /// using `matrix_sends_db[strip_idx]` instead of the shared Master L/R bus!
+    pub matrix_enabled: bool,
+    /// Per-input-strip send levels in dB (`<= -79.0` = muted/off) when `matrix_enabled == true`.
+    pub matrix_sends_db: Vec<f64>,
     pub amp: Option<OutputAmpConfig>,
     pub hardware_output_id: Option<String>,
     /// `${deviceId}::jack::${slot}` discrete jack patch.

@@ -16,9 +16,11 @@
 pub mod analyzer;
 pub mod asio;
 pub mod backend;
+pub mod calibrate;
 pub mod clarity;
 pub mod control;
 pub mod dsp;
+pub mod fir;
 pub mod fx;
 pub mod graph;
 pub mod io;
@@ -702,8 +704,10 @@ impl NativeEngine {
         let live_err = self.plane.get_status().last_error;
         let sr = running.primary.info.sample_rate.max(8_000);
         let period_ms = (running.primary.info.period_frames as f32 / sr as f32) * 1000.0;
-        // Lookahead limiter adds 5.0 ms algorithmic latency when DSP is active
-        let dsp_la_ms = if self.plane.load_config().dsp.bypassed {
+        // Exact algorithmic latency: 0.0 ms out-of-the-box (zero_latency=true),
+        // or 5.0 ms only if optional mastering lookahead is explicitly enabled!
+        let cfg_snap = self.plane.load_config();
+        let dsp_la_ms = if cfg_snap.dsp.bypassed || cfg_snap.dsp.limiter.zero_latency {
             0.0
         } else {
             5.0

@@ -425,8 +425,9 @@ impl MasterChain {
             db_to_gain_f32(dsp.master_output_gain_db.clamp(-36.0, 6.0) as f32);
         self.master_out.set_target(self.base_master_gain);
 
-        // Single clean mastering True-Peak Limiter (replaces old stacked limiter + safety pair!)
+        // Single clean mastering True-Peak Limiter (0.00 ms out-of-box when zero_latency = true!)
         let l = &dsp.limiter;
+        self.limiter.set_zero_latency(l.zero_latency);
         let ceil = if l.enabled {
             l.ceiling_db.clamp(-24.0, -0.3) as f32
         } else {

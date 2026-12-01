@@ -75,7 +75,9 @@ fn true_peak_limiter_has_ultra_low_thd_under_plus_6db_overdrive() {
     set_nominal_fs(sr);
 
     for &freq in &[60.0_f64, 120.0, 1000.0] {
+        // Verify Mastering 5 ms Lookahead mode achieves ultra-low THD under +6 dB overdrive
         let mut lim = TruePeakLimiter::new(sr);
+        lim.set_zero_latency(false);
         lim.configure(true, -1.0, 80.0);
 
         let drive = db_to_gain_f64(6.0);
@@ -566,7 +568,7 @@ fn serde_deserializes_exact_frontend_payload_including_superbass_and_slopes() {
     assert_eq!(cfg.dsp.eq_bands[1].type_, EqFilterType::Highshelf);
     assert_eq!(cfg.dsp.crossover.super_bass.unwrap().mode, 2);
     assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().hpf_slope, OutputCrossoverSlope::LR24);
-    assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().lpf_slope, OutputCrossoverSlope::LR24);
+    assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().lpf_slope, OutputCrossoverSlope::BW18);
 
     // Also verify real persisted db/hkm-state.json if present on disk!
     let state_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../db/hkm-state.json");
@@ -997,7 +999,9 @@ fn analytical_bilinear_mag_db(
         BiquadKind::Lowshelf => a * mag(a - om2, om * sq_a / q, 1.0 - a * om2, om * sq_a / q),
         BiquadKind::Highshelf => a * mag(1.0 - a * om2, om * sq_a / q, a - om2, om * sq_a / q),
         BiquadKind::Bandpass => mag(0.0, om / q, 1.0 - om2, om / q),
-        BiquadKind::Allpass => 1.0,
+        BiquadKind::Lowpass1 => mag(1.0, 0.0, 1.0, om),
+        BiquadKind::Highpass1 => mag(0.0, om, 1.0, om),
+        BiquadKind::Allpass | BiquadKind::Allpass1 => 1.0,
     };
     20.0 * h.max(1e-12).log10()
 }
@@ -1310,7 +1314,20 @@ fn conformance_gate5_64in_32out_variable_blocks_faults_and_validator() {
     assert!(report.self_loopback_detected);
     assert!(report.diagnostics.iter().any(|d| d.code == "cycle-self-loopback"));
     assert!(report.diagnostics.iter().any(|d| d.code == "non-finite-strip-param"));
-    assert!(report.latency_budget.total_algorithmic_ms >= 14.9); // 5 ms limiter + 10 ms zone delay
+    // Out-of-box zero_latency=true => exact 0.0 ms limiter + 10.0 ms intentional zone delay = 10.0 ms!
+    assert!(
+        (report.latency_budget.total_algorithmic_ms - 10.0).abs() < 0.05,
+        "Expected exact 10.0 ms intentional delay (0 ms limiter + 10 ms zone), got {:.2} ms",
+        report.latency_budget.total_algorithmic_ms
+    );
+    let mut lookahead_cfg = bad_cfg.clone();
+    lookahead_cfg.dsp.limiter.zero_latency = false;
+    let la_report = GraphValidator::validate(&lookahead_cfg, &bad_ctx, 48_000);
+    assert!(
+        la_report.latency_budget.total_algorithmic_ms >= 14.9,
+        "Expected >= 14.9 ms in optional 5 ms lookahead mode, got {:.2} ms",
+        la_report.latency_budget.total_algorithmic_ms
+    );
 
     // 3. Full 64-input / 32-zone graph across ALL variable block sizes + NaN/Inf/denormal faults
     let channels: Vec<InputChannel> = (0..64)
@@ -2294,8 +2311,8 @@ fn multi_output_sink_resampler_locks_clock_drift_and_48k_to_44k1_without_drops()
     let mut rs = super::io::SinkResampler::new();
     let mut phase = 0.0_f64;
 
-    // Pre-fill 24 ms (1152 frames @ 48 kHz)
-    for _ in 0..1152 {
+    // Pre-fill 8 ms (384 frames @ 48 kHz) matching ultra-low-latency live target
+    for _ in 0..384 {
         let v = 0.4 * (2.0 * PI * 440.0 * phase / 48_000.0).sin() as f32;
         phase += 1.0;
         let _ = prod.push((v, v));
@@ -2324,7 +2341,7 @@ fn multi_output_sink_resampler_locks_clock_drift_and_48k_to_44k1_without_drops()
     }
     let final_fill = cons.slots();
     assert!(
-        (400..=2400).contains(&final_fill),
+        (160..=760).contains(&final_fill),
         "24/7 PLL ring fill drifted out of bounds: {final_fill} frames"
     );
     assert!(
@@ -2576,5 +2593,485 @@ fn live_setting_changes_never_disconnect_or_stall_audio() {
     );
     println!(
         "[ZERO-DISCONNECT LIVE AUDIT] +ADD/Aux/Mic/Pink/Mute/Reverb-Decay-Sweep/Delay/3-Way: 0 primary rebuilds, aux clock-locked, max_step_us={max_swap_plus_dsp_us} us"
+    );
+}
+
+/// Pillar 1 & Pillar 2 Audit:
+/// Proves discrete 8-channel ASIO/USB output channel-pair routing (`Ch 1-2`, `Ch 3-4`,
+/// `Ch 5-6`, `Ch 7-8`) AND true `N x M` independent Matrix sub-mixes run sample-locked
+/// with 100% channel isolation!
+#[test]
+fn pillar1_and_2_discrete_multichannel_and_nxm_matrix_submixes() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let j1 = "default::jack::channels-0-1".to_string();
+    let j2 = "default::jack::channels-2-3".to_string();
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![
+            InputChannel {
+                id: "ch-1".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                hpf_hz: 20.0,
+                hardware_input_id: Some("in-1".into()),
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch-2".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                hpf_hz: 20.0,
+                hardware_input_id: Some("in-2".into()),
+                ..Default::default()
+            },
+        ],
+        dsp: DspConfig {
+            bypassed: false,
+            clarity: ClarityConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            limiter: LimiterConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        zones: vec![
+            SpeakerZone {
+                id: "rail-1".into(),
+                role: "main-lr".into(),
+                output_jack_id: Some(j1.clone()),
+                matrix_enabled: true,
+                matrix_sends_db: vec![0.0, -96.0], // ONLY CH1!
+                amp: Some(OutputAmpConfig {
+                    standby: false,
+                    limiter_enabled: false,
+                    limiter_ceiling_db: -1.0,
+                }),
+                ..Default::default()
+            },
+            SpeakerZone {
+                id: "rail-2".into(),
+                role: "monitor".into(),
+                output_jack_id: Some(j2.clone()),
+                matrix_enabled: true,
+                matrix_sends_db: vec![-96.0, 0.0], // ONLY CH2!
+                amp: Some(OutputAmpConfig {
+                    standby: false,
+                    limiter_enabled: false,
+                    limiter_ceiling_db: -1.0,
+                }),
+                ..Default::default()
+            },
+        ],
+        verified_output_jack_ids: vec![j1, j2],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 8,
+        endpoint_labels: HashMap::new(),
+    };
+    let mut renderer = OfflineRenderer::new(sr, cfg, ctx);
+    let total = 4800usize;
+    let mut ch1 = Vec::with_capacity(total);
+    let mut ch2 = Vec::with_capacity(total);
+    for i in 0..total {
+        let s1 = 0.30 * (2.0 * PI * 220.0 * i as f64 / sr as f64).sin() as f32;
+        let s2 = 0.25 * (2.0 * PI * 1760.0 * i as f64 / sr as f64).sin() as f32;
+        ch1.push((s1, s1));
+        ch2.push((s2, s2));
+    }
+    let out = renderer.render_interleaved(&[ch1, ch2], total, 128);
+
+    // Measure correlation on Ch 1-2 (Rail 1 -> 220 Hz only) vs Ch 3-4 (Rail 2 -> 1760 Hz only)
+    let measure_freq = |ch_idx: usize, freq: f64| -> f64 {
+        let mut s_sin = 0.0_f64;
+        let mut s_cos = 0.0_f64;
+        let start = 2400usize;
+        let n = (total - start) as f64;
+        for i in start..total {
+            let v = out[i * 8 + ch_idx] as f64;
+            let a = 2.0 * PI * freq * i as f64 / sr as f64;
+            s_sin += v * a.sin();
+            s_cos += v * a.cos();
+        }
+        (2.0 / n) * (s_sin * s_sin + s_cos * s_cos).sqrt()
+    };
+
+    let r1_220 = measure_freq(0, 220.0);
+    let r1_1760 = measure_freq(0, 1760.0);
+    let r2_220 = measure_freq(2, 220.0);
+    let r2_1760 = measure_freq(2, 1760.0);
+    let unused_ch5 = (2400..total).map(|i| out[i * 8 + 4].abs()).fold(0.0_f32, f32::max);
+
+    assert!(r1_220 > 0.26 && r1_1760 < 0.002, "Rail 1 bleed: 220={r1_220:.4}, 1760={r1_1760:.4}");
+    assert!(r2_1760 > 0.21 && r2_220 < 0.002, "Rail 2 bleed: 220={r2_220:.4}, 1760={r2_1760:.4}");
+    assert!(unused_ch5 < 1e-6, "Unused multichannel slot 5 had leakage: {unused_ch5}");
+    println!(
+        "[PILLAR 1 & 2 MULTICHANNEL + N x M MATRIX] Ch1-2(220Hz={r1_220:.3}, bleed={r1_1760:.5}) | Ch3-4(1760Hz={r2_1760:.3}, bleed={r2_220:.5}) | Ch5={unused_ch5:.6}"
+    );
+}
+
+/// Pillar 3 Audit:
+/// Proves 6–48 dB/oct Crossover Library (`BW6`, `BW18`, `LR24`, `LR48`) attenuation
+/// AND 1st/2nd-order All-Pass Phase Alignment (exact 0.00 dB unity magnitude + phase rotation!).
+#[test]
+fn pillar3_pro_crossover_6_to_48db_and_allpass_phase_alignment() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    // 1. Verify exact stopband attenuation at 250 Hz for HPF @ 1000 Hz (2 octaves below fc!)
+    for (slope, min_atten_db, max_atten_db) in [
+        (OutputCrossoverSlope::BW6, -15.0_f64, -10.5_f64),   // ~ -12.3 dB
+        (OutputCrossoverSlope::BW18, -39.0_f64, -33.0_f64),  // ~ -36.2 dB
+        (OutputCrossoverSlope::LR24, -52.0_f64, -46.0_f64),  // ~ -48.5 dB
+        (OutputCrossoverSlope::LR48, -102.0_f64, -90.0_f64), // ~ -96.5 dB
+    ] {
+        let mut rail = OutputRail::new("xover-test".into());
+        let zone = SpeakerZone {
+            id: "xover-test".into(),
+            crossover: Some(OutputCrossoverConfig {
+                enabled: true,
+                hpf_enabled: true,
+                hpf_hz: 1000.0,
+                hpf_slope: slope,
+                lpf_enabled: false,
+                lpf_hz: 20000.0,
+                lpf_slope: OutputCrossoverSlope::LR24,
+            }),
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: false,
+                limiter_ceiling_db: -1.0,
+            }),
+            ..Default::default()
+        };
+        rail.apply(&zone);
+
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        let mut blk = vec![(0.0_f32, 0.0_f32); 128];
+        for b in 0..80 {
+            for i in 0..128 {
+                let idx = b * 128 + i;
+                let s = 0.4 * (2.0 * PI * 250.0 * idx as f64 / sr as f64).sin() as f32;
+                blk[i] = (s, s);
+            }
+            rail.process(&mut blk, 128.0 / sr, false);
+            if b >= 50 {
+                for &(l, _) in &blk {
+                    in_sq += 0.4 * 0.4 * 0.5;
+                    out_sq += (l as f64) * (l as f64);
+                }
+            }
+        }
+        let db = 10.0 * (out_sq / in_sq.max(1e-30)).max(1e-30).log10();
+        assert!(
+            (min_atten_db..=max_atten_db).contains(&db),
+            "Slope {:?} @ 2 oct below fc gave {db:.2} dB (expected [{min_atten_db}, {max_atten_db}])",
+            slope
+        );
+    }
+
+    // 2. Verify 1st-order & 2nd-order All-Pass Phase Alignment = 0.00 dB unity magnitude + exact phase shift!
+    let (r1, i1) = eval_biquad_complex(BiquadKind::Allpass1, 48_000.0, 1000.0, 0.707, 0.0, 1000.0);
+    let mag1_db = 20.0 * (r1 * r1 + i1 * i1).sqrt().log10();
+    let deg1 = i1.atan2(r1).to_degrees();
+    assert!(mag1_db.abs() < 0.01 && (deg1 - (-90.0)).abs() < 0.1);
+
+    let mut rail_ap = OutputRail::new("ap-test".into());
+    rail_ap.apply(&SpeakerZone {
+        id: "ap-test".into(),
+        phase_allpass: vec![
+            AllPassPhaseBand {
+                enabled: true,
+                order: 1,
+                frequency_hz: 1000.0,
+                q: 0.707,
+            },
+            AllPassPhaseBand {
+                enabled: true,
+                order: 2,
+                frequency_hz: 1000.0,
+                q: 0.707,
+            },
+        ],
+        amp: Some(OutputAmpConfig {
+            standby: false,
+            limiter_enabled: false,
+            limiter_ceiling_db: -1.0,
+        }),
+        ..Default::default()
+    });
+    let mut blk = vec![(0.0_f32, 0.0_f32); 128];
+    let mut peak_out = 0.0_f32;
+    for b in 0..80 {
+        for i in 0..128 {
+            let idx = b * 128 + i;
+            let s = 0.35 * (2.0 * PI * 1000.0 * idx as f64 / sr as f64).sin() as f32;
+            blk[i] = (s, s);
+        }
+        rail_ap.process(&mut blk, 128.0 / sr, false);
+        if b >= 60 {
+            for &(l, _) in &blk {
+                peak_out = peak_out.max(l.abs());
+            }
+        }
+    }
+    let ap_err_db = 20.0 * (peak_out as f64 / 0.35).log10();
+    assert!(
+        ap_err_db.abs() < 0.05,
+        "All-Pass magnitude ripple exceeded 0.05 dB: {ap_err_db:+.4} dB"
+    );
+    println!(
+        "[PILLAR 3 PRO CROSSOVER + ALL-PASS] BW6/BW18/LR24/LR48 exact + All-Pass 1st/2nd ripple={ap_err_db:+.4} dB, 1st@fc={deg1:.1} deg"
+    );
+}
+
+/// Pillar 4 Audit:
+/// Proves Per-Rail Partitioned Linear-Phase FIR Convolver (1025-tap brickwall HPF)
+/// AND Calibrated Room Sweep Deconvolution (`ATM` 12.50 ms detection + `TuneEQ` auto-room-EQ)!
+#[test]
+fn pillar4_linear_phase_fir_and_room_calibration_atm_tuneeq() {
+    use super::calibrate::{
+        analyze_and_solve_room_eq, deconvolve_room_ir, generate_log_sweep, MicCalibration,
+        TargetCurvePreset,
+    };
+    use super::fir::{design_linear_phase_crossover, FirKernel, PartitionedFirConvolver};
+
+    let sr = 48_000u32;
+    set_nominal_fs(sr as f32);
+
+    // 1. Test 1025-tap Linear-Phase FIR Crossover (HPF @ 1000 Hz)
+    let taps = design_linear_phase_crossover(sr, 1025, Some(1000.0), None);
+    let kernel = FirKernel::from_taps(77, &taps, sr, "Test HPF 1k");
+    let mut conv = PartitionedFirConvolver::new();
+    conv.apply(true, Some(&kernel));
+
+    let run_tone = |conv: &mut PartitionedFirConvolver, freq: f64| -> f64 {
+        conv.reset();
+        let mut blk = vec![(0.0_f32, 0.0_f32); 128];
+        let mut out_sq = 0.0_f64;
+        let mut in_sq = 0.0_f64;
+        for b in 0..80 {
+            for i in 0..128 {
+                let idx = b * 128 + i;
+                let s = 0.4 * (2.0 * PI * freq * idx as f64 / sr as f64).sin() as f32;
+                blk[i] = (s, s);
+            }
+            conv.process_block(&mut blk, sr as f64);
+            if b >= 50 {
+                for &(l, _) in &blk {
+                    in_sq += 0.4 * 0.4 * 0.5;
+                    out_sq += (l as f64) * (l as f64);
+                }
+            }
+        }
+        10.0 * (out_sq / in_sq.max(1e-30)).max(1e-30).log10()
+    };
+    let pass_db = run_tone(&mut conv, 4000.0);
+    let stop_db = run_tone(&mut conv, 200.0);
+    assert!(pass_db.abs() < 0.25, "FIR passband error: {pass_db:+.3} dB");
+    assert!(stop_db < -50.0, "FIR stopband weak: {stop_db:+.2} dB");
+
+    // 2. Test Farina Log Sweep -> Deconvolution ATM Delay (12.50 ms) + TuneEQ Room Boom (+9 dB @ 180 Hz)!
+    let (sweep, inv) = generate_log_sweep(sr, 25.0, 20_000.0, 1.5, 0.25);
+    let true_delay_samples = 600usize; // exact 12.50 ms @ 48 kHz!
+    let mut room_filter = Biquad::new(BiquadCoeffs::design(
+        BiquadKind::Peaking,
+        sr as f32,
+        180.0,
+        2.5,
+        9.0,
+        false,
+    ));
+    let mut recorded = vec![0.0_f32; sweep.len() + true_delay_samples + 4096];
+    for (i, &s) in sweep.iter().enumerate() {
+        let (mut l, mut r) = (s, s);
+        room_filter.process(&mut l, &mut r);
+        recorded[i + true_delay_samples] = l;
+    }
+
+    let cal_txt = "* UMIK-1 Test Cal\n20.0 -1.0\n1000.0 0.0\n20000.0 +1.5\n";
+    let mic_cal = MicCalibration::from_text("umik1.txt", cal_txt).unwrap();
+    assert!((mic_cal.offset_db(1000.0)).abs() < 0.01);
+
+    let (ir, delay_ms, conf) = deconvolve_room_ir(&recorded, &inv, sr);
+    assert!(
+        (delay_ms - 12.50).abs() < 0.08,
+        "ATM delay inaccurate: got {delay_ms:.3} ms (expected 12.50 ms)"
+    );
+    assert!(conf > 70.0, "Sweep confidence too low: {conf:.1}%");
+
+    let solved = analyze_and_solve_room_eq(
+        &ir,
+        sr,
+        delay_ms,
+        conf,
+        None,
+        TargetCurvePreset::FlatReference,
+        8,
+    );
+    assert!(
+        !solved.suggested_eq.is_empty() && solved.rms_error_after_db < solved.rms_error_before_db * 0.6,
+        "TuneEQ failed to flatten +9 dB 180 Hz room boom: before={:.2} dB -> after={:.2} dB",
+        solved.rms_error_before_db,
+        solved.rms_error_after_db
+    );
+    println!(
+        "[PILLAR 4 FIR + ATM + TuneEQ] FIR(4k={pass_db:+.2}dB, 200Hz={stop_db:+.1}dB) | ATM={delay_ms:.2}ms (true 12.50ms, conf={conf:.0}%) | TuneEQ RMS: {:.2} -> {:.2} dB ({} bands)",
+        solved.rms_error_before_db,
+        solved.rms_error_after_db,
+        solved.suggested_eq.len()
+    );
+}
+
+/// Zero-Latency Out-Of-The-Box Audit:
+/// Proves that with default out-of-box EngineConfig (DSP ON, Limiter ON, Delay = 0 ms, FIR OFF),
+/// an impulse injected at sample index `0` exits the full `EngineGraph` at **EXACT sample index `0`**
+/// (`0.00 ms` algorithmic latency!), AND that hot `+8 dB` peaks are still strictly brickwall-clamped
+/// below ceiling with ZERO DAC clipping!
+#[test]
+fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0, // unity preamp in live-mic mode (gain_db - 24 = 0 dB)
+            fader_db: 0.0,
+            hpf_hz: 20.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: false,
+            limiter: LimiterConfig::default(), // zero_latency = true out-of-box!
+            clean_standby: CleanStandbyConfig {
+                dc_blocker_enabled: true,
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-main".into(),
+            role: "main-lr".into(),
+            delay_ms: 0.0,
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: true,
+                limiter_ceiling_db: -1.0,
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    assert!(
+        cfg.dsp.limiter.zero_latency,
+        "LimiterConfig::default() MUST default to zero_latency = true!"
+    );
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dac-main".into()),
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    // 1. Verify GraphValidator reports EXACT 0.00 ms algorithmic delay out-of-the-box!
+    let report = GraphValidator::validate(&cfg, &ctx, 48_000);
+    assert!(
+        report.latency_budget.total_algorithmic_ms.abs() < 1e-6,
+        "Expected exact 0.00 ms algorithmic latency out-of-box, got {:.3} ms",
+        report.latency_budget.total_algorithmic_ms
+    );
+
+    // Warm smoothers to unity with 64 blocks of silence
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    inp[0] = silence.clone();
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: Vec::new(),
+        stream: Vec::new(),
+    };
+    for _ in 0..64 {
+        out.primary.fill(0.0);
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+    }
+
+    // 2. Inject single unit impulse at EXACT sample 0 -> peak MUST appear at sample 0!
+    inp[0].fill((0.0, 0.0));
+    inp[0][0] = (0.5, 0.5);
+    out.primary.fill(0.0);
+    graph.process_period(blk, &inp, &silence, &filled, &mut out);
+
+    let mut peak_idx = 0usize;
+    let mut peak_val = 0.0_f32;
+    for i in 0..blk {
+        let v = out.primary[i * 2].abs();
+        if v > peak_val {
+            peak_val = v;
+            peak_idx = i;
+        }
+    }
+    assert_eq!(
+        peak_idx, 0,
+        "Out-of-box DSP introduced unexpected inbuilt delay of {peak_idx} samples ({:.2} ms)!",
+        peak_idx as f32 / 48.0
+    );
+    assert!(
+        peak_val > 0.25,
+        "Impulse at sample 0 was unexpectedly attenuated: {peak_val:.4}"
+    );
+
+    // 3. Inject hot +8 dB burst (2.5x full-scale) and verify zero-latency limiter clamps safely <= ceiling!
+    let ceil_lin = db_to_gain_f64(-1.0) as f32;
+    let mut max_out = 0.0_f32;
+    for b in 0..10 {
+        for i in 0..blk {
+            let s = 2.5 * (2.0 * PI * 440.0 * (b * blk + i) as f64 / sr as f64).sin() as f32;
+            inp[0][i] = (s, s);
+        }
+        out.primary.fill(0.0);
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        for &v in &out.primary {
+            assert!(v.is_finite());
+            max_out = max_out.max(v.abs());
+        }
+    }
+    assert!(
+        max_out <= ceil_lin + 0.005,
+        "Zero-latency limiter allowed peak {max_out:.4} above ceiling {ceil_lin:.4}!"
+    );
+    println!(
+        "[ZERO-LATENCY AUDIT] Algorithmic latency = 0.00 ms (impulse peak at exact sample {peak_idx}, amp={peak_val:.3}), +8 dB burst clamped <= {max_out:.4} (ceiling {ceil_lin:.4})"
     );
 }
