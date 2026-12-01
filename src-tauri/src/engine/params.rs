@@ -674,16 +674,26 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
-    /// Binding signature used to detect which capture streams must be opened
-    /// or closed (device set changes), mirroring the old sync signature.
+    /// Canonical deduplicated capture hardware signature used to detect ONLY
+    /// genuine capture endpoint set changes (ignoring channel count, unbound
+    /// channels, channel IDs, or non-capture mode switches like Pink Noise).
     pub fn capture_binding_signature(&self) -> String {
-        let mut sig = format!("src={};", self.source_mode);
-        for ch in &self.channels {
-            sig.push_str(&format!(
-                "{}:{},",
-                ch.id,
-                ch.hardware_input_id.as_deref().unwrap_or("")
-            ));
+        let mut bindings: Vec<&str> = self
+            .channels
+            .iter()
+            .filter_map(|ch| ch.hardware_input_id.as_deref())
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .collect();
+        if self.source_mode == "desktop-audio" {
+            bindings.push(super::io::DESKTOP_LOOPBACK_ID);
+        }
+        bindings.sort_unstable();
+        bindings.dedup();
+        let mut sig = String::with_capacity(bindings.len() * 32);
+        for b in bindings {
+            sig.push_str(b);
+            sig.push(',');
         }
         sig
     }

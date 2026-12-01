@@ -206,14 +206,38 @@ pub struct PrimaryInfo {
     pub mode: &'static str,
 }
 
+/// Non-blocking hot-swap commands sent from the control thread to the live
+/// primary render thread so adding/removing capture feeds or aux/stream sinks
+/// NEVER interrupts or disconnects the primary PA output!
+pub(super) enum PrimaryHotCmd {
+    AddFeed(CaptureWorker),
+    RemoveFeed(String),
+    AddSink(SinkWorker, String),
+    RemoveSink(String),
+    SetStreamSink(Option<SinkWorker>),
+}
+
 pub struct PrimaryHandle {
     pub info: PrimaryInfo,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) join: Option<std::thread::JoinHandle<()>>,
+    pub(super) hot_cmd_tx: Option<std::sync::mpsc::Sender<PrimaryHotCmd>>,
 }
 
 impl PrimaryHandle {
+    pub(super) fn can_hot_swap(&self) -> bool {
+        self.hot_cmd_tx.is_some()
+    }
+
+    pub(super) fn send_hot_cmd(&self, cmd: PrimaryHotCmd) -> bool {
+        self.hot_cmd_tx
+            .as_ref()
+            .map(|tx| tx.send(cmd).is_ok())
+            .unwrap_or(false)
+    }
+
     pub fn stop(&mut self) {
+        self.hot_cmd_tx = None;
         self.stop.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -1333,6 +1357,7 @@ pub fn start_primary(
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<PrimaryInfo, String>>(1);
+    let (hot_cmd_tx, hot_cmd_rx) = std::sync::mpsc::channel::<PrimaryHotCmd>();
 
     let join = std::thread::Builder::new()
         .name("hkm-render".into())
@@ -1562,6 +1587,68 @@ pub fn start_primary(
                         };
                         if remaining == 0 {
                             continue;
+                        }
+
+                        // Drain non-blocking hot-swap commands so adding/removing capture
+                        // feeds or aux/stream sinks NEVER interrupts the live primary PA!
+                        let mut hot_changed = false;
+                        while let Ok(cmd) = hot_cmd_rx.try_recv() {
+                            hot_changed = true;
+                            match cmd {
+                                PrimaryHotCmd::AddFeed(worker) => {
+                                    if let Some(idx) =
+                                        feeds.iter().position(|f| f.binding_id == worker.binding_id)
+                                    {
+                                        feeds[idx] = worker;
+                                        feed_bufs[idx].clear();
+                                        feed_states[idx] = FeedRingState::default();
+                                    } else {
+                                        feeds.push(worker);
+                                        feed_bufs.push(Vec::with_capacity(max_chunk_frames));
+                                        feed_states.push(FeedRingState::default());
+                                    }
+                                }
+                                PrimaryHotCmd::RemoveFeed(binding_id) => {
+                                    if let Some(idx) =
+                                        feeds.iter().position(|f| f.binding_id == binding_id)
+                                    {
+                                        feeds.remove(idx);
+                                        feed_bufs.remove(idx);
+                                        feed_states.remove(idx);
+                                    }
+                                }
+                                PrimaryHotCmd::AddSink(worker, label) => {
+                                    routing_ctx
+                                        .endpoint_labels
+                                        .insert(worker.endpoint.clone(), label);
+                                    if let Some(idx) =
+                                        sinks.iter().position(|s| s.endpoint == worker.endpoint)
+                                    {
+                                        sinks[idx] = worker;
+                                    } else {
+                                        sinks.push(worker);
+                                    }
+                                    let want = sinks.len().max(1);
+                                    if out.aux.len() < want {
+                                        out.aux.resize_with(want, || {
+                                            Vec::with_capacity(max_chunk_frames)
+                                        });
+                                    }
+                                }
+                                PrimaryHotCmd::RemoveSink(endpoint) => {
+                                    if let Some(idx) =
+                                        sinks.iter().position(|s| s.endpoint == endpoint)
+                                    {
+                                        sinks.remove(idx);
+                                    }
+                                }
+                                PrimaryHotCmd::SetStreamSink(opt) => {
+                                    stream_sink = opt;
+                                }
+                            }
+                        }
+                        if hot_changed {
+                            last_config_gen = u64::MAX;
                         }
 
                         // Apply new config at block boundary (ZERO mutexes, ZERO HashMap/String clones!)
@@ -1796,6 +1883,7 @@ pub fn start_primary(
             info,
             stop,
             join: Some(join),
+            hot_cmd_tx: Some(hot_cmd_tx),
         }),
         Ok(Err(e)) => {
             stop.store(true, Ordering::Release);
@@ -1827,11 +1915,167 @@ pub fn start_primary(
 }
 
 // ---------------------------------------------------------------------------
-// Aux / stream sink pump (zero per-period allocs + cosine fades + reconnect!)
+// 24/7 Multi-Output Sink Resampler & Negative-Feedback Clock-Drift PLL
+// ---------------------------------------------------------------------------
+
+/// Continuous multi-output clock-locking resampler for secondary/aux/OBS DACs.
+/// - When `src_rate == dst_rate` and buffer fill is inside `[14 ms, 34 ms]`:
+///   exact 1:1 bit-transparent zero-CPU passthrough (`step == 1.0`).
+/// - When two separate physical DACs drift (+50..-80 ppm) over 24/7 operation:
+///   gently trims read rate by up to ±0.15% using 4-point Cubic Hermite interpolation
+///   so the ring stays locked around `24 ms` with ZERO underrun volume drops and ZERO
+///   overrun frame drops!
+/// - When `src_rate != dst_rate` (e.g., 48 kHz primary + 44.1 kHz Bluetooth/HDMI aux):
+///   smoothly converts sample rates in real time with zero pitch shift or distortion.
+pub(crate) struct SinkResampler {
+    hist: [(f32, f32); 4],
+    phase: f64,
+    step: f64,
+    primed: bool,
+    pll_frames: usize,
+}
+
+impl SinkResampler {
+    pub(crate) fn new() -> Self {
+        SinkResampler {
+            hist: [(0.0, 0.0); 4],
+            phase: 0.0,
+            step: 1.0,
+            primed: false,
+            pll_frames: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.hist = [(0.0, 0.0); 4];
+        self.phase = 0.0;
+        self.step = 1.0;
+        self.primed = false;
+        self.pll_frames = 0;
+    }
+
+    #[inline(always)]
+    fn push_hist(&mut self, s: (f32, f32)) {
+        self.hist[0] = self.hist[1];
+        self.hist[1] = self.hist[2];
+        self.hist[2] = self.hist[3];
+        self.hist[3] = s;
+    }
+
+    /// Pull `frames` stereo samples at `dst_rate` from `cons` (fed at `src_rate`),
+    /// returning how many frames were filled continuously (returns `frames` unless truly starved).
+    pub(crate) fn pull(
+        &mut self,
+        cons: &mut rtrb::Consumer<(f32, f32)>,
+        src_rate: u32,
+        dst_rate: u32,
+        frames: usize,
+        out: &mut Vec<(f32, f32)>,
+    ) -> usize {
+        let src_sr = src_rate.max(8000) as f64;
+        let dst_sr = dst_rate.max(8000) as f64;
+        let base_step = src_sr / dst_sr;
+        let target = (src_sr * 0.024).round() as usize; // 24 ms lock center
+        let deadband = (src_sr * 0.010).round() as usize; // [14 ms, 34 ms] 1:1 deadband
+
+        // Prime 4-sample Cubic Hermite history once on startup
+        if !self.primed {
+            if cons.slots() < 4 {
+                return 0;
+            }
+            for _ in 0..4 {
+                if let Ok(s) = cons.pop() {
+                    self.push_hist(s);
+                }
+            }
+            self.step = base_step;
+            self.phase = 0.0;
+            self.primed = true;
+        }
+
+        // Update negative-feedback PLL gently (~8 Hz) to keep 24/7 fill locked at target!
+        self.pll_frames += frames;
+        let pll_period = (dst_sr / 8.0) as usize;
+        if self.pll_frames >= pll_period.max(256) {
+            self.pll_frames = 0;
+            let occ = cons.slots();
+            let err = occ as f64 - target as f64;
+            let trim = if err.abs() <= deadband as f64 {
+                0.0
+            } else {
+                let excess = if err > 0.0 {
+                    err - deadband as f64
+                } else {
+                    err + deadband as f64
+                };
+                // Positive excess (too full) -> step > base_step (consume faster!)
+                // Negative excess (too empty) -> step < base_step (consume slower!)
+                (excess / target.max(1) as f64).clamp(-1.0, 1.0) * 0.0015
+            };
+            let desired_step = base_step * (1.0 + trim);
+            self.step = self.step * 0.8 + desired_step * 0.2;
+            if (base_step - 1.0).abs() < 1e-6 && (self.step - 1.0).abs() < 5e-5 {
+                self.step = 1.0;
+                self.phase = 0.0;
+            }
+        }
+
+        // Exact 1:1 bit-transparent fast path when rates match and PLL is centered!
+        if (self.step - 1.0).abs() < 1e-6 && self.phase.abs() < 1e-6 {
+            let avail = cons.slots().min(frames);
+            for _ in 0..avail {
+                if let Ok(s) = cons.pop() {
+                    self.push_hist(s);
+                    out.push(s);
+                } else {
+                    break;
+                }
+            }
+            return out.len();
+        }
+
+        // Smooth 4-point Cubic Hermite interpolation (24/7 drift lock + 48k<->44.1k SRC!)
+        for _ in 0..frames {
+            while self.phase >= 1.0 {
+                if let Ok(s) = cons.pop() {
+                    self.push_hist(s);
+                    self.phase -= 1.0;
+                } else {
+                    return out.len();
+                }
+            }
+            let t = self.phase as f32;
+            let l = ResamplerFeed::hermite(
+                self.hist[0].0,
+                self.hist[1].0,
+                self.hist[2].0,
+                self.hist[3].0,
+                t,
+            );
+            let r = ResamplerFeed::hermite(
+                self.hist[0].1,
+                self.hist[1].1,
+                self.hist[2].1,
+                self.hist[3].1,
+                t,
+            );
+            out.push((l, r));
+            self.phase += self.step;
+        }
+        out.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aux / stream sink pump (24/7 PLL resampling + cosine fades + auto-reconnect!)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHandle, String> {
+pub fn start_sink(
+    endpoint_id: Option<String>,
+    label: String,
+    plane: Arc<ControlPlane>,
+) -> Result<SinkHandle, String> {
     let (prod, mut cons) = rtrb::RingBuffer::new(48_000 * 2); // ~2 s
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -1865,6 +2109,7 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
                 let mut inter: Vec<f32> = Vec::with_capacity(4096 * 8);
                 let mut bytes: Vec<u8> = Vec::with_capacity(4096 * 8 * 4);
                 let mut state = FeedRingState::default();
+                let mut resampler = SinkResampler::new();
 
                 while !stop2.load(Ordering::Acquire) {
                     let stream = match stream_opt.take() {
@@ -1872,6 +2117,7 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
                         None => match open_render_shared(ep_clone.as_deref()) {
                             Ok(s) => {
                                 state = FeedRingState::default();
+                                resampler.reset();
                                 s
                             }
                             Err(e) => {
@@ -1891,19 +2137,21 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
                             continue;
                         }
                     };
-                    let sr = stream.format.sample_rate.max(8000) as usize;
-                    let min_prebuf = (sr * 14 / 1000).max(256);
-                    let target_fill = (sr * 16 / 1000).max(256);
-                    let hard_overrun = (sr * 55 / 1000).max(target_fill * 3);
+                    let sink_sr = stream.format.sample_rate.max(8000);
+                    let src_sr_init = plane.target_engine_rate.load(Ordering::Relaxed).max(8000) as usize;
+                    let min_prebuf = (src_sr_init * 20 / 1000).max(512);
+                    let target_fill = (src_sr_init * 24 / 1000).max(512);
+                    let hard_overrun = (src_sr_init * 90 / 1000).max(target_fill * 3);
                     // Flush stale sink frames before starting so aux/stream sinks stay 100% in sync!
                     let stale = cons.slots();
-                    if stale > min_prebuf {
-                        for _ in 0..(stale - min_prebuf) {
+                    if stale > target_fill {
+                        for _ in 0..(stale - target_fill) {
                             if cons.pop().is_err() {
                                 break;
                             }
                         }
                     }
+                    resampler.reset();
                     state.prebuffered = cons.slots() >= min_prebuf;
                     state.needs_fade_in = true;
                     if stream.client.start_stream().is_err() {
@@ -1935,6 +2183,8 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
                             }
                         };
 
+                        let engine_sr = plane.target_engine_rate.load(Ordering::Relaxed).max(8000);
+
                         while remaining > 0 && !stream_lost && !stop2.load(Ordering::Acquire) {
                             let frames = remaining.min(4096);
                             remaining -= frames;
@@ -1947,11 +2197,12 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
                                         break;
                                     }
                                 }
+                                resampler.reset();
                                 state.needs_fade_in = true;
                                 avail = cons.slots();
                             }
                             if !state.prebuffered {
-                                if avail >= min_prebuf.max(frames) {
+                                if avail >= min_prebuf {
                                     state.prebuffered = true;
                                     state.needs_fade_in = true;
                                 } else {
@@ -1959,15 +2210,7 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
                                 }
                             }
                             if state.prebuffered {
-                                let to_read = avail.min(frames);
-                                for _ in 0..to_read {
-                                    if let Ok(s) = cons.pop() {
-                                        chunk.push(s);
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                let got = chunk.len();
+                                let got = resampler.pull(&mut cons, engine_sr, sink_sr, frames, &mut chunk);
                                 if got > 0 && state.needs_fade_in {
                                     apply_fade_in(&mut chunk, got);
                                     state.needs_fade_in = false;
@@ -1979,6 +2222,7 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
                                     chunk.resize(frames, (0.0, 0.0));
                                     state.prebuffered = false;
                                     state.needs_fade_in = true;
+                                    resampler.reset();
                                 }
                             }
 
@@ -2033,6 +2277,10 @@ pub fn start_sink(endpoint_id: Option<String>, label: String) -> Result<SinkHand
 }
 
 #[cfg(not(windows))]
-pub fn start_sink(_endpoint_id: Option<String>, _label: String) -> Result<SinkHandle, String> {
+pub fn start_sink(
+    _endpoint_id: Option<String>,
+    _label: String,
+    _plane: Arc<ControlPlane>,
+) -> Result<SinkHandle, String> {
     Err("native audio requires Windows".into())
 }

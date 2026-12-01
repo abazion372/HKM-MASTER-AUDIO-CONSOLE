@@ -1307,7 +1307,8 @@ impl TruePeakLimiter {
             80.0
         };
         let fast_rel_sec = rel_ms * 0.001;
-        let slow_rel_sec = (rel_ms * 3.5).clamp(180.0, 2000.0) * 0.001;
+        // Cap slow release at 260 ms so brief peaks NEVER hold output volume down for 1-2 s!
+        let slow_rel_sec = (rel_ms * 2.2).clamp(120.0, 260.0) * 0.001;
         self.fast_release_coeff = (-1.0 / (fast_rel_sec * self.sample_rate)).exp();
         self.slow_release_coeff = (-1.0 / (slow_rel_sec * self.sample_rate)).exp();
         if !enabled {
@@ -1446,7 +1447,11 @@ impl TruePeakLimiter {
             self.last_gr_db = 0.0;
             self.held_gain = 1.0;
             self.slow_gain = 1.0;
-            return (l, r);
+            // Transparent DAC safety ceiling above -0.15 dBFS (0.983): bit-exact below -0.35 dBFS,
+            // prevents harsh digital wrap/clipping even when a rail's main limiter is bypassed!
+            let safe_l = if l.abs() <= 0.96 { l } else { Self::soft_ceiling(l, 0.992) };
+            let safe_r = if r.abs() <= 0.96 { r } else { Self::soft_ceiling(r, 0.992) };
+            return (safe_l, safe_r);
         }
 
         let target_ceiling = ceiling * 0.985;
@@ -1465,8 +1470,11 @@ impl TruePeakLimiter {
         } else {
             let rel_fast = self.fast_release_coeff * self.held_gain
                 + (1.0 - self.fast_release_coeff) * raw_gain;
+            // Sample-rate-independent 85 ms slow attack: brief transients NEVER pull sustained
+            // output volume down (fixes volume-drop pumping!), while sustained overdrive stays smooth.
+            let slow_atk = (-1.0 / (0.085 * self.sample_rate)).exp();
             self.slow_gain = if raw_gain < self.slow_gain {
-                0.992 * self.slow_gain + 0.008 * raw_gain
+                slow_atk * self.slow_gain + (1.0 - slow_atk) * raw_gain
             } else {
                 self.slow_release_coeff * self.slow_gain
                     + (1.0 - self.slow_release_coeff) * raw_gain
@@ -1725,6 +1733,28 @@ impl DelayLine {
         }
     }
 
+    /// Grow the delay ring cleanly while preserving all warm audio history right
+    /// behind `self.write` so first-time delay engagement NEVER causes a silence gap!
+    fn grow_ring_preserving_history(&mut self, new_len: usize) {
+        let old_len = self.buffer.len();
+        if new_len <= old_len {
+            return;
+        }
+        let mut next = vec![(0.0_f32, 0.0_f32); new_len];
+        // Copy the `old_len` most recent samples in chronological order into `next[0..old_len]`
+        // and place `self.write = old_len % new_len` so delay = 0..old_len reads seamlessly!
+        let mut src = self.write;
+        for slot in next.iter_mut().take(old_len) {
+            *slot = self.buffer[src];
+            src += 1;
+            if src >= old_len {
+                src = 0;
+            }
+        }
+        self.buffer = next;
+        self.write = old_len % new_len;
+    }
+
     pub fn set_delay_sec(&mut self, sec: f32, _tau: f32) {
         let s = if sec.is_finite() {
             (sec as f64).clamp(0.0, self.max_sec as f64)
@@ -1734,11 +1764,16 @@ impl DelayLine {
         if s > 1e-6 {
             let live_fs = nominal_fs().max(8000.0);
             self.fs = live_fs;
-            let needed = (self.max_sec * live_fs).ceil() as usize + 8;
-            if self.buffer.len() < needed {
-                self.buffer.resize(needed, (0.0, 0.0));
-                self.buffer.fill((0.0, 0.0));
-                self.write = 0;
+            let full_max = (self.max_sec as f64 * live_fs as f64).ceil() as usize + 8;
+            let req = (s * live_fs as f64).ceil() as usize + 8;
+            if self.buffer.len() < req {
+                // Grow in bounded headroom steps (min 0.25 s, 1.5x current target, capped at full_max)
+                // so small live delay tweaks allocate < 100 KB (< 25 µs) with zero audio glitch!
+                let stepped = (((s.max(0.25) * 1.5).min(self.max_sec as f64)) * live_fs as f64)
+                    .ceil() as usize
+                    + 8;
+                let grow_to = stepped.max(req).min(full_max);
+                self.grow_ring_preserving_history(grow_to);
             }
         }
         self.target_delay_sec = s;

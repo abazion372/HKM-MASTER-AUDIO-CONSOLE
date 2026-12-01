@@ -316,7 +316,10 @@ impl EngineGraph {
                         .get(sink)
                         .map(|s| s.as_str())
                         .unwrap_or("");
-                    if is_virtual_cable_label(label) || zone.mute {
+                    // Keep muted aux zones routed to their sink so the rail's 15 ms
+                    // click-free mute feeds clean digital silence, keeping aux DAC clocks
+                    // locked with ZERO underruns and ZERO aux-index shifting on mute/unmute!
+                    if is_virtual_cable_label(label) {
                         ZoneRoute::Virtual
                     } else {
                         let aux_idx = if self.aux_endpoints

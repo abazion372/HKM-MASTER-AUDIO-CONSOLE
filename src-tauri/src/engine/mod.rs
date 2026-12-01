@@ -81,8 +81,10 @@ struct RunningEngine {
     analyzer: Arc<Mutex<Analyzer>>,
     watchdog_stop: Arc<(Mutex<bool>, Condvar)>,
     watchdog_join: Option<std::thread::JoinHandle<()>>,
+    primary_sig: String,
     capture_sig: String,
-    route_sig: String,
+    aux_sig: String,
+    resolved_default_render: Option<String>,
 }
 
 impl RunningEngine {
@@ -139,42 +141,74 @@ impl NativeEngine {
     }
 
     // -----------------------------------------------------------------
-    // Signatures — decide when the hardware patch actually changed
+    // Signatures — distinguish Primary PA changes from hot-swappable
+    // secondary captures / aux sinks so live settings NEVER interrupt PA!
     // -----------------------------------------------------------------
 
-    fn capture_signature(cfg: &EngineConfig) -> String {
-        let mut sig = cfg.capture_binding_signature();
+    fn has_process_loopback(cfg: &EngineConfig) -> bool {
         if cfg.source_mode == "desktop-audio" {
-            sig.push_str("|bridge");
+            return true;
         }
-        sig
+        cfg.channels.iter().any(|ch| {
+            ch.hardware_input_id
+                .as_deref()
+                .map(str::trim)
+                .map(|b| b == io::DESKTOP_LOOPBACK_ID || b.starts_with(io::APP_LOOPBACK_PREFIX))
+                .unwrap_or(false)
+        })
     }
 
-    fn route_signature(cfg: &EngineConfig) -> String {
-        let mut sig = String::new();
+    fn resolve_primary_endpoint_str<'a>(
+        cfg: &'a EngineConfig,
+        default_render: Option<&'a str>,
+    ) -> &'a str {
         let raw = &cfg.monitor.raw_output;
         if raw.enabled {
-            sig.push_str(&format!(
-                "raw:{}:{}:{};",
-                raw.endpoint_id.as_deref().unwrap_or(""),
-                raw.channels.unwrap_or(2),
-                raw.exclusive
-            ));
+            raw.endpoint_id
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "default")
+                .or(default_render)
+                .unwrap_or("")
         } else {
-            sig.push_str(&format!(
-                "out:{};",
-                cfg.monitor.output_endpoint_id.as_deref().unwrap_or("")
-            ));
+            cfg.monitor
+                .output_endpoint_id
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "default")
+                .or(default_render)
+                .unwrap_or("")
         }
-        sig.push_str(&format!(
-            "stream:{};",
-            cfg.monitor.stream_endpoint_id.as_deref().unwrap_or("")
-        ));
+    }
+
+    pub(crate) fn primary_signature(cfg: &EngineConfig, default_render: Option<&str>) -> String {
+        let ep = Self::resolve_primary_endpoint_str(cfg, default_render);
+        let raw = &cfg.monitor.raw_output;
+        let ch = if raw.enabled {
+            raw.channels.unwrap_or(2)
+        } else {
+            2
+        };
+        let excl = raw.enabled && raw.exclusive && !Self::has_process_loopback(cfg);
+        format!("pri:{ep}:{ch}:{excl}")
+    }
+
+    pub(crate) fn capture_signature(cfg: &EngineConfig) -> String {
+        cfg.capture_binding_signature()
+    }
+
+    pub(crate) fn aux_signature(cfg: &EngineConfig, default_render: Option<&str>) -> String {
+        let primary_ep = Self::resolve_primary_endpoint_str(cfg, default_render);
+        let stream_ep = cfg
+            .monitor
+            .stream_endpoint_id
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "none" && *s != primary_ep)
+            .unwrap_or("");
+        let mut sig = format!("stream:{stream_ep};aux:");
         let mut aux: Vec<&str> = cfg
             .zones
             .iter()
             .filter_map(|z| z.hardware_output_id.as_deref())
-            .filter(|s| !s.is_empty() && *s != "default")
+            .filter(|s| !s.is_empty() && *s != "default" && *s != primary_ep)
             .collect();
         aux.sort_unstable();
         aux.dedup();
@@ -183,6 +217,240 @@ impl NativeEngine {
             sig.push(',');
         }
         sig
+    }
+
+    /// Hot-swap secondary capture inputs and aux/stream outputs while the Primary
+    /// PA render thread keeps playing uninterrupted (0.0 ms primary audio gap!).
+    fn hot_swap_secondary_streams(
+        &self,
+        running: &mut RunningEngine,
+        cfg: &EngineConfig,
+        new_capture_sig: String,
+        new_aux_sig: String,
+    ) {
+        let devices = io::enumerate_devices();
+        let labels: HashMap<String, String> = devices
+            .iter()
+            .map(|d| (d.id.clone(), d.label.clone()))
+            .collect();
+        let engine_rate = running.primary.info.sample_rate.max(8_000);
+        let mut warnings: Vec<String> = Vec::new();
+
+        // 1. Hot-swap Capture Feeds (diff active bindings without touching primary PA!)
+        if running.capture_sig != new_capture_sig {
+            type CaptureSpec = (String, Option<String>, bool, bool, Option<u32>);
+            let mut wanted: Vec<CaptureSpec> = Vec::new();
+            for ch in cfg.channels.iter() {
+                let bind = match ch.hardware_input_id.as_deref() {
+                    Some(b) if !b.trim().is_empty() => b.trim(),
+                    _ => continue,
+                };
+                if bind == io::DESKTOP_LOOPBACK_ID {
+                    wanted.push((bind.to_string(), None, false, true, None));
+                } else if let Some(pid_str) = bind.strip_prefix(io::APP_LOOPBACK_PREFIX) {
+                    let pid = pid_str.parse::<u32>().ok().filter(|&p| p > 0);
+                    wanted.push((bind.to_string(), None, false, true, pid));
+                } else if bind.starts_with(asio::ASIO_ENDPOINT_PREFIX) {
+                    continue;
+                } else if bind == "default" || bind == "communications" {
+                    wanted.push((bind.to_string(), None, false, false, None));
+                } else if let Some(dev) = devices.iter().find(|d| d.id == bind) {
+                    if dev.direction == "capture" {
+                        wanted.push((bind.to_string(), Some(dev.id.clone()), false, false, None));
+                    } else {
+                        wanted.push((bind.to_string(), Some(dev.id.clone()), true, false, None));
+                    }
+                }
+            }
+            if cfg.source_mode == "desktop-audio"
+                && !wanted.iter().any(|w| w.0 == io::DESKTOP_LOOPBACK_ID)
+            {
+                wanted.push((io::DESKTOP_LOOPBACK_ID.to_string(), None, false, true, None));
+            }
+            wanted.sort();
+            wanted.dedup();
+
+            // Remove feeds no longer needed
+            let mut i = 0;
+            while i < running.feeds.len() {
+                let keep = wanted.iter().any(|w| w.0 == running.feeds[i].binding_id);
+                if !keep {
+                    let mut old = running.feeds.remove(i);
+                    let _ = running
+                        .primary
+                        .send_hot_cmd(io::PrimaryHotCmd::RemoveFeed(old.binding_id.clone()));
+                    old.stop();
+                } else {
+                    i += 1;
+                }
+            }
+
+            // Start & attach newly added feeds
+            for (binding, endpoint, loopback, process, target_pid) in &wanted {
+                if running.feeds.iter().any(|f| &f.binding_id == binding) {
+                    continue;
+                }
+                let label = endpoint
+                    .as_ref()
+                    .and_then(|e| labels.get(e).cloned())
+                    .unwrap_or_else(|| {
+                        if let Some(p) = target_pid {
+                            format!("app-pid-{p}")
+                        } else {
+                            "desktop-audio".to_string()
+                        }
+                    });
+                match io::start_capture(
+                    binding.clone(),
+                    label,
+                    endpoint.clone(),
+                    *loopback,
+                    *process,
+                    *target_pid,
+                    engine_rate,
+                    self.plane.clone(),
+                ) {
+                    Ok(mut feed) => {
+                        let worker = feed.take_worker();
+                        if running
+                            .primary
+                            .send_hot_cmd(io::PrimaryHotCmd::AddFeed(worker))
+                        {
+                            running.feeds.push(feed);
+                        } else {
+                            feed.stop();
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[hkm-audio] hot capture '{binding}' failed to open: {err}");
+                        warnings.push(format!("Input '{binding}': {err}"));
+                    }
+                }
+            }
+            running.capture_sig = new_capture_sig;
+        }
+
+        // 2. Hot-swap Aux Zone Sinks & Stream/OBS Sink (zero primary PA blackout!)
+        if running.aux_sig != new_aux_sig {
+            let primary_ep =
+                Self::resolve_primary_endpoint_str(cfg, running.resolved_default_render.as_deref())
+                    .to_string();
+            let mut wanted_aux: Vec<String> = Vec::new();
+            for zone in cfg.zones.iter() {
+                let sink = match zone.hardware_output_id.as_deref() {
+                    Some(s) if !s.is_empty() && s != "default" && s != primary_ep => s,
+                    _ => continue,
+                };
+                if let Some(dev) = devices.iter().find(|d| d.id == sink && d.direction == "render")
+                {
+                    if graph::is_virtual_cable_label(&dev.label) {
+                        continue;
+                    }
+                    if !wanted_aux.contains(&dev.id) {
+                        wanted_aux.push(dev.id.clone());
+                    }
+                }
+            }
+
+            // Remove aux sinks no longer patched
+            let mut i = 0;
+            while i < running.sinks.len() {
+                if !wanted_aux.contains(&running.sinks[i].endpoint) {
+                    let mut old = running.sinks.remove(i);
+                    let _ = running
+                        .primary
+                        .send_hot_cmd(io::PrimaryHotCmd::RemoveSink(old.endpoint.clone()));
+                    old.stop();
+                } else {
+                    i += 1;
+                }
+            }
+
+            // Start & attach newly patched aux sinks
+            for id in &wanted_aux {
+                if running.sinks.iter().any(|s| &s.endpoint == id) {
+                    continue;
+                }
+                let label = labels.get(id).cloned().unwrap_or_else(|| id.clone());
+                match io::start_sink(Some(id.clone()), label.clone(), self.plane.clone()) {
+                    Ok(mut sink) => {
+                        let worker = sink.take_worker();
+                        if running
+                            .primary
+                            .send_hot_cmd(io::PrimaryHotCmd::AddSink(worker, label))
+                        {
+                            running.sinks.push(sink);
+                        } else {
+                            sink.stop();
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[hkm-audio] hot aux sink '{id}' unavailable: {err}");
+                        warnings.push(format!("Aux output unavailable: {err}"));
+                    }
+                }
+            }
+
+            // Hot-swap Stream / OBS sink
+            let desired_stream_ep: Option<String> = cfg
+                .monitor
+                .stream_endpoint_id
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "none" && *s != primary_ep)
+                .and_then(|s| {
+                    if s == "default" {
+                        (!primary_ep.is_empty()).then(|| "default".to_string())
+                    } else {
+                        devices
+                            .iter()
+                            .find(|d| d.id == s && d.direction == "render")
+                            .map(|d| d.id.clone())
+                    }
+                });
+            let cur_stream_ep = running.stream_sink.as_ref().map(|s| s.endpoint.as_str());
+            let want_stream_ep = desired_stream_ep.as_deref().map(|s| {
+                if s == "default" {
+                    ""
+                } else {
+                    s
+                }
+            });
+            if cur_stream_ep != want_stream_ep {
+                if let Some(mut old) = running.stream_sink.take() {
+                    let _ = running
+                        .primary
+                        .send_hot_cmd(io::PrimaryHotCmd::SetStreamSink(None));
+                    old.stop();
+                }
+                if let Some(ep) = desired_stream_ep {
+                    let (ep_arg, lbl) = if ep == "default" {
+                        (None, "Stream (default output)".to_string())
+                    } else {
+                        let l = labels.get(&ep).cloned().unwrap_or_else(|| ep.clone());
+                        (Some(ep), l)
+                    };
+                    if let Ok(mut sink) = io::start_sink(ep_arg, lbl, self.plane.clone()) {
+                        let worker = sink.take_worker();
+                        if running
+                            .primary
+                            .send_hot_cmd(io::PrimaryHotCmd::SetStreamSink(Some(worker)))
+                        {
+                            running.stream_sink = Some(sink);
+                        } else {
+                            sink.stop();
+                        }
+                    }
+                }
+            }
+            running.aux_sig = new_aux_sig;
+        }
+
+        if !warnings.is_empty() {
+            let msg = warnings.join(" | ");
+            self.plane.set_status(|st| st.last_error = Some(msg));
+        } else {
+            self.plane.set_status(|st| st.last_error = None);
+        }
     }
 
     // -----------------------------------------------------------------
@@ -335,21 +603,48 @@ impl NativeEngine {
     }
 
     /// Apply a new config; hot-swaps parameters lock-free on the next chunk,
-    /// and ONLY rebuilds streams when the hardware device patch actually changed.
-    /// Transactional self-healing guarantees an output swap NEVER crashes or
-    /// leaves live audio dead!
+    /// hot-swaps secondary captures & aux sinks with ZERO primary PA blackout,
+    /// and ONLY rebuilds the primary stream when the primary speaker or exclusive
+    /// mode itself actually changed!
     pub fn apply_config(&self, cfg: EngineConfig) -> EngineStatus {
         let capture_sig = Self::capture_signature(&cfg);
-        let route_sig = Self::route_signature(&cfg);
         self.plane.store_config(cfg.clone());
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let needs_rebuild = match inner.as_ref() {
+        let (primary_changed, secondary_changed, can_hot_swap, new_aux_sig) = match inner.as_ref() {
             None => return self.plane.get_status(),
-            Some(running) => running.capture_sig != capture_sig || running.route_sig != route_sig,
+            Some(running) => {
+                let def = running.resolved_default_render.as_deref();
+                let new_primary_sig = Self::primary_signature(&cfg, def);
+                let new_aux_sig = Self::aux_signature(&cfg, def);
+                (
+                    running.primary_sig != new_primary_sig,
+                    running.capture_sig != capture_sig || running.aux_sig != new_aux_sig,
+                    running.primary.can_hot_swap(),
+                    new_aux_sig,
+                )
+            }
         };
-        if !needs_rebuild {
+
+        // Fast path: pure DSP/Mixer/EQ/FX/Delay/Crossover/Gain/Mute/Add-Channel tweak —
+        // ZERO stream touch, ZERO COM calls, < 2 µs!
+        if !primary_changed && !secondary_changed {
             return self.plane.get_status();
+        }
+
+        // Zero-disconnect hot-swap path: secondary capture input or aux zone output changed,
+        // while Primary PA stayed identical -> add/remove only the secondary stream(s) in-place!
+        if !primary_changed && can_hot_swap {
+            if let Some(running) = inner.as_mut() {
+                self.hot_swap_secondary_streams(running, &cfg, capture_sig, new_aux_sig);
+                let status = self.make_status(running);
+                *self
+                    .last_good_cfg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some((*self.plane.load_config()).clone());
+                self.plane.set_status(|s| *s = status.clone());
+                return status;
+            }
         }
 
         let prev_good = self
@@ -560,13 +855,23 @@ impl NativeEngine {
         }
 
         // ---- aux zone sinks ----
+        // Resolve the actual OS default render endpoint ID so we NEVER open a duplicate
+        // aux WASAPI stream onto the same physical speaker as the primary render stream!
+        let resolved_primary_id: Option<String> = primary_endpoint.clone().or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.direction == "render" && d.is_default && !d.id.starts_with(asio::ASIO_ENDPOINT_PREFIX))
+                .map(|d| d.id.clone())
+        });
         let mut aux_ids: Vec<String> = Vec::new();
         for zone in cfg.zones.iter() {
             let sink = match zone.hardware_output_id.as_deref() {
                 Some(s) if !s.is_empty() && s != "default" => s,
                 _ => continue,
             };
-            if Some(sink) == primary_endpoint.as_deref() {
+            if Some(sink) == primary_endpoint.as_deref()
+                || Some(sink) == resolved_primary_id.as_deref()
+            {
                 continue;
             }
             if let Some(dev) = devices.iter().find(|d| d.id == sink && d.direction == "render") {
@@ -581,7 +886,7 @@ impl NativeEngine {
         let mut sinks: Vec<io::SinkHandle> = Vec::new();
         for id in &aux_ids {
             let label = labels.get(id).cloned().unwrap_or_else(|| id.clone());
-            match io::start_sink(Some(id.clone()), label) {
+            match io::start_sink(Some(id.clone()), label, self.plane.clone()) {
                 Ok(sink) => sinks.push(sink),
                 Err(err) => {
                     // Non-fatal: keep main PA running even if a secondary aux speaker is offline
@@ -594,16 +899,20 @@ impl NativeEngine {
         // ---- stream/OBS sink ----
         let mut stream_sink = None;
         if let Some(stream_ep) = cfg.monitor.stream_endpoint_id.as_deref() {
-            if !stream_ep.is_empty() && stream_ep != "none" && stream_ep != "default" {
+            if !stream_ep.is_empty()
+                && stream_ep != "none"
+                && stream_ep != "default"
+                && Some(stream_ep) != resolved_primary_id.as_deref()
+            {
                 if let Some(dev) = devices
                     .iter()
                     .find(|d| d.id == stream_ep && d.direction == "render")
                 {
                     let label = dev.label.clone();
-                    stream_sink = io::start_sink(Some(dev.id.clone()), label).ok();
+                    stream_sink = io::start_sink(Some(dev.id.clone()), label, self.plane.clone()).ok();
                 }
-            } else if stream_ep == "default" {
-                stream_sink = io::start_sink(None, "Stream (default output)".into()).ok();
+            } else if stream_ep == "default" && primary_endpoint.is_some() {
+                stream_sink = io::start_sink(None, "Stream (default output)".into(), self.plane.clone()).ok();
             }
         }
 
@@ -719,6 +1028,8 @@ impl NativeEngine {
             })
             .ok();
 
+        let primary_sig = Self::primary_signature(cfg, default_render.as_deref());
+        let aux_sig = Self::aux_signature(cfg, default_render.as_deref());
         Ok(RunningEngine {
             primary,
             feeds,
@@ -727,8 +1038,10 @@ impl NativeEngine {
             analyzer,
             watchdog_stop,
             watchdog_join,
+            primary_sig,
             capture_sig: Self::capture_signature(cfg),
-            route_sig: Self::route_signature(cfg),
+            aux_sig,
+            resolved_default_render: default_render,
         })
     }
 

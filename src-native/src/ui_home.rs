@@ -325,7 +325,7 @@ pub fn render_home_overview(
         painter.text(
             Pos2::new(pb_rect.center().x, pb_rect.top() + 15.0),
             Align2::CENTER_CENTER,
-            "⤨  PATCHBAY",
+            "PATCHBAY",
             FontId::proportional(12.0),
             TEXT_PRIMARY,
         );
@@ -734,9 +734,9 @@ pub fn render_home_overview(
                                 |ui| {
                                     ui.label(egui::RichText::new("Clock").size(10.0).color(TEXT_MUTED));
                                     ui.label(
-                                        egui::RichText::new(format!("{} kHz ✓", sample_rate / 1000))
+                                        egui::RichText::new(format!("{} kHz OK", sample_rate / 1000))
                                             .monospace()
-                                            .size(12.5)
+                                            .size(12.0)
                                             .strong()
                                             .color(ACCENT_EMERALD),
                                     );

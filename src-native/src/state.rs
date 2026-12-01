@@ -68,15 +68,15 @@ impl ConsoleTab {
 
     pub fn icon(self) -> &'static str {
         match self {
-            ConsoleTab::Home => "⌂",
-            ConsoleTab::Inputs => "⊞",
-            ConsoleTab::Mixer => "≡",
-            ConsoleTab::Dsp => "∿",
-            ConsoleTab::OutputEq => "⫴",
-            ConsoleTab::Crossover => "⤨",
-            ConsoleTab::Amplifiers => "▷",
-            ConsoleTab::Speakers => "◈",
-            ConsoleTab::Patchbay => "▦",
+            ConsoleTab::Home => "[1]",
+            ConsoleTab::Inputs => "[2]",
+            ConsoleTab::Mixer => "[3]",
+            ConsoleTab::Dsp => "[4]",
+            ConsoleTab::OutputEq => "[5]",
+            ConsoleTab::Crossover => "[6]",
+            ConsoleTab::Amplifiers => "[7]",
+            ConsoleTab::Speakers => "[8]",
+            ConsoleTab::Patchbay => "[9]",
         }
     }
 }
@@ -165,7 +165,11 @@ impl ChannelModel {
             eq_mid_db: 0.0,
             eq_mid_freq_hz: 1200.0,
             eq_high_db: 0.0,
-            hardware_input_id: if idx == 0 { "default".into() } else { String::new() },
+            hardware_input_id: if idx == 0 {
+                crate::engine::io::DESKTOP_LOOPBACK_ID.into()
+            } else {
+                String::new()
+            },
             fx_enabled: false,
             fx_slots,
         }

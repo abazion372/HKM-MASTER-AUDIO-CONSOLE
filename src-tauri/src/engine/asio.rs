@@ -840,6 +840,7 @@ mod win64_asio {
                 info,
                 stop,
                 join: Some(join),
+                hot_cmd_tx: None,
             }),
             Ok(Err(e)) => {
                 stop.store(true, Ordering::Release);

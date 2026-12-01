@@ -218,7 +218,7 @@ impl eframe::App for HkmNativeConsoleApp {
         }
 
         // -------------------------------------------------------------------
-        // TOP BROADCAST HEADER BAR (Exact mockup layout!)
+        // TOP BROADCAST HEADER BAR (Zero overlap down to 980 px + zero □ glyphs!)
         // -------------------------------------------------------------------
         egui::TopBottomPanel::top("hkm_broadcast_header")
             .exact_height(50.0)
@@ -226,17 +226,17 @@ impl eframe::App for HkmNativeConsoleApp {
                 egui::Frame::new()
                     .fill(BG_HEADER)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(14, 6)),
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = 7.0;
 
                     // Brand Waveform + AUDIO SYSTEM
                     paint_brand_waveform(ui);
                     ui.label(
                         RichText::new("AUDIO SYSTEM")
-                            .size(14.5)
+                            .size(13.5)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
@@ -244,18 +244,28 @@ impl eframe::App for HkmNativeConsoleApp {
 
                     // Main PA · Live Source Mode Selector
                     let mode_label = match self.state.source_mode.as_str() {
-                        "live-mic" => "Main PA · Live Mic",
-                        "pink-noise" => "Main PA · Pink Test",
+                        "live-mic" => "Main PA · Mic",
+                        "pink-noise" => "Main PA · Pink",
                         _ => "Main PA · Live",
                     };
                     egui::ComboBox::from_id_salt("header_mode_combo")
-                        .selected_text(RichText::new(mode_label).size(12.0).color(TEXT_PRIMARY))
-                        .width(138.0)
+                        .selected_text(RichText::new(mode_label).size(11.0).color(TEXT_PRIMARY))
+                        .width(114.0)
                         .show_ui(ui, |ui| {
                             if ui.selectable_value(&mut self.state.source_mode, "desktop-audio".to_string(), "Main PA · Live (PC Audio)").changed() {
+                                if let Some(ch0) = self.state.channels.first_mut() {
+                                    if ch0.hardware_input_id.is_empty() || ch0.hardware_input_id == "default" {
+                                        ch0.hardware_input_id = engine::io::DESKTOP_LOOPBACK_ID.to_string();
+                                    }
+                                }
                                 self.config_dirty = true;
                             }
                             if ui.selectable_value(&mut self.state.source_mode, "live-mic".to_string(), "Main PA · Live Mic / Board").changed() {
+                                if let Some(ch0) = self.state.channels.first_mut() {
+                                    if ch0.hardware_input_id == engine::io::DESKTOP_LOOPBACK_ID {
+                                        ch0.hardware_input_id = "default".to_string();
+                                    }
+                                }
                                 self.config_dirty = true;
                             }
                             if ui.selectable_value(&mut self.state.source_mode, "pink-noise".to_string(), "Main PA · Pink Noise Test").changed() {
@@ -265,22 +275,23 @@ impl eframe::App for HkmNativeConsoleApp {
 
                     ui.separator();
 
-                    // Status Pills: ● ONLINE (click to Start/Stop) | ● 48 kHz | ● DSP SYNCED (click to Bypass)
+                    // Status Pills: ONLINE | 48 kHz | DSP SYNCED (compact & non-overlapping!)
                     let online_col = if self.running { ACCENT_EMERALD } else { ACCENT_AMBER };
-                    let online_lbl = if self.running { "●  ONLINE" } else { "○  START AUDIO" };
+                    let online_lbl = if self.running { "● ONLINE" } else { "○ START" };
                     if console_button(ui, online_lbl, self.running, online_col, false).clicked() {
                         self.toggle_engine();
                     }
 
                     ui.label(
-                        RichText::new(format!("●  {} kHz", self.sample_rate / 1000))
-                            .size(11.5)
+                        RichText::new(format!("{}kHz", self.sample_rate / 1000))
+                            .monospace()
+                            .size(10.5)
                             .strong()
                             .color(if self.running { ACCENT_EMERALD } else { TEXT_MUTED }),
                     );
 
                     let dsp_active = !self.state.dsp_bypassed;
-                    let dsp_lbl = if dsp_active { "●  DSP SYNCED" } else { "○  DSP BYPASS" };
+                    let dsp_lbl = if dsp_active { "● DSP ON" } else { "○ BYPASS" };
                     if console_button(
                         ui,
                         dsp_lbl,
@@ -294,9 +305,9 @@ impl eframe::App for HkmNativeConsoleApp {
                         self.config_dirty = true;
                     }
 
-                    // Right side: Save | Recall | Master Output Bar + dB
+                    // Right side: Master Output | Recall | Save | Update pill (pure ASCII, zero □!)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
 
                         let out_db = if self.running {
                             self.meters.post_rms_db
@@ -311,7 +322,7 @@ impl eframe::App for HkmNativeConsoleApp {
                         ui.label(
                             RichText::new(db_txt)
                                 .monospace()
-                                .size(11.5)
+                                .size(11.0)
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
@@ -319,24 +330,33 @@ impl eframe::App for HkmNativeConsoleApp {
                         ui.vertical(|ui| {
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Master Output")
-                                    .size(9.5)
+                                RichText::new("Master Out")
+                                    .size(9.0)
                                     .color(TEXT_MUTED),
                             );
                             horizontal_level_bar(
                                 ui,
                                 if self.running { self.meters.post_rms_db } else { -96.0 },
-                                88.0,
+                                68.0,
                                 6.0,
                             );
                         });
 
                         ui.separator();
 
-                        if console_button(ui, "↺ Recall", false, ACCENT_VIOLET_BRIGHT, self.sel.locked).clicked() {
-                            self.state = ConsoleState::load_from_disk();
+                        if console_button(ui, "Recall", false, ACCENT_VIOLET_BRIGHT, self.sel.locked).clicked() {
+                            let live_out = self.state.output_endpoint_id.clone();
+                            let live_excl = self.state.exclusive_mode;
+                            let mut recalled = ConsoleState::load_from_disk();
+                            // Preserve active Primary PA speaker & Exclusive mode while live so
+                            // recalling a studio mix preset NEVER disconnects live PA audio!
+                            if self.running {
+                                recalled.output_endpoint_id = live_out;
+                                recalled.exclusive_mode = live_excl;
+                            }
+                            self.state = recalled;
                             self.config_dirty = true;
-                            self.set_toast("Session recalled from disk");
+                            self.set_toast("Session recalled (live audio uninterrupted)");
                         }
                         if console_button(ui, "Save", false, ACCENT_CYAN, false).clicked() {
                             match self.state.save_to_disk() {
@@ -345,17 +365,17 @@ impl eframe::App for HkmNativeConsoleApp {
                             }
                         }
 
-                        // Auto-Update Scanner Pill (mirrors former v1.4.2 top-bar badge)
+                        // Auto-Update Scanner Pill (pure ASCII — zero missing-glyph boxes!)
                         let upd_status = self.updater.status();
                         let (upd_lbl, upd_active, upd_col) = match &upd_status {
-                            UpdateStatus::Checking => ("Scanning...".to_string(), false, ACCENT_CYAN),
+                            UpdateStatus::Checking => ("Scan...".to_string(), false, ACCENT_CYAN),
                             UpdateStatus::Available(info) => (
-                                format!("⬆ Update v{}", info.version),
+                                format!("UP v{}", info.version),
                                 true,
                                 ACCENT_VIOLET_BRIGHT,
                             ),
                             UpdateStatus::Downloading { progress, .. } => (
-                                format!("Downloading {:.0}%", progress * 100.0),
+                                format!("DL {:.0}%", progress * 100.0),
                                 true,
                                 ACCENT_AMBER,
                             ),
@@ -365,11 +385,11 @@ impl eframe::App for HkmNativeConsoleApp {
                                 ACCENT_EMERALD,
                             ),
                             UpdateStatus::UpToDate => (
-                                format!("✓ v{CURRENT_VERSION}"),
+                                format!("v{CURRENT_VERSION}"),
                                 false,
                                 ACCENT_EMERALD,
                             ),
-                            UpdateStatus::Error(_) => ("Update Check".to_string(), false, TEXT_MUTED),
+                            UpdateStatus::Error(_) => ("Updates".to_string(), false, TEXT_MUTED),
                             UpdateStatus::Idle => (format!("v{CURRENT_VERSION}"), false, TEXT_MUTED),
                         };
                         if console_button(ui, &upd_lbl, upd_active, upd_col, false).clicked() {
@@ -595,7 +615,7 @@ impl eframe::App for HkmNativeConsoleApp {
                         }
                         UpdateStatus::ReadyToInstall { version, installer_path } => {
                             ui.label(
-                                RichText::new(format!("✓ v{version} signature verified (Minisign Ed25519)"))
+                                RichText::new(format!("OK: v{version} signature verified (Minisign Ed25519)"))
                                     .strong()
                                     .color(ACCENT_EMERALD),
                             );

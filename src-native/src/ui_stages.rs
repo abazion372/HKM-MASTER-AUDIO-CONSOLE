@@ -1813,6 +1813,15 @@ pub fn render_tab_inputs(
             ] {
                 if console_button(ui, lbl, state.source_mode == mode, ACCENT_VIOLET, locked).clicked() {
                     state.source_mode = mode.to_string();
+                    if let Some(ch0) = state.channels.first_mut() {
+                        if mode == "desktop-audio"
+                            && (ch0.hardware_input_id.is_empty() || ch0.hardware_input_id == "default")
+                        {
+                            ch0.hardware_input_id = DESKTOP_LOOPBACK_ID.to_string();
+                        } else if mode == "live-mic" && ch0.hardware_input_id == DESKTOP_LOOPBACK_ID {
+                            ch0.hardware_input_id = "default".to_string();
+                        }
+                    }
                     dirty = true;
                 }
             }
