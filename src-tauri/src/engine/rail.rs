@@ -75,7 +75,7 @@ impl OutputRail {
             hpf_b,
             lpf_a,
             lpf_b,
-            delay: DelayLine::new(fs, 0.5),
+            delay: DelayLine::new(fs, 2.0),
             amp_gain: Smoother::new(1.0, GAIN_TAU),
             bypass_mute_gain: Smoother::new(1.0, GAIN_TAU),
             chain_gate: Smoother::new(1.0, BYPASS_TAU),
@@ -216,7 +216,7 @@ impl OutputRail {
         }
 
         self.delay
-            .set_delay_sec((zone.delay_ms / 1000.0).clamp(0.0, 0.5) as f32, 0.025);
+            .set_delay_sec((zone.delay_ms / 1000.0).clamp(0.0, 2.0) as f32, 0.025);
 
         // Stage 6 amp (gain strictly BEFORE mastering TruePeakLimiter!)
         let amp = zone.amp.clone().unwrap_or_default();

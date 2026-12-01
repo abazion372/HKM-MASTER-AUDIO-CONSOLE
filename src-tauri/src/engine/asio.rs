@@ -291,11 +291,21 @@ mod win64_asio {
             .clone()
             .unwrap_or_else(|| st.plane.load_config());
 
-        // Step 2: Drain any active WASAPI / ProcessLoopback capture feeds
+        // Step 2: Drain any active WASAPI / ProcessLoopback capture feeds (tight live sync!)
+        let target_fill = (st.sample_rate.max(8000) as usize * 12 / 1000).max(frames);
+        let hard_overrun = (st.sample_rate.max(8000) as usize * 45 / 1000).max(target_fill * 3);
         for (fi, feed) in st.feeds.iter_mut().enumerate() {
             let fbuf = &mut st.feed_bufs[fi];
             fbuf.clear();
             if let Some(cons) = feed.consumer.as_mut() {
+                let avail = cons.slots();
+                if avail > hard_overrun {
+                    for _ in 0..(avail - target_fill) {
+                        if cons.pop().is_err() {
+                            break;
+                        }
+                    }
+                }
                 let to_read = cons.slots().min(frames);
                 for _ in 0..to_read {
                     if let Ok(s) = cons.pop() {
@@ -541,6 +551,7 @@ mod win64_asio {
             .stack_size(AUDIO_THREAD_STACK_BYTES)
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _mmcss = super::super::io::MmcssGuard::enter_pro_audio();
                     unsafe {
                         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                     }
@@ -760,6 +771,22 @@ mod win64_asio {
                         dither: TpdfDither::new(true),
                         stop: stop2.clone(),
                     });
+
+                    // Flush any stale WASAPI/loopback capture backlog before ASIO start()
+                    // so sample #0 is 100% synced with the live input signal!
+                    let keep_frames = buf_size.max((sr_u32 as usize * 10 / 1000).max(128));
+                    for feed in state.feeds.iter_mut() {
+                        if let Some(cons) = feed.consumer.as_mut() {
+                            let avail = cons.slots();
+                            if avail > keep_frames {
+                                for _ in 0..(avail - keep_frames) {
+                                    if cons.pop().is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     let state_addr = (&mut *state as *mut ActiveAsioEngineState) as usize;
                     ASIO_STATE_PTR.store(state_addr, Ordering::Release);

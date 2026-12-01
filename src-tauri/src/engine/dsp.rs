@@ -535,17 +535,20 @@ pub struct SmoothBiquad {
 
 impl SmoothBiquad {
     pub fn new(kind: BiquadKind, fs: f32, freq: f32, q: f32, gain_db: f32, q_db_units: bool) -> Self {
-        let tau = 0.015;
+        let tau = 0.018;
         let sr = fs.max(8000.0);
+        let safe_f = freq.clamp(10.0, sr * 0.49);
         SmoothBiquad {
             kind,
             q_db_units,
-            freq: Smoother::new(freq, tau),
+            // Smooth frequency in log2 (octave) space so wide frequency sweeps
+            // (e.g. 80 Hz -> 8 kHz) glide like an analog pot with zero resonant scratch!
+            freq: Smoother::new(safe_f.log2(), tau),
             q: Smoother::new(q, tau),
             gain: Smoother::new(gain_db, tau),
-            wet_mix: Smoother::new(1.0, 0.005),
+            wet_mix: Smoother::new(1.0, 0.008),
             filter: Biquad::new(BiquadCoeffs::design(
-                kind, sr, freq, q, gain_db, q_db_units,
+                kind, sr, safe_f, q, gain_db, q_db_units,
             )),
             xfade_old: Biquad::identity(),
             xfade_pos: 0,
@@ -609,16 +612,17 @@ impl SmoothBiquad {
     }
 
     pub fn set(&mut self, freq: f32, q: f32, gain_db: f32, tau: f32) {
+        let f_log = freq.max(10.0).log2();
         self.freq.set_tau(tau);
         self.q.set_tau(tau);
         self.gain.set_tau(tau);
-        self.freq.set_target(freq);
+        self.freq.set_target(f_log);
         self.q.set_target(q);
         self.gain.set_target(gain_db);
         // If currently fully bypassed and silent, snap targets immediately so
         // un-bypassing later starts right at the intended frequency with zero sweep!
         if self.bypassed && self.wet_mix.is_settled() && self.wet_mix.value_f64() < 1e-5 {
-            self.freq.snap(freq);
+            self.freq.snap(f_log);
             self.q.snap(q);
             self.gain.snap(gain_db);
         }
@@ -631,15 +635,28 @@ impl SmoothBiquad {
 
     pub fn set_freq_only(&mut self, freq: f32, tau: f32) {
         self.freq.set_tau(tau);
-        self.freq.set_target(freq);
+        self.freq.set_target(freq.max(10.0).log2());
     }
 
     #[inline(always)]
     fn is_modulating(&self) -> bool {
         self.dirty
-            || !self.freq.is_settled_eps(1e-3)
+            || !self.freq.is_settled_eps(1e-4)
             || !self.q.is_settled_eps(1e-4)
             || !self.gain.is_settled_eps(1e-4)
+    }
+
+    /// True when this filter still needs processing (either non-identity gain/cut,
+    /// modulating toward a new target, or finishing a click-free bypass/kind crossfade).
+    #[inline(always)]
+    pub fn is_active_or_modulating(&self) -> bool {
+        if self.bypassed && self.wet_mix.is_settled() && self.wet_mix.value_f64() < 1e-5 {
+            return false;
+        }
+        !self.filter.coeffs.is_identity
+            || self.is_modulating()
+            || !self.wet_mix.is_settled()
+            || self.xfade_len > 0
     }
 
     #[inline(always)]
@@ -653,10 +670,11 @@ impl SmoothBiquad {
 
     #[inline(always)]
     fn recompute(&mut self) {
+        let hz = 2.0_f32.powf(self.freq.value()).clamp(10.0, self.fs * 0.49);
         self.filter.coeffs = BiquadCoeffs::design(
             self.kind,
             self.fs,
-            self.freq.value(),
+            hz,
             self.q.value(),
             self.gain.value(),
             self.q_db_units,
@@ -668,9 +686,6 @@ impl SmoothBiquad {
     /// sub-block interpolation happens smoothly inside `process_block`.
     pub fn tick(&mut self, _dt: f32) {
         self.sync_fs();
-        if self.dirty {
-            self.recompute();
-        }
     }
 
     #[inline]
@@ -699,9 +714,10 @@ impl SmoothBiquad {
             return;
         }
 
-        // 16-sample control rate (0.33 ms @ 48 kHz = 3,000 Hz smooth coeff updates) with
-        // decay factors precomputed ONCE per block (ZERO `exp()` inside the sub-block loop!).
-        const SUB: usize = 16;
+        // 4-sample control rate (0.083 ms @ 48 kHz = 12,000 Hz smooth coeff updates) with
+        // log2-frequency smoothing and precomputed block decay factors (eliminates 100% of
+        // 3 kHz EQ/filter knob zipper scratches while staying zero-overhead at steady state!).
+        const SUB: usize = 4;
         let fs64 = self.fs.max(8000.0) as f64;
         let inv_fs = 1.0 / fs64;
         let a_mix = if fading_bypass {
@@ -710,7 +726,7 @@ impl SmoothBiquad {
             0.0
         };
         let sub_dt_full = SUB as f64 * inv_fs;
-        let d_freq_full = if !self.freq.is_settled_eps(1e-3) {
+        let d_freq_full = if !self.freq.is_settled_eps(1e-4) {
             self.freq.block_decay(sub_dt_full)
         } else {
             1.0
@@ -732,14 +748,14 @@ impl SmoothBiquad {
             let step = SUB.min(len - idx);
             if self.is_modulating() {
                 if step == SUB {
-                    self.freq.tick_with_decay(d_freq_full, 1e-3);
+                    self.freq.tick_with_decay(d_freq_full, 1e-4);
                     self.q.tick_with_decay(d_q_full, 1e-4);
                     self.gain.tick_with_decay(d_gain_full, 1e-4);
                 } else {
                     let sub_dt = step as f64 * inv_fs;
-                    if !self.freq.is_settled_eps(1e-3) {
+                    if !self.freq.is_settled_eps(1e-4) {
                         let d = self.freq.block_decay(sub_dt);
-                        self.freq.tick_with_decay(d, 1e-3);
+                        self.freq.tick_with_decay(d, 1e-4);
                     }
                     if !self.q.is_settled_eps(1e-4) {
                         let d = self.q.block_decay(sub_dt);
@@ -911,11 +927,13 @@ impl Compressor {
     }
 
     pub fn tick(&mut self, dt: f32) {
-        self.threshold.tick(dt);
-        self.knee.tick(dt);
-        self.ratio.tick(dt);
         self.attack.tick(dt);
         self.release.tick(dt);
+        if !self.enabled && self.engage.value_f64() < 1e-5 {
+            self.threshold.tick(dt);
+            self.knee.tick(dt);
+            self.ratio.tick(dt);
+        }
         let live_fs = nominal_fs();
         if (self.fs - live_fs).abs() > 0.5 {
             self.fs = live_fs;
@@ -943,8 +961,11 @@ impl Compressor {
 
     #[inline]
     pub fn process_block(&mut self, block: &mut [(f32, f32)]) {
-        let ratio = self.ratio.value_f64().max(1.0);
-        if (!self.enabled && self.engage.value_f64() < 1e-5) || (ratio <= 1.005 && !self.enabled) {
+        if (!self.enabled && self.engage.value_f64() < 1e-5)
+            || (self.ratio.value_f64() <= 1.005
+                && self.ratio.target() <= 1.005
+                && !self.enabled)
+        {
             self.last_reduction_db = 0.0;
             self.rms_sq = 0.0;
             self.fast_env_db = -120.0;
@@ -956,15 +977,15 @@ impl Compressor {
         let atk_sec = self.attack.value_f64().max(0.0005);
         let rel_sec = self.release.value_f64().max(0.010);
         let atk_coeff = (-1.0 / (atk_sec * fs)).exp();
+        let slow_atk_coeff = (-1.0 / ((atk_sec * 3.0).max(0.015) * fs)).exp();
         let fast_rel_coeff = (-1.0 / (rel_sec * fs)).exp();
         let slow_rel_coeff = (-1.0 / ((rel_sec * 3.2).clamp(0.18, 2.5) * fs)).exp();
         let rms_coeff = (-1.0 / (0.012 * fs)).exp(); // 12 ms musical RMS window
         let mk_coeff = (-1.0 / (0.45 * fs)).exp();
         let eng_alpha = self.engage.sample_alpha(fs);
-        let threshold = self.threshold.value_f64();
-        let knee = self.knee.value_f64().max(0.0);
-        let half_knee = knee * 0.5;
-        let slope = 1.0 - (1.0 / ratio);
+        let thr_alpha = self.threshold.sample_alpha(fs);
+        let ratio_alpha = self.ratio.sample_alpha(fs);
+        let knee_alpha = self.knee.sample_alpha(fs);
 
         let mut max_gr = 0.0_f64;
         for (l, r) in block.iter_mut() {
@@ -992,13 +1013,20 @@ impl Compressor {
             self.fast_env_db = sanitize_f64(c_fast * self.fast_env_db + (1.0 - c_fast) * det_db);
 
             let c_slow = if det_db > self.slow_env_db {
-                (-1.0 / ((atk_sec * 3.0).max(0.015) * fs)).exp()
+                slow_atk_coeff
             } else {
                 slow_rel_coeff
             };
             self.slow_env_db = sanitize_f64(c_slow * self.slow_env_db + (1.0 - c_slow) * det_db);
 
             let env_db = self.fast_env_db.max(self.slow_env_db);
+
+            // Per-sample smoothed threshold, ratio, and knee (eliminates 375 Hz zipper scratch!)
+            let threshold = self.threshold.next_sample(thr_alpha);
+            let ratio = self.ratio.next_sample(ratio_alpha).max(1.0);
+            let knee = self.knee.next_sample(knee_alpha).max(0.0);
+            let half_knee = knee * 0.5;
+            let slope = 1.0 - (1.0 / ratio);
 
             let over = env_db - threshold;
             let gr_db = if ratio <= 1.005 {

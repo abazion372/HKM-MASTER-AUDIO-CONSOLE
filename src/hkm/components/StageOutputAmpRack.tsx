@@ -207,8 +207,8 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
                       label="DELAY"
                       value={z.delayMs}
                       min={0}
-                      max={250}
-                      step={0.5}
+                      max={2000}
+                      step={1}
                       defaultValue={0}
                       unit="ms"
                       size={54}
@@ -221,9 +221,33 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
                         })
                       }
                     />
-                    <span className="font-mono text-[8.5px] text-sky-300/80">
-                      ≈ {distanceMeters} m
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        min={0}
+                        max={2000}
+                        step={1}
+                        disabled={locked}
+                        value={Math.round(z.delayMs * 10) / 10}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          const clamped = Number.isFinite(raw)
+                            ? Math.min(2000, Math.max(0, raw))
+                            : 0;
+                          onUpdateZone(z.id, {
+                            delayMs: clamped,
+                            distanceMeters: Number((clamped * 0.343).toFixed(1)),
+                          });
+                        }}
+                        aria-label={`${z.name} intentional delay in milliseconds`}
+                        title="Intentional speaker alignment delay (0–2000 ms)"
+                        className="w-14 px-1 py-0.5 rounded bg-[#05080F] border border-sky-500/40 font-mono text-[9px] text-sky-200 text-center focus:outline-none focus:border-sky-400 disabled:opacity-40"
+                      />
+                      <span className="font-mono text-[8.5px] text-sky-300/80">
+                        ≈ {distanceMeters} m
+                      </span>
+                    </div>
                   </div>
                 </div>
 

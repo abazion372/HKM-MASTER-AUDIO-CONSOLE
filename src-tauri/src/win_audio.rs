@@ -1121,15 +1121,50 @@ pub fn query_endpoint_mix_channels(endpoint_id: &str) -> Result<u16, String> {
     Ok(info.channels.max(2))
 }
 
-/// Keeps Windows from entering Modern Standby / idle sleep while the live audio
-/// console is running during a church service. Cleared cleanly on shutdown.
+/// Keeps Windows from entering Modern Standby / idle sleep AND opts the process
+/// out of Windows 11 EcoQoS (occlusion power throttling & 15.6 ms timer degradation),
+/// raises process priority to `HIGH_PRIORITY_CLASS`, and locks kernel wakeup timers
+/// to 1 ms (`timeBeginPeriod(1)`) so opening any window on top of HKM never starves
+/// or distorts the real-time Rust audio threads. Restored cleanly on shutdown.
 #[cfg(windows)]
 pub fn set_system_awake(keep_awake: bool) {
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
     extern "system" {
         fn SetThreadExecutionState(es_flags: u32) -> u32;
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> i32;
+        fn SetProcessInformation(
+            h_process: isize,
+            process_information_class: u32,
+            process_information: *const core::ffi::c_void,
+            process_information_size: u32,
+        ) -> i32;
     }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
+        fn timeEndPeriod(u_period: u32) -> u32;
+    }
+
+    static TIMER_PERIOD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
     let flags = if keep_awake {
         ES_CONTINUOUS | ES_SYSTEM_REQUIRED
     } else {
@@ -1137,6 +1172,47 @@ pub fn set_system_awake(keep_awake: bool) {
     };
     unsafe {
         let _ = SetThreadExecutionState(flags);
+        let proc_handle = GetCurrentProcess();
+
+        // 1. Explicitly disable Windows 11 EcoQoS (Execution Speed + Timer Resolution
+        //    throttling) so occluding HKM behind Chrome/ProPresenter/Explorer NEVER
+        //    parks audio threads on throttled E-cores or degrades wakeups to 15.6 ms!
+        let throttle = if keep_awake {
+            ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                    | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                state_mask: 0,
+            }
+        } else {
+            ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: 0,
+                state_mask: 0,
+            }
+        };
+        let _ = SetProcessInformation(
+            proc_handle,
+            PROCESS_POWER_THROTTLING,
+            (&throttle as *const ProcessPowerThrottlingState).cast(),
+            core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+
+        // 2. Elevate process priority class so newly launched foreground apps cannot
+        //    preempt HKM's real-time capture/render threads on 4-core laptops.
+        if keep_awake {
+            if SetPriorityClass(proc_handle, HIGH_PRIORITY_CLASS) == 0 {
+                let _ = SetPriorityClass(proc_handle, ABOVE_NORMAL_PRIORITY_CLASS);
+            }
+            if !TIMER_PERIOD_ACTIVE.swap(true, Ordering::SeqCst) {
+                let _ = timeBeginPeriod(1);
+            }
+        } else {
+            let _ = SetPriorityClass(proc_handle, NORMAL_PRIORITY_CLASS);
+            if TIMER_PERIOD_ACTIVE.swap(false, Ordering::SeqCst) {
+                let _ = timeEndPeriod(1);
+            }
+        }
     }
 }
 
@@ -1854,5 +1930,36 @@ fn raw_output_pump_shared(
     {
         let _ = (stop, queue, endpoint_id, channels, status);
         Err("Raw WASAPI output requires Windows.".to_string())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::set_system_awake;
+
+    #[test]
+    fn realtime_audio_process_hardening_elevates_and_restores_priority() {
+        const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetPriorityClass(h_process: isize) -> u32;
+        }
+
+        set_system_awake(true);
+        let elevated = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        assert!(
+            elevated == HIGH_PRIORITY_CLASS || elevated == ABOVE_NORMAL_PRIORITY_CLASS,
+            "Expected HIGH or ABOVE_NORMAL priority class, got 0x{elevated:X}"
+        );
+
+        set_system_awake(false);
+        let restored = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        assert_eq!(
+            restored, NORMAL_PRIORITY_CLASS,
+            "Expected NORMAL_PRIORITY_CLASS after shutdown restore"
+        );
     }
 }

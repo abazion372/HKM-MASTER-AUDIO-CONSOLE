@@ -99,7 +99,7 @@ impl FxGate {
 
 /// Cry Baby / auto-wah: bandpass core with manual / LFO / envelope control.
 struct FxWah {
-    filter: Biquad,
+    filter: SmoothBiquad,
     freq_min: f32,
     range: f32,
     lfo_phase: f32,
@@ -109,8 +109,7 @@ struct FxWah {
     position: f32,
     q: f32,
     sensitivity: f32,
-    mix: f32,
-    freq_target: Smoother,
+    mix: Smoother,
 }
 
 impl FxWah {
@@ -118,14 +117,14 @@ impl FxWah {
     fn new(mode: u8, freq_min: f32, freq_max: f32, q: f32, rate: f32, sens: f32, mix: f32) -> Self {
         let range = (freq_max - freq_min).max(0.0);
         FxWah {
-            filter: Biquad::new(BiquadCoeffs::design(
+            filter: SmoothBiquad::new(
                 BiquadKind::Bandpass,
                 nominal_fs(),
                 freq_min + range * 0.5,
                 q,
                 0.0,
                 false,
-            )),
+            ),
             freq_min,
             range,
             lfo_phase: 0.0,
@@ -135,12 +134,11 @@ impl FxWah {
             position: 0.5,
             q,
             sensitivity: sens,
-            mix,
-            freq_target: Smoother::new(freq_min, 0.03),
+            mix: Smoother::new(mix.clamp(0.0, 1.0), RAMP_TAU),
         }
     }
 
-    fn process(&mut self, block: &mut [(f32, f32)]) {
+    fn process(&mut self, block: &mut [(f32, f32)], scratch: &mut Vec<(f32, f32)>) {
         let fs = nominal_fs();
         let dt = block.len() as f32 / fs;
         let f = match self.mode {
@@ -160,24 +158,15 @@ impl FxWah {
             }
             _ => self.freq_min + self.position * self.range,
         };
-        self.freq_target.set_target(f);
-        self.freq_target.tick(dt);
-        self.filter.coeffs = BiquadCoeffs::design(
-            BiquadKind::Bandpass,
-            fs,
-            self.freq_target.value(),
-            self.q,
-            0.0,
-            false,
-        );
-        let (dry, wet) = eq_power_mix(self.mix);
-        for (l, r) in block.iter_mut() {
-            let (il, ir) = (*l, *r);
-            let mut fl = il;
-            let mut fr = ir;
-            self.filter.process(&mut fl, &mut fr);
-            *l = dry * il + wet * fl;
-            *r = dry * ir + wet * fr;
+        self.filter.set(f.clamp(40.0, fs * 0.45), self.q.clamp(0.5, 16.0), 0.0, 0.025);
+        scratch.clear();
+        scratch.extend_from_slice(block);
+        self.filter.process_block(scratch);
+        let a_mix = self.mix.sample_alpha(fs as f64);
+        for (dst, &(fl, fr)) in block.iter_mut().zip(scratch.iter()) {
+            let m = self.mix.next_sample(a_mix) as f32;
+            let (dry, wet) = eq_power_mix(m);
+            *dst = (dry * dst.0 + wet * fl, dry * dst.1 + wet * fr);
         }
     }
 }
@@ -186,13 +175,13 @@ impl FxWah {
 struct FxOctaver {
     hp60: Biquad,
     hp900: Biquad,
-    lp: Biquad,
+    lp: SmoothBiquad,
     flip: f32,
     prev: f32,
-    dry: f32,
-    up1: f32,
-    up2: f32,
-    down1: f32,
+    dry: Smoother,
+    up1: Smoother,
+    up2: Smoother,
+    down1: Smoother,
 }
 
 impl FxOctaver {
@@ -215,24 +204,29 @@ impl FxOctaver {
                 0.0,
                 true,
             )),
-            lp: Biquad::new(BiquadCoeffs::design(
+            lp: SmoothBiquad::new(
                 BiquadKind::Lowpass,
                 fs,
-                lowpass_hz,
+                lowpass_hz.clamp(200.0, fs * 0.45),
                 BUTTERWORTH_Q_DB,
                 0.0,
                 true,
-            )),
+            ),
             flip: 1.0,
             prev: 0.0,
-            dry,
-            up1,
-            up2,
-            down1,
+            dry: Smoother::new(dry, RAMP_TAU),
+            up1: Smoother::new(up1, RAMP_TAU),
+            up2: Smoother::new(up2, RAMP_TAU),
+            down1: Smoother::new(down1, RAMP_TAU),
         }
     }
 
     fn process(&mut self, block: &mut [(f32, f32)]) {
+        let fs64 = nominal_fs() as f64;
+        let a_dry = self.dry.sample_alpha(fs64);
+        let a_u1 = self.up1.sample_alpha(fs64);
+        let a_u2 = self.up2.sample_alpha(fs64);
+        let a_d1 = self.down1.sample_alpha(fs64);
         for (l, r) in block.iter_mut() {
             let mono = 0.5 * (*l + *r);
             if self.prev <= 0.0 && mono > 0.0 {
@@ -241,8 +235,6 @@ impl FxOctaver {
             self.prev = mono;
             let sub = mono * self.flip;
             let rect = mono.abs();
-            // identical stereo input through a stereo filter yields identical
-            // channels — process once and reuse (avoids double mutable borrow)
             let mut l1 = rect;
             let mut r1 = rect;
             self.hp60.process(&mut l1, &mut r1);
@@ -251,59 +243,42 @@ impl FxOctaver {
             let mut r2 = rect;
             self.hp900.process(&mut l2, &mut r2);
             let v2 = l2;
-            let mut sum_l =
-                *l * self.dry + v1 * self.up1 * 0.9 + v2 * self.up2 * 0.5 + sub * self.down1;
-            let mut sum_r =
-                *r * self.dry + v1 * self.up1 * 0.9 + v2 * self.up2 * 0.5 + sub * self.down1;
-            self.lp.process(&mut sum_l, &mut sum_r);
-            *l = sum_l;
-            *r = sum_r;
+            let dry = self.dry.next_sample(a_dry) as f32;
+            let u1 = self.up1.next_sample(a_u1) as f32;
+            let u2 = self.up2.next_sample(a_u2) as f32;
+            let d1 = self.down1.next_sample(a_d1) as f32;
+            *l = *l * dry + v1 * u1 * 0.9 + v2 * u2 * 0.5 + sub * d1;
+            *r = *r * dry + v1 * u1 * 0.9 + v2 * u2 * 0.5 + sub * d1;
         }
+        self.lp.process_block(block);
     }
 }
 
-/// Tube Screamer / Klon overdrive and BD-2/Rat distortion cores.
+/// Tube Screamer / Klon overdrive and BD-2/Rat distortion cores with per-sample knob smoothing.
 struct FxDrive {
-    hp: Biquad,
-    mid: Biquad,
-    lp: Biquad,
-    curve: Vec<f32>,
-    pre: f32,
-    level: f32,
+    hp: SmoothBiquad,
+    mid: SmoothBiquad,
+    lp: SmoothBiquad,
+    pre: Smoother,
+    level: Smoother,
+    k: Smoother,
+    bias: f32,
     use_mid: bool,
+    soft_clip: bool,
 }
 
 impl FxDrive {
-    fn soft_clip_curve(k: f32, bias: f32) -> Vec<f32> {
-        let n = 8192;
-        let denom = (1.0 - (k * bias).tanh()).max(1e-6);
-        (0..n)
-            .map(|i| {
-                let x = i as f32 / (n - 1) as f32 * 2.0 - 1.0;
-                ((k * (x + bias)).tanh() - (k * bias).tanh()) / denom
-            })
-            .collect()
-    }
-
-    fn hard_clip_curve(k: f32) -> Vec<f32> {
-        let n = 8192;
-        let denom = k.tanh().max(1e-6);
-        (0..n)
-            .map(|i| {
-                let x = i as f32 / (n - 1) as f32 * 2.0 - 1.0;
-                (k * x).tanh() / denom
-            })
-            .collect()
-    }
-
-    #[inline]
-    fn shape(&self, x: f32) -> f32 {
-        let n = self.curve.len() as f32;
-        let p = ((x.clamp(-1.0, 1.0) * 0.5 + 0.5) * (n - 1.0)).clamp(0.0, n - 1.0);
-        let i0 = p.floor() as usize;
-        let i1 = ((i0 + 1) as f32).min(n - 1.0) as usize;
-        let frac = p - i0 as f32;
-        self.curve[i0] + (self.curve[i1] - self.curve[i0]) * frac
+    #[inline(always)]
+    fn shape(x: f32, k: f32, bias: f32, soft_clip: bool) -> f32 {
+        let clamped = x.clamp(-4.0, 4.0);
+        if soft_clip {
+            let kb = (k * bias).tanh();
+            let denom = (1.0 - kb).max(1e-5);
+            ((k * (clamped + bias)).tanh() - kb) / denom
+        } else {
+            let denom = k.tanh().max(1e-5);
+            (k * clamped).tanh() / denom
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -311,92 +286,114 @@ impl FxDrive {
         let fs = nominal_fs();
         let k = if klon { 0.6 + drive * 4.0 } else { 1.0 + drive * 7.0 };
         let bias = if klon { 0.01 } else { 0.04 };
-        let tone_hz = 800.0 * (10_000.0f32 / 800.0).powf(tone);
+        let tone_hz = 800.0 * (10_000.0f32 / 800.0).powf(tone.clamp(0.0, 1.0));
         FxDrive {
-            hp: Biquad::new(BiquadCoeffs::design(
-                BiquadKind::Highpass,
-                fs,
-                low_cut,
-                BUTTERWORTH_Q_DB,
-                0.0,
-                true,
-            )),
-            mid: Biquad::new(BiquadCoeffs::design(
-                BiquadKind::Peaking,
-                fs,
-                720.0,
-                1.1,
-                if klon { 1.0 } else { mid_hump },
-                false,
-            )),
-            lp: Biquad::new(BiquadCoeffs::design(
-                BiquadKind::Lowpass,
-                fs,
-                tone_hz,
-                BUTTERWORTH_Q_DB,
-                0.0,
-                true,
-            )),
-            curve: Self::soft_clip_curve(k, bias),
-            pre: 10f32.powf(drive * 24.0 / 20.0),
-            level: db_to_gain_f32(level_db),
+            hp: SmoothBiquad::new(BiquadKind::Highpass, fs, low_cut.clamp(20.0, 1000.0), BUTTERWORTH_Q_DB, 0.0, true),
+            mid: SmoothBiquad::new(BiquadKind::Peaking, fs, 720.0, 1.1, if klon { 1.0 } else { mid_hump }, false),
+            lp: SmoothBiquad::new(BiquadKind::Lowpass, fs, tone_hz.clamp(400.0, fs * 0.45), BUTTERWORTH_Q_DB, 0.0, true),
+            pre: Smoother::new(10f32.powf(drive.clamp(0.0, 1.0) * 24.0 / 20.0), RAMP_TAU),
+            level: Smoother::new(db_to_gain_f32(level_db.clamp(-24.0, 18.0)), RAMP_TAU),
+            k: Smoother::new(k, RAMP_TAU),
+            bias,
             use_mid: true,
+            soft_clip: true,
         }
     }
 
     fn distortion(drive: f32, tone_hz: f32, level_db: f32, low_cut: f32) -> Self {
         let fs = nominal_fs();
         FxDrive {
-            hp: Biquad::new(BiquadCoeffs::design(
-                BiquadKind::Highpass,
-                fs,
-                low_cut,
-                BUTTERWORTH_Q_DB,
-                0.0,
-                true,
-            )),
-            mid: Biquad::identity(),
-            lp: Biquad::new(BiquadCoeffs::design(
-                BiquadKind::Lowpass,
-                fs,
-                tone_hz,
-                BUTTERWORTH_Q_DB,
-                0.0,
-                true,
-            )),
-            curve: Self::hard_clip_curve(2.0 + drive * 13.0),
-            pre: 10f32.powf(drive * 40.0 / 20.0),
-            level: db_to_gain_f32(level_db),
+            hp: SmoothBiquad::new(BiquadKind::Highpass, fs, low_cut.clamp(20.0, 1000.0), BUTTERWORTH_Q_DB, 0.0, true),
+            mid: SmoothBiquad::new(BiquadKind::Peaking, fs, 720.0, 1.1, 0.0, false),
+            lp: SmoothBiquad::new(BiquadKind::Lowpass, fs, tone_hz.clamp(400.0, fs * 0.45), BUTTERWORTH_Q_DB, 0.0, true),
+            pre: Smoother::new(10f32.powf(drive.clamp(0.0, 1.0) * 40.0 / 20.0), RAMP_TAU),
+            level: Smoother::new(db_to_gain_f32(level_db.clamp(-24.0, 18.0)), RAMP_TAU),
+            k: Smoother::new(2.0 + drive.clamp(0.0, 1.0) * 13.0, RAMP_TAU),
+            bias: 0.0,
             use_mid: false,
+            soft_clip: false,
         }
     }
 
+    fn update_overdrive(&mut self, drive: f32, tone: f32, level_db: f32, mid_hump: f32, low_cut: f32, klon: bool) {
+        let fs = nominal_fs();
+        let d = drive.clamp(0.0, 1.0);
+        let k = if klon { 0.6 + d * 4.0 } else { 1.0 + d * 7.0 };
+        self.bias = if klon { 0.01 } else { 0.04 };
+        let tone_hz = 800.0 * (10_000.0f32 / 800.0).powf(tone.clamp(0.0, 1.0));
+        self.hp.set(low_cut.clamp(20.0, 1000.0), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+        self.mid.set(720.0, 1.1, if klon { 1.0 } else { mid_hump.clamp(-12.0, 15.0) }, RAMP_TAU);
+        self.lp.set(tone_hz.clamp(400.0, fs * 0.45), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+        self.pre.set_target(10f32.powf(d * 24.0 / 20.0));
+        self.level.set_target(db_to_gain_f32(level_db.clamp(-24.0, 18.0)));
+        self.k.set_target(k);
+    }
+
+    fn update_distortion(&mut self, drive: f32, tone_hz: f32, level_db: f32, low_cut: f32) {
+        let fs = nominal_fs();
+        let d = drive.clamp(0.0, 1.0);
+        self.hp.set(low_cut.clamp(20.0, 1000.0), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+        self.lp.set(tone_hz.clamp(400.0, fs * 0.45), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+        self.pre.set_target(10f32.powf(d * 40.0 / 20.0));
+        self.level.set_target(db_to_gain_f32(level_db.clamp(-24.0, 18.0)));
+        self.k.set_target(2.0 + d * 13.0);
+    }
+
     fn process(&mut self, block: &mut [(f32, f32)]) {
+        let fs64 = nominal_fs() as f64;
+        let a_pre = self.pre.sample_alpha(fs64);
+        let a_lvl = self.level.sample_alpha(fs64);
+        let a_k = self.k.sample_alpha(fs64);
         for (l, r) in block.iter_mut() {
-            *l *= self.pre;
-            *r *= self.pre;
-            self.hp.process(l, r);
-            if self.use_mid {
-                self.mid.process(l, r);
-            }
-            *l = self.shape(*l) * self.level;
-            *r = self.shape(*r) * self.level;
-            self.lp.process(l, r);
+            let pre = self.pre.next_sample(a_pre) as f32;
+            *l *= pre;
+            *r *= pre;
+        }
+        self.hp.process_block(block);
+        if self.use_mid {
+            self.mid.process_block(block);
+        }
+        for (l, r) in block.iter_mut() {
+            let k = self.k.next_sample(a_k) as f32;
+            let lvl = self.level.next_sample(a_lvl) as f32;
+            *l = Self::shape(*l, k, self.bias, self.soft_clip) * lvl;
+            *r = Self::shape(*r, k, self.bias, self.soft_clip) * lvl;
+        }
+        self.lp.process_block(block);
+    }
+}
+
+/// Parallel FX Pedalboard Compressor with per-sample smoothed blend & makeup.
+struct FxComp {
+    comp: Compressor,
+    blend: Smoother,
+    makeup: Smoother,
+}
+
+impl FxComp {
+    fn new(blend: f32, threshold: f32, ratio: f32, attack_ms: f32, release_ms: f32, makeup_db: f32) -> Self {
+        let mut comp = Compressor::new(nominal_fs());
+        comp.set_params(threshold, 12.0, ratio, attack_ms / 1000.0, release_ms / 1000.0, RAMP_TAU);
+        comp.set_enabled(true);
+        FxComp {
+            comp,
+            blend: Smoother::new(blend.clamp(0.0, 1.0), RAMP_TAU),
+            makeup: Smoother::new(db_to_gain_f32(makeup_db.clamp(-12.0, 24.0)), RAMP_TAU),
         }
     }
 }
 
-/// MXR Phase 90/PH-3 — cascaded allpass sections + feedback delay.
+/// MXR Phase 90/PH-3 — cascaded allpass sections + feedback delay with per-sample knob smoothing.
 struct FxPhaser {
     aps: Vec<Biquad>,
     base_freqs: Vec<f32>,
     fb_delay: Vec<(f32, f32)>,
     fb_pos: usize,
-    fb_gain: f32,
+    fb_gain: Smoother,
     lfo_phase: f32,
     rate: f32,
-    depth: f32,
-    mix: f32,
+    depth: Smoother,
+    mix: Smoother,
     stages8: bool,
 }
 
@@ -424,20 +421,22 @@ impl FxPhaser {
             base_freqs,
             fb_delay: vec![(0.0, 0.0); (0.002 * fs) as usize + 2],
             fb_pos: 0,
-            fb_gain: feedback * 0.7,
+            fb_gain: Smoother::new((feedback * 0.7).clamp(-0.9, 0.9), RAMP_TAU),
             lfo_phase: 0.0,
             rate,
-            depth,
-            mix,
+            depth: Smoother::new(depth.clamp(0.0, 1.0), RAMP_TAU),
+            mix: Smoother::new(mix.clamp(0.0, 1.0), RAMP_TAU),
             stages8,
         }
     }
 
     fn process(&mut self, block: &mut [(f32, f32)]) {
         let fs = nominal_fs();
+        let fs64 = fs as f64;
         let dt = block.len() as f32 / fs;
+        self.depth.tick(dt);
         self.lfo_phase = (self.lfo_phase + dt * self.rate).fract();
-        let lfo = (2.0 * PI * self.lfo_phase).sin() * self.depth * 280.0;
+        let lfo = (2.0 * PI * self.lfo_phase).sin() * self.depth.value() * 280.0;
         let tap = if self.stages8 { 8 } else { 4 };
         for (i, ap) in self.aps.iter_mut().enumerate().take(tap) {
             ap.coeffs = BiquadCoeffs::design(
@@ -450,23 +449,26 @@ impl FxPhaser {
             );
         }
         let fb_n = self.fb_delay.len();
-        let (dry, wet) = eq_power_mix(self.mix);
+        let a_fb = self.fb_gain.sample_alpha(fs64);
+        let a_mix = self.mix.sample_alpha(fs64);
         for (l, r) in block.iter_mut() {
             let fb = self.fb_delay[self.fb_pos];
-            let mut pl = *l + fb.0 * self.fb_gain;
-            let mut pr = *r + fb.1 * self.fb_gain;
+            let fbg = self.fb_gain.next_sample(a_fb) as f32;
+            let mut pl = *l + fb.0 * fbg;
+            let mut pr = *r + fb.1 * fbg;
             for ap in self.aps.iter_mut().take(tap) {
                 ap.process(&mut pl, &mut pr);
             }
             self.fb_delay[self.fb_pos] = (pl, pr);
             self.fb_pos = (self.fb_pos + 1) % fb_n;
+            let (dry, wet) = eq_power_mix(self.mix.next_sample(a_mix) as f32);
             *l = dry * *l + wet * pl;
             *r = dry * *r + wet * pr;
         }
     }
 }
 
-/// Boss CH-1 stereo chorus — antiphase modulated delays.
+/// Boss CH-1 stereo chorus — antiphase modulated delays with per-sample knob smoothing.
 struct FxChorus {
     dl: Vec<f32>,
     dr: Vec<f32>,
@@ -474,10 +476,10 @@ struct FxChorus {
     wr: usize,
     lfo_phase: f32,
     rate: f32,
-    depth: f32,
-    base_sec: f32,
-    lp: Biquad,
-    mix: f32,
+    depth: Smoother,
+    base_sec: Smoother,
+    lp: SmoothBiquad,
+    mix: Smoother,
 }
 
 #[inline]
@@ -502,56 +504,62 @@ impl FxChorus {
             wr: 0,
             lfo_phase: 0.0,
             rate,
-            depth,
-            base_sec: delay_ms / 1000.0,
-            lp: Biquad::new(BiquadCoeffs::design(
+            depth: Smoother::new(depth.clamp(0.0, 1.0), RAMP_TAU),
+            base_sec: Smoother::new((delay_ms / 1000.0).clamp(0.001, 0.08), 0.035),
+            lp: SmoothBiquad::new(
                 BiquadKind::Lowpass,
                 fs,
-                tone_hz,
+                tone_hz.clamp(400.0, fs * 0.45),
                 BUTTERWORTH_Q_DB,
                 0.0,
                 true,
-            )),
-            mix,
+            ),
+            mix: Smoother::new(mix.clamp(0.0, 1.0), RAMP_TAU),
         }
     }
 
-    fn process(&mut self, block: &mut [(f32, f32)]) {
+    fn process(&mut self, block: &mut [(f32, f32)], scratch: &mut Vec<(f32, f32)>) {
         let fs = nominal_fs();
-        let dt = block.len() as f32 / fs;
-        self.lfo_phase = (self.lfo_phase + dt * self.rate).fract();
-        let tri = (2.0 * PI * self.lfo_phase).sin();
-        let mod_l = tri * self.depth * 0.004 * fs;
-        let mod_r = -mod_l;
-        let base = self.base_sec * fs;
-        let (dry, wet) = eq_power_mix(self.mix);
+        let fs64 = fs as f64;
+        let inc = self.rate / fs;
+        let a_dep = self.depth.sample_alpha(fs64);
+        let a_base = self.base_sec.sample_alpha(fs64);
+        let a_mix = self.mix.sample_alpha(fs64);
         let max_d = self.dl.len() as f32 - 2.0;
-        for (l, r) in block.iter_mut() {
-            self.dl[self.wl] = *l;
-            self.dr[self.wr] = *r;
+        scratch.clear();
+        for &(l, r) in block.iter() {
+            self.lfo_phase = (self.lfo_phase + inc).fract();
+            let tri = (2.0 * PI * self.lfo_phase).sin();
+            let dep = self.depth.next_sample(a_dep) as f32;
+            let base = self.base_sec.next_sample(a_base) as f32 * fs;
+            let mod_l = tri * dep * 0.004 * fs;
+            let mod_r = -mod_l;
+            self.dl[self.wl] = l;
+            self.dr[self.wr] = r;
             let sl = read_mono_delay(&self.dl, self.wl, (base + mod_l).clamp(1.0, max_d));
             let sr = read_mono_delay(&self.dr, self.wr, (base + mod_r).clamp(1.0, max_d));
             self.wl = (self.wl + 1) % self.dl.len();
             self.wr = (self.wr + 1) % self.dr.len();
-            let mut wl = sl;
-            let mut wr = sr;
-            self.lp.process(&mut wl, &mut wr);
-            *l = dry * *l + wet * wl;
-            *r = dry * *r + wet * wr;
+            scratch.push((sl, sr));
+        }
+        self.lp.process_block(scratch);
+        for (dst, &(wl, wr)) in block.iter_mut().zip(scratch.iter()) {
+            let (dry, wet) = eq_power_mix(self.mix.next_sample(a_mix) as f32);
+            *dst = (dry * dst.0 + wet * wl, dry * dst.1 + wet * wr);
         }
     }
 }
 
-/// Boss BF-3 flanger — feedback modulated delay.
+/// Boss BF-3 flanger — feedback modulated delay with per-sample knob smoothing.
 struct FxFlanger {
     bufl: Vec<f32>,
     bufr: Vec<f32>,
     write: usize,
     lfo_phase: f32,
     rate: f32,
-    depth: f32,
-    feedback: f32,
-    mix: f32,
+    depth: Smoother,
+    feedback: Smoother,
+    mix: Smoother,
 }
 
 impl FxFlanger {
@@ -564,44 +572,61 @@ impl FxFlanger {
             write: 0,
             lfo_phase: 0.0,
             rate,
-            depth,
-            feedback,
-            mix,
+            depth: Smoother::new(depth.clamp(0.0, 1.0), RAMP_TAU),
+            feedback: Smoother::new(feedback.clamp(-0.92, 0.92), RAMP_TAU),
+            mix: Smoother::new(mix.clamp(0.0, 1.0), RAMP_TAU),
         }
     }
 
     fn process(&mut self, block: &mut [(f32, f32)]) {
         let fs = nominal_fs();
-        let dt = block.len() as f32 / fs;
-        self.lfo_phase = (self.lfo_phase + dt * self.rate).fract();
-        let lfo = (2.0 * PI * self.lfo_phase).sin() * self.depth * 0.005 * fs;
+        let fs64 = fs as f64;
+        let inc = self.rate / fs;
+        let a_dep = self.depth.sample_alpha(fs64);
+        let a_fb = self.feedback.sample_alpha(fs64);
+        let a_mix = self.mix.sample_alpha(fs64);
         let base = 0.003 * fs;
         let max_d = self.bufl.len() as f32 - 2.0;
-        let (dry, wet) = eq_power_mix(self.mix);
         let n = self.bufl.len();
         for (l, r) in block.iter_mut() {
-            let dl = read_mono_delay(&self.bufl, self.write, (base + lfo).clamp(1.0, max_d));
-            let dr = read_mono_delay(&self.bufr, self.write, (base + lfo).clamp(1.0, max_d));
-            self.bufl[self.write] = *l + dl * self.feedback;
-            self.bufr[self.write] = *r + dr * self.feedback;
+            self.lfo_phase = (self.lfo_phase + inc).fract();
+            let dep = self.depth.next_sample(a_dep) as f32;
+            let fb = self.feedback.next_sample(a_fb) as f32;
+            let lfo = (2.0 * PI * self.lfo_phase).sin() * dep * 0.005 * fs;
+            let d = (base + lfo).clamp(1.0, max_d);
+            let dl = read_mono_delay(&self.bufl, self.write, d);
+            let dr = read_mono_delay(&self.bufr, self.write, d);
+            self.bufl[self.write] = (*l + dl * fb).clamp(-2.0, 2.0);
+            self.bufr[self.write] = (*r + dr * fb).clamp(-2.0, 2.0);
             self.write = (self.write + 1) % n;
+            let (dry, wet) = eq_power_mix(self.mix.next_sample(a_mix) as f32);
             *l = dry * *l + wet * dl;
             *r = dry * *r + wet * dr;
         }
     }
 }
 
-/// TR-2 tremolo — LFO VCA (sine/triangle/square), no dry.
+/// TR-2 tremolo — LFO VCA (sine/triangle/square) with per-sample depth smoothing.
 struct FxTremolo {
     phase: f32,
     rate: f32,
-    depth: f32,
+    depth: Smoother,
     waveform: u8,
 }
 
 impl FxTremolo {
+    fn new(rate: f32, depth: f32, waveform: u8) -> Self {
+        FxTremolo {
+            phase: 0.0,
+            rate,
+            depth: Smoother::new(depth.clamp(0.0, 1.0), RAMP_TAU),
+            waveform,
+        }
+    }
+
     fn process(&mut self, block: &mut [(f32, f32)]) {
         let fs = nominal_fs();
+        let a_dep = self.depth.sample_alpha(fs as f64);
         let inc = self.rate / fs;
         for (l, r) in block.iter_mut() {
             let phase = self.phase;
@@ -617,22 +642,23 @@ impl FxTremolo {
                 }
                 _ => (2.0 * PI * phase).sin(),
             };
-            let g = 1.0 - self.depth / 2.0 + lfo * self.depth / 2.0;
+            let dep = self.depth.next_sample(a_dep) as f32;
+            let g = 1.0 - dep * 0.5 + lfo * dep * 0.5;
             *l *= g;
             *r *= g;
         }
     }
 }
 
-/// Boss DD-8 dotted-8th delay with analog/tape wobble.
+/// Boss DD-8 dotted-8th delay with analog/tape wobble and per-sample knob smoothing.
 struct FxDelay {
     bufl: Vec<f32>,
     bufr: Vec<f32>,
     write: usize,
-    delay_sec: f32,
-    lp: Biquad,
-    feedback: f32,
-    mix: f32,
+    delay_sec: Smoother,
+    lp: SmoothBiquad,
+    feedback: Smoother,
+    mix: Smoother,
     wobble_rate: f32,
     wobble_amt: f32,
     phase: f32,
@@ -642,50 +668,76 @@ impl FxDelay {
     fn new(mode: u8, subdivision: u8, bpm: f32, feedback: f32, mix: f32, tone_hz: f32) -> Self {
         let fs = nominal_fs();
         let factor = [1.0f32, 0.5, 0.75, 2.0][subdivision.min(3) as usize];
-        let time = (60.0 / bpm.max(40.0) * factor).min(2.4);
+        let time = (60.0 / bpm.max(20.0) * factor).min(4.0);
         let (wobble_rate, wobble_amt) = match mode {
             1 => (0.5, 0.0003),
             2 => (0.3, 0.001),
             _ => (0.0, 0.0),
         };
         FxDelay {
-            bufl: vec![0.0; (2.5 * fs) as usize + 4],
-            bufr: vec![0.0; (2.5 * fs) as usize + 4],
+            bufl: vec![0.0; (4.1 * fs) as usize + 4],
+            bufr: vec![0.0; (4.1 * fs) as usize + 4],
             write: 0,
-            delay_sec: time,
-            lp: Biquad::new(BiquadCoeffs::design(
+            delay_sec: Smoother::new(time, 0.045),
+            lp: SmoothBiquad::new(
                 BiquadKind::Lowpass,
                 fs,
-                tone_hz,
+                tone_hz.clamp(400.0, fs * 0.45),
                 BUTTERWORTH_Q_DB,
                 0.0,
                 true,
-            )),
-            feedback,
-            mix,
+            ),
+            feedback: Smoother::new(feedback.clamp(0.0, 0.92), RAMP_TAU),
+            mix: Smoother::new(mix.clamp(0.0, 1.0), RAMP_TAU),
             wobble_rate,
             wobble_amt,
             phase: 0.0,
         }
     }
 
-    fn process(&mut self, block: &mut [(f32, f32)]) {
+    fn update(&mut self, mode: u8, subdivision: u8, bpm: f32, feedback: f32, mix: f32, tone_hz: f32) {
         let fs = nominal_fs();
-        let dt = block.len() as f32 / fs;
-        self.phase = (self.phase + dt * self.wobble_rate).fract();
-        let wobble = (2.0 * PI * self.phase).sin() * self.wobble_amt;
-        let d = ((self.delay_sec + wobble) * fs).clamp(1.0, self.bufl.len() as f32 - 2.0);
-        let (dry, wet) = eq_power_mix(self.mix);
+        let factor = [1.0f32, 0.5, 0.75, 2.0][subdivision.min(3) as usize];
+        let time = (60.0 / bpm.max(20.0) * factor).min(4.0);
+        let (wr, wa) = match mode {
+            1 => (0.5, 0.0003),
+            2 => (0.3, 0.001),
+            _ => (0.0, 0.0),
+        };
+        self.wobble_rate = wr;
+        self.wobble_amt = wa;
+        self.delay_sec.set_target(time);
+        self.feedback.set_target(feedback.clamp(0.0, 0.92));
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.lp.set(tone_hz.clamp(400.0, fs * 0.45), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+    }
+
+    fn process(&mut self, block: &mut [(f32, f32)], scratch: &mut Vec<(f32, f32)>) {
+        let fs = nominal_fs();
+        let fs64 = fs as f64;
+        let a_del = self.delay_sec.sample_alpha(fs64);
+        let a_fb = self.feedback.sample_alpha(fs64);
+        let a_mix = self.mix.sample_alpha(fs64);
+        let inc = self.wobble_rate / fs;
+        let max_d = self.bufl.len() as f32 - 2.0;
         let n = self.bufl.len();
-        for (l, r) in block.iter_mut() {
-            let mut tl = read_mono_delay(&self.bufl, self.write, d);
-            let mut tr = read_mono_delay(&self.bufr, self.write, d);
-            self.lp.process(&mut tl, &mut tr);
-            self.bufl[self.write] = *l + tl * self.feedback;
-            self.bufr[self.write] = *r + tr * self.feedback;
+        scratch.clear();
+        for &(l, r) in block.iter() {
+            self.phase = (self.phase + inc).fract();
+            let wobble = (2.0 * PI * self.phase).sin() * self.wobble_amt;
+            let d = ((self.delay_sec.next_sample(a_del) as f32 + wobble) * fs).clamp(1.0, max_d);
+            let tl = read_mono_delay(&self.bufl, self.write, d);
+            let tr = read_mono_delay(&self.bufr, self.write, d);
+            scratch.push((tl, tr));
+            let fb = self.feedback.next_sample(a_fb) as f32;
+            self.bufl[self.write] = (l + tl * fb).clamp(-2.0, 2.0);
+            self.bufr[self.write] = (r + tr * fb).clamp(-2.0, 2.0);
             self.write = (self.write + 1) % n;
-            *l = dry * *l + wet * tl;
-            *r = dry * *r + wet * tr;
+        }
+        self.lp.process_block(scratch);
+        for (dst, &(tl, tr)) in block.iter_mut().zip(scratch.iter()) {
+            let (dry, wet) = eq_power_mix(self.mix.next_sample(a_mix) as f32);
+            *dst = (dry * dst.0 + wet * tl, dry * dst.1 + wet * tr);
         }
     }
 }
@@ -748,21 +800,24 @@ impl FftConvolver {
     }
 
     fn process(&mut self, block: &mut [(f32, f32)]) {
+        // Stage dry input FIRST before overwriting `block` with convolved wet output!
+        self.staging.extend_from_slice(block);
+
         let ready = self.out_written.saturating_sub(self.out_consumed);
         if ready >= block.len() {
-            // consume from the accumulator ring
             for (l, r) in block.iter_mut() {
                 let s = self.out_acc[self.out_read];
+                self.out_acc[self.out_read] = (0.0, 0.0);
                 self.out_read = (self.out_read + 1) % self.out_acc.len();
                 *l = s.0;
                 *r = s.1;
             }
             self.out_consumed += block.len();
         } else {
-            // not enough computed yet — emit what we have, rest zero
             let mut i = 0;
             while i < block.len() && self.out_written > self.out_consumed {
                 let s = self.out_acc[self.out_read];
+                self.out_acc[self.out_read] = (0.0, 0.0);
                 self.out_read = (self.out_read + 1) % self.out_acc.len();
                 block[i] = s;
                 i += 1;
@@ -773,8 +828,6 @@ impl FftConvolver {
                 *r = 0.0;
             }
         }
-        // stage input
-        self.staging.extend_from_slice(block);
         if self.staging.len() >= CONV_PART {
             let mut spec: [Vec<Complex<f32>>; 2] = [
                 vec![Complex { re: 0.0, im: 0.0 }; CONV_PART * 2],
@@ -820,11 +873,12 @@ impl FftConvolver {
     }
 }
 
-/// Boss RV-6 / BigSky reverb — predelay → HP → convolver → LP.
+/// Boss RV-6 / BigSky reverb — predelay → HP → convolver → LP with per-sample mix smoothing.
 struct FxReverb {
     predelay: DelayLine,
-    hp: Biquad,
-    lp: Biquad,
+    hp: SmoothBiquad,
+    lp: SmoothBiquad,
+    mix: Smoother,
     conv: FftConvolver,
     ir_key: (u8, u32),
 }
@@ -835,50 +889,58 @@ impl FxReverb {
         reverb_type: u8,
         decay_sec: f32,
         predelay_ms: f32,
-        _mix: f32,
+        mix: f32,
         low_cut: f32,
         high_cut: f32,
     ) -> Self {
         let fs = nominal_fs();
         let decay = decay_sec.clamp(0.2, 8.0);
         let ir = synthesize_ir(reverb_type, decay);
+        let mut hp = SmoothBiquad::new(BiquadKind::Highpass, fs, low_cut.clamp(20.0, 2000.0), BUTTERWORTH_Q_DB, 0.0, true);
+        hp.snap_bypassed(low_cut <= 20.5);
+        let mut lp = SmoothBiquad::new(BiquadKind::Lowpass, fs, high_cut.clamp(800.0, fs * 0.45), BUTTERWORTH_Q_DB, 0.0, true);
+        lp.snap_bypassed(high_cut <= 0.0 || high_cut >= fs * 0.44);
         let mut reverb = FxReverb {
             predelay: DelayLine::new(fs, 0.2),
-            hp: Biquad::identity(),
-            lp: Biquad::identity(),
+            hp,
+            lp,
+            mix: Smoother::new(mix.clamp(0.0, 1.0), RAMP_TAU),
             conv: FftConvolver::new(&ir),
             ir_key: (reverb_type, (decay * 10.0).round() as u32),
         };
         reverb.predelay.set_delay_sec(predelay_ms / 1000.0, 0.05);
-        if low_cut > 0.0 {
-            reverb.hp = Biquad::new(BiquadCoeffs::design(
-                BiquadKind::Highpass,
-                fs,
-                low_cut,
-                BUTTERWORTH_Q_DB,
-                0.0,
-                true,
-            ));
-        }
-        if high_cut > 0.0 {
-            reverb.lp = Biquad::new(BiquadCoeffs::design(
-                BiquadKind::Lowpass,
-                fs,
-                high_cut,
-                BUTTERWORTH_Q_DB,
-                0.0,
-                true,
-            ));
-        }
         reverb
     }
 
-    fn process(&mut self, block: &mut [(f32, f32)], dt: f32) {
+    fn update(&mut self, predelay_ms: f32, mix: f32, low_cut: f32, high_cut: f32) {
+        let fs = nominal_fs();
+        self.predelay.set_delay_sec((predelay_ms / 1000.0).clamp(0.0, 0.2), 0.035);
+        self.mix.set_target(mix.clamp(0.0, 1.0));
+        self.hp.set_bypassed(low_cut <= 20.5);
+        if low_cut > 20.5 {
+            self.hp.set(low_cut.clamp(20.0, 2000.0), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+        }
+        let lp_off = high_cut <= 0.0 || high_cut >= fs * 0.44;
+        self.lp.set_bypassed(lp_off);
+        if !lp_off {
+            self.lp.set(high_cut.clamp(800.0, fs * 0.45), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+        }
+    }
+
+    fn process(&mut self, block: &mut [(f32, f32)], scratch: &mut Vec<(f32, f32)>, dt: f32) {
+        let fs64 = nominal_fs() as f64;
+        let a_mix = self.mix.sample_alpha(fs64);
+        scratch.clear();
+        scratch.extend_from_slice(block);
         self.predelay.tick(dt);
-        self.predelay.process_block(block);
-        self.hp.process_block(block);
-        self.conv.process(block);
-        self.lp.process_block(block);
+        self.predelay.process_block(scratch);
+        self.hp.process_block(scratch);
+        self.conv.process(scratch);
+        self.lp.process_block(scratch);
+        for (dst, &(wl, wr)) in block.iter_mut().zip(scratch.iter()) {
+            let (dry, wet) = eq_power_mix(self.mix.next_sample(a_mix) as f32);
+            *dst = (dry * dst.0 + wet * wl, dry * dst.1 + wet * wr);
+        }
     }
 }
 
@@ -950,7 +1012,7 @@ enum Engine {
     Gate(FxGate),
     Wah(FxWah),
     Octaver(FxOctaver),
-    Comp(Compressor),
+    Comp(FxComp),
     Overdrive(FxDrive),
     Distortion(FxDrive),
     Phaser(FxPhaser),
@@ -1122,22 +1184,25 @@ impl Engine {
                 w.q = p.v[1];
                 w.lfo_rate = p.v[2];
                 w.sensitivity = p.v[3];
-                w.mix = p.v[4];
+                w.mix.set_target(p.v[4].clamp(0.0, 1.0));
                 w.position = p.v[5];
                 w.freq_min = p.v[6];
                 w.range = (p.v[7] - w.freq_min).max(0.0);
-                w.process(block);
+                w.process(block, comp_scratch);
             }
             Engine::Octaver(o) => {
-                o.dry = p.v[1];
-                o.up1 = p.v[2];
-                o.up2 = p.v[3];
-                o.down1 = p.v[4];
+                o.lp.set(p.v[0].clamp(200.0, nominal_fs() * 0.45), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+                o.dry.set_target(p.v[1].clamp(0.0, 2.0));
+                o.up1.set_target(p.v[2].clamp(0.0, 2.0));
+                o.up2.set_target(p.v[3].clamp(0.0, 2.0));
+                o.down1.set_target(p.v[4].clamp(0.0, 2.0));
                 o.process(block);
             }
-            Engine::Comp(c) => {
-                let blend = p.v[0].clamp(0.0, 1.0);
-                c.set_params(
+            Engine::Comp(fc) => {
+                let fs64 = nominal_fs() as f64;
+                fc.blend.set_target(p.v[0].clamp(0.0, 1.0));
+                fc.makeup.set_target(db_to_gain_f32(p.v[5].clamp(-12.0, 24.0)));
+                fc.comp.set_params(
                     p.v[1],
                     12.0,
                     p.v[2],
@@ -1145,14 +1210,16 @@ impl Engine {
                     p.v[4] / 1000.0,
                     RAMP_TAU,
                 );
-                c.set_enabled(true);
-                c.tick(dt);
-                let makeup = db_to_gain_f32(p.v[5]);
-                // parallel blend: dry*(1-blend) + comped*makeup*blend (zero heap alloc!)
+                fc.comp.set_enabled(true);
+                fc.comp.tick(dt);
                 comp_scratch.clear();
                 comp_scratch.extend_from_slice(block);
-                c.process_block(comp_scratch);
+                fc.comp.process_block(comp_scratch);
+                let a_bl = fc.blend.sample_alpha(fs64);
+                let a_mk = fc.makeup.sample_alpha(fs64);
                 for (dst, src) in block.iter_mut().zip(comp_scratch.iter()) {
+                    let blend = fc.blend.next_sample(a_bl) as f32;
+                    let makeup = fc.makeup.next_sample(a_mk) as f32;
                     let (dl, dr) = *dst;
                     *dst = (
                         dl * (1.0 - blend) + src.0 * makeup * blend,
@@ -1160,40 +1227,46 @@ impl Engine {
                     );
                 }
             }
-            Engine::Overdrive(d) => d.process(block),
-            Engine::Distortion(d) => d.process(block),
+            Engine::Overdrive(d) => {
+                d.update_overdrive(p.v[0], p.v[1], p.v[2], p.v[3], p.v[4], p.v[5] > 0.5);
+                d.process(block);
+            }
+            Engine::Distortion(d) => {
+                d.update_distortion(p.v[0], p.v[1], p.v[2], p.v[3]);
+                d.process(block);
+            }
             Engine::Phaser(ph) => {
                 ph.rate = p.v[0];
-                ph.depth = p.v[1];
-                ph.fb_gain = p.v[2] * 0.7;
-                ph.mix = p.v[3];
+                ph.depth.set_target(p.v[1].clamp(0.0, 1.0));
+                ph.fb_gain.set_target((p.v[2] * 0.7).clamp(-0.9, 0.9));
+                ph.mix.set_target(p.v[3].clamp(0.0, 1.0));
                 ph.stages8 = p.v[4] > 0.5;
                 ph.process(block);
             }
             Engine::Chorus(c) => {
                 c.rate = p.v[0];
-                c.depth = p.v[1];
-                c.base_sec = p.v[2] / 1000.0;
-                c.mix = p.v[3];
-                c.process(block);
+                c.depth.set_target(p.v[1].clamp(0.0, 1.0));
+                c.base_sec.set_target((p.v[2] / 1000.0).clamp(0.001, 0.08));
+                c.mix.set_target(p.v[3].clamp(0.0, 1.0));
+                c.lp.set(p.v[4].clamp(400.0, nominal_fs() * 0.45), BUTTERWORTH_Q_DB, 0.0, RAMP_TAU);
+                c.process(block, comp_scratch);
             }
             Engine::Flanger(f) => {
                 f.rate = p.v[0];
-                f.depth = p.v[1];
-                f.feedback = p.v[2];
-                f.mix = p.v[3];
+                f.depth.set_target(p.v[1].clamp(0.0, 1.0));
+                f.feedback.set_target(p.v[2].clamp(-0.92, 0.92));
+                f.mix.set_target(p.v[3].clamp(0.0, 1.0));
                 f.process(block);
             }
             Engine::Tremolo(t) => {
                 t.rate = p.v[0];
-                t.depth = p.v[1];
+                t.depth.set_target(p.v[1].clamp(0.0, 1.0));
                 t.waveform = p.v[2] as u8;
                 t.process(block);
             }
             Engine::Delay(d) => {
-                d.feedback = p.v[3];
-                d.mix = p.v[4];
-                d.process(block);
+                d.update(p.v[0] as u8, p.v[1] as u8, p.v[2], p.v[3], p.v[4], p.v[5]);
+                d.process(block, comp_scratch);
             }
             Engine::Reverb(r) => {
                 let rtype = p.v[0] as u8;
@@ -1201,8 +1274,10 @@ impl Engine {
                 let key = (rtype, (decay * 10.0).round() as u32);
                 if key != r.ir_key {
                     *r = FxReverb::new(rtype, decay, p.v[2], p.v[3], p.v[4], p.v[5]);
+                } else {
+                    r.update(p.v[2], p.v[3], p.v[4], p.v[5]);
                 }
-                r.process(block, dt);
+                r.process(block, comp_scratch, dt);
             }
         }
     }
@@ -1265,8 +1340,9 @@ impl FxRack {
     }
 
     /// Process one chunk through the rack (in place, zero heap allocs, per-sample wet crossfade).
+    /// Continues crossfading active pedals smoothly to 0.0 when `fx_rack.enabled` turns OFF!
     pub fn process(&mut self, block: &mut [(f32, f32)], dt: f32) {
-        if block.is_empty() || !self.enabled {
+        if block.is_empty() {
             return;
         }
         let fs = nominal_fs() as f64;
@@ -1297,11 +1373,9 @@ impl FxRack {
     /// True if any FX pedal is currently engaged or finishing a wet crossfade tail.
     #[inline]
     pub fn has_active_tail(&self) -> bool {
-        self.enabled
-            && self
-                .pedals
-                .iter()
-                .any(|p| p.engaged || p.wet.value_f64() > 1e-4)
+        self.pedals
+            .iter()
+            .any(|p| p.engaged || p.wet.value_f64() > 1e-4)
     }
 }
 
@@ -1324,18 +1398,7 @@ fn build_engine(i: usize, p: &FxFlatParams) -> Option<Engine> {
             p.v[4],
         )),
         2 => Engine::Octaver(FxOctaver::new(p.v[0], p.v[1], p.v[2], p.v[3], p.v[4])),
-        3 => {
-            let mut c = Compressor::new(nominal_fs());
-            c.set_params(
-                p.v[1],
-                12.0,
-                p.v[2],
-                p.v[3] / 1000.0,
-                p.v[4] / 1000.0,
-                RAMP_TAU,
-            );
-            Engine::Comp(c)
-        }
+        3 => Engine::Comp(FxComp::new(p.v[0], p.v[1], p.v[2], p.v[3], p.v[4], p.v[5])),
         4 => Engine::Overdrive(FxDrive::overdrive(
             p.v[0],
             p.v[1],
@@ -1348,12 +1411,7 @@ fn build_engine(i: usize, p: &FxFlatParams) -> Option<Engine> {
         6 => Engine::Phaser(FxPhaser::new(p.v[4] > 0.5, p.v[0], p.v[1], p.v[2], p.v[3])),
         7 => Engine::Chorus(FxChorus::new(p.v[0], p.v[1], p.v[2], p.v[3], p.v[4])),
         8 => Engine::Flanger(FxFlanger::new(p.v[0], p.v[1], p.v[2], p.v[3])),
-        9 => Engine::Tremolo(FxTremolo {
-            phase: 0.0,
-            rate: p.v[0],
-            depth: p.v[1],
-            waveform: p.v[2] as u8,
-        }),
+        9 => Engine::Tremolo(FxTremolo::new(p.v[0], p.v[1], p.v[2] as u8)),
         10 => Engine::Delay(FxDelay::new(
             p.v[0] as u8,
             p.v[1] as u8,

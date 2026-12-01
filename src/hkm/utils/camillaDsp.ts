@@ -56,8 +56,8 @@ export function validateDspConfig(
   }
 
   for (const z of zones) {
-    if (z.delayMs < 0 || z.delayMs > 500) {
-      errors.push(`Zone "${z.name}" delay (${z.delayMs} ms) exceeds 500 ms safety cap.`);
+    if (z.delayMs < 0 || z.delayMs > 2000) {
+      errors.push(`Zone "${z.name}" delay (${z.delayMs} ms) exceeds 2000 ms safety cap.`);
     }
     if (z.levelDb > 6) {
       warnings.push(`Zone "${z.name}" boost (+${z.levelDb} dB) may overdrive amplifiers.`);

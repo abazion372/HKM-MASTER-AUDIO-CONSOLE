@@ -615,16 +615,15 @@ pub fn run() {
                 .parse()
                 .map_err(|err| format!("Invalid server URL '{}': {}", base, err))?;
             // min_inner_size(960, 600) ensures 100% compatibility on 1366x768 and 1024x768 PCs.
-            // Disable Chromium/WebView2 background throttling & window-occlusion sleep so minimizing
-            // HKM behind ProPresenter/OBS during a live church service NEVER stalls or drops audio!
+            // Because 100% of audio DSP runs natively in Rust (at HIGH_PRIORITY_CLASS + MMCSS
+            // Pro Audio with EcoQoS disabled), allow WebView2 to naturally idle when occluded
+            // behind another window so it never fights the foreground app for CPU/GPU slices.
             if let Err(e) = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("HKM Audio System — Church Audio Console")
                 .inner_size(1440.0, 860.0)
                 .min_inner_size(960.0, 600.0)
                 .resizable(true)
-                .additional_browser_args(
-                    "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --autoplay-policy=no-user-gesture-required",
-                )
+                .additional_browser_args("--autoplay-policy=no-user-gesture-required")
                 .center()
                 .build()
             {

@@ -173,7 +173,7 @@ impl MasterChain {
             // 80 Hz sidechain HPF prevents sub-bass from pumping midrange vocals
             comp: Compressor::new_with_sidechain_hpf(fs, Some(80.0)),
             makeup: Smoother::new(1.0, GAIN_TAU),
-            master_delay: DelayLine::new(fs, 0.5),
+            master_delay: DelayLine::new(fs, 2.0),
             width: WidthMatrix::new(),
             eq31: ISO_31_FREQUENCIES
                 .iter()
@@ -185,17 +185,17 @@ impl MasterChain {
             xover_sub_lp1: mk(BiquadKind::Lowpass, 80.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_sub_lp2: mk(BiquadKind::Lowpass, 80.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_sub_ap: mk(BiquadKind::Allpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, true),
-            xover_sub_delay: DelayLine::new(fs, 0.05),
+            xover_sub_delay: DelayLine::new(fs, 0.2),
             xover_sub_gain: Smoother::new(0.0, GAIN_TAU),
             xover_mid_hp1: mk(BiquadKind::Highpass, 80.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_mid_hp2: mk(BiquadKind::Highpass, 80.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_mid_lp1: mk(BiquadKind::Lowpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_mid_lp2: mk(BiquadKind::Lowpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, true),
-            xover_mid_delay: DelayLine::new(fs, 0.05),
+            xover_mid_delay: DelayLine::new(fs, 0.2),
             xover_mid_gain: Smoother::new(0.0, GAIN_TAU),
             xover_high_hp1: mk(BiquadKind::Highpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, true),
             xover_high_hp2: mk(BiquadKind::Highpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, true),
-            xover_high_delay: DelayLine::new(fs, 0.02),
+            xover_high_delay: DelayLine::new(fs, 0.2),
             xover_high_gain: Smoother::new(0.0, GAIN_TAU),
             xover_active: false,
             xover_bypass_gain: Smoother::new(1.0, GAIN_TAU),
@@ -340,9 +340,9 @@ impl MasterChain {
             self.makeup.set_target(1.0);
         }
 
-        // Master Time-Align Delay (zero-off-by-one, per-sample smoothed)
+        // Master Time-Align Delay (0..2000 ms, zero-off-by-one at 0 ms, click-free cosine crossfade)
         self.master_delay
-            .set_delay_sec((dsp.master_delay_ms / 1000.0).clamp(0.0, 0.45) as f32, 0.025);
+            .set_delay_sec((dsp.master_delay_ms / 1000.0).clamp(0.0, 2.0) as f32, 0.025);
 
         // Stereo Width
         self.width.set_width(dsp.stereo_width as f32);
@@ -414,11 +414,11 @@ impl MasterChain {
         self.xover_bypass_gain
             .set_target(if self.xover_active { 0.0 } else { 1.0 });
         self.xover_sub_delay
-            .set_delay_sec((x.sub.delay_ms / 1000.0).clamp(0.0, 0.045) as f32, 0.025);
+            .set_delay_sec((x.sub.delay_ms / 1000.0).clamp(0.0, 0.2) as f32, 0.025);
         self.xover_mid_delay
-            .set_delay_sec((x.mid.delay_ms / 1000.0).clamp(0.0, 0.045) as f32, 0.025);
+            .set_delay_sec((x.mid.delay_ms / 1000.0).clamp(0.0, 0.2) as f32, 0.025);
         self.xover_high_delay
-            .set_delay_sec((x.high.delay_ms / 1000.0).clamp(0.0, 0.020) as f32, 0.025);
+            .set_delay_sec((x.high.delay_ms / 1000.0).clamp(0.0, 0.2) as f32, 0.025);
 
         // Master output gain (per-sample smoothed)
         self.base_master_gain =
@@ -575,11 +575,11 @@ impl MasterChain {
         }
 
         // Stage 2: 64-bit SVF Filter Bank
+        // Always let SmoothBiquad finish its click-free 15 ms crossfade when toggled OFF
+        // (SmoothBiquad returns in O(1) at 0% CPU once settled bypassed/identity!).
         self.subsonic.process_block(&mut self.wet);
-        if self.hum_notch_on {
-            for n in self.hum_notches.iter_mut() {
-                n.process_block(&mut self.wet);
-            }
+        for n in self.hum_notches.iter_mut() {
+            n.process_block(&mut self.wet);
         }
         self.de_esser.process_block(&mut self.wet);
         self.hpf.process_block(&mut self.wet);
@@ -605,9 +605,10 @@ impl MasterChain {
         }
 
         // Stage 4: Zero-off-by-one Delay + Stereo Width + 31-Band Graphic EQ
+        // Run GEQ bands while active OR still gliding smoothly back to 0 dB after toggle OFF!
         self.master_delay.process_block(&mut self.wet);
         self.width.process_block(&mut self.wet);
-        if self.eq31_active {
+        if self.eq31_active || self.eq31.iter().any(|b| b.is_active_or_modulating()) {
             for b in self.eq31.iter_mut() {
                 b.process_block(&mut self.wet);
             }

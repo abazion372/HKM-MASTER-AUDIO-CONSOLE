@@ -101,9 +101,6 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
   if (mainCeiling < -4) {
     stagingIssues.push(`Output 1 Limiter Ceiling squashing at ${mainCeiling.toFixed(1)} dBFS`);
   }
-  if (mainZone && mainZone.delayMs > 40) {
-    stagingIssues.push(`Output 1 Delay at ${mainZone.delayMs.toFixed(0)} ms`);
-  }
 
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[#060B14]">
@@ -337,12 +334,12 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
 
       {/* 6 Hardware Rack Modules (2 Rows x 3 Cols) */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
-        {/* 1. INPUT TRIM, STEREO WIDTH & MASTER GAIN */}
+        {/* 1. INPUT TRIM, STEREO WIDTH, MASTER DELAY & BUS GAIN */}
         <div className="rounded-xl border border-slate-800 bg-[#0A111F] p-4 space-y-3">
           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
             <span className="font-mono text-xs font-black uppercase text-sky-300 flex items-center gap-1.5">
               <Sliders className="w-3.5 h-3.5" />
-              1 · Bus Trim & Imaging
+              1 · Bus Trim, Delay & Imaging
             </span>
             <div className="flex items-center gap-1.5">
               <ConsolePushButton
@@ -368,7 +365,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
               />
             </div>
           </div>
-          <div className="flex items-center justify-around pt-1">
+          <div className="flex flex-wrap items-center justify-around gap-2 pt-1">
             <RotaryKnob
               label="IN TRIM"
               value={Number.isFinite(dsp.inputTrimDb) ? dsp.inputTrimDb : 0}
@@ -377,7 +374,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
               step={0.5}
               defaultValue={0}
               unit="dB"
-              size={54}
+              size={50}
               accent="sky"
               disabled={locked}
               onChange={(next) => onUpdateDsp((prev) => ({ ...prev, inputTrimDb: next }))}
@@ -389,7 +386,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
               max={1.5}
               step={0.05}
               defaultValue={1}
-              size={54}
+              size={50}
               accent={(dsp.stereoWidth ?? 1) <= 0.05 ? 'amber' : 'emerald'}
               disabled={locked}
               formatValue={(v) =>
@@ -401,6 +398,42 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
               }
               onChange={(next) => onUpdateDsp((prev) => ({ ...prev, stereoWidth: next }))}
             />
+            <div className="flex flex-col items-center gap-1">
+              <RotaryKnob
+                label="BUS DELAY"
+                value={Number.isFinite(dsp.masterDelayMs) ? dsp.masterDelayMs : 0}
+                min={0}
+                max={2000}
+                step={1}
+                defaultValue={0}
+                unit="ms"
+                size={50}
+                accent="sky"
+                disabled={locked}
+                onChange={(next) => onUpdateDsp((prev) => ({ ...prev, masterDelayMs: next }))}
+              />
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  min={0}
+                  max={2000}
+                  step={1}
+                  disabled={locked}
+                  value={Math.round((Number.isFinite(dsp.masterDelayMs) ? dsp.masterDelayMs : 0) * 10) / 10}
+                  onChange={(e) => {
+                    const raw = Number(e.target.value);
+                    const clamped = Number.isFinite(raw) ? Math.min(2000, Math.max(0, raw)) : 0;
+                    onUpdateDsp((prev) => ({ ...prev, masterDelayMs: clamped }));
+                  }}
+                  aria-label="Master bus intentional delay in milliseconds"
+                  title="Master bus intentional delay (0–2000 ms)"
+                  className="w-12 px-1 py-0.5 rounded bg-[#05080F] border border-sky-500/40 font-mono text-[8.5px] text-sky-200 text-center focus:outline-none focus:border-sky-400 disabled:opacity-40"
+                />
+                <span className="font-mono text-[8px] text-sky-300/80">
+                  ≈ {((Number.isFinite(dsp.masterDelayMs) ? dsp.masterDelayMs : 0) * 0.343).toFixed(1)} m
+                </span>
+              </div>
+            </div>
             <RotaryKnob
               label="BUS OUT"
               value={
@@ -413,7 +446,7 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
               step={0.5}
               defaultValue={0}
               unit="dB"
-              size={54}
+              size={50}
               accent="sky"
               disabled={locked}
               onChange={(next) => onUpdateDsp((prev) => ({ ...prev, masterOutputGainDb: next }))}

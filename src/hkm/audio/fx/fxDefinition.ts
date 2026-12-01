@@ -216,7 +216,7 @@ export const FX_EFFECTS: Record<FxSlotId, FxEffectDef> = {
     params: [
       { id: 'mode', label: 'Mode', min: 0, max: 2, default: 0, options: ['Digital', 'Analog', 'Tape'] },
       { id: 'subdivision', label: 'Subdivision', min: 0, max: 3, default: 2, options: ['1/4', '1/8', '1/8 dotted', '1/2'] },
-      { id: 'bpm', label: 'Tempo', min: 40, max: 240, default: 100, step: 1, unit: 'BPM' },
+      { id: 'bpm', label: 'Tempo', min: 20, max: 240, default: 100, step: 1, unit: 'BPM' },
       { id: 'feedback', label: 'Feedback', min: 0, max: 0.9, default: 0.35, step: 0.05 },
       { id: 'mix', label: 'Mix', min: 0, max: 1, default: 0.35, step: 0.05 },
       { id: 'tone', label: 'Tone', min: 500, max: 12000, default: 3500, step: 100, unit: 'Hz' },

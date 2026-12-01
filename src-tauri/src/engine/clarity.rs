@@ -20,8 +20,8 @@
 use super::dsp::*;
 use super::params::ClarityConfig;
 
-const PARAM_TAU: f32 = 0.020;
-const ENGAGE_TAU: f32 = 0.008;
+const PARAM_TAU: f32 = 0.022;
+const ENGAGE_TAU: f32 = 0.018;
 const BW_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// Lightweight stereo 64-bit RMS+Peak band compressor for 3-band parallel mastering glue.
@@ -772,6 +772,8 @@ impl ClarityKitchen {
                 *l = (low_l + hi_l * self.tr_gain_smooth) as f32;
                 *r = (low_r + hi_r * self.tr_gain_smooth) as f32;
             }
+        } else {
+            self.tr_gain_smooth = 1.0;
         }
 
         // 4. Stage C — Psychoacoustic Richness: 2× OS Air Exciter + 2× OS Psychoacoustic Bass
@@ -895,6 +897,9 @@ impl ClarityKitchen {
                 *l = (dry_l * (1.0 - mix) + wet_l * mix) as f32;
                 *r = (dry_r * (1.0 - mix) + wet_r * mix) as f32;
             } else {
+                self.mb_comp_low.reset();
+                self.mb_comp_mid.reset();
+                self.mb_comp_high.reset();
                 *l = dry_l as f32;
                 *r = dry_r as f32;
             }

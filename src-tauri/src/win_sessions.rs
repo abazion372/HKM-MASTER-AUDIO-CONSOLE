@@ -95,10 +95,10 @@ impl IsolationManager {
                     let (lock, cvar) = &*thread_stop;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*guard {
-                        // 3-second Condvar sleep cuts Win32/COM polling overhead 3x
-                        // while still waking in <1 ms when isolation turns off.
+                        // 750 ms Condvar sleep isolates newly launched audio apps quickly
+                        // (preventing double-audio comb/clipping) while waking in <1 ms on stop.
                         let (g, _) = cvar
-                            .wait_timeout(guard, Duration::from_millis(3000))
+                            .wait_timeout(guard, Duration::from_millis(750))
                             .unwrap_or_else(|e| e.into_inner());
                         guard = g;
                         if *guard {
