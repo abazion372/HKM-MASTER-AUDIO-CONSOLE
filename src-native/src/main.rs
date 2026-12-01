@@ -1,11 +1,11 @@
-//! HKM Audio System v2.0 — Ultra-Lean Pure Native 64-Bit Rust GPU Pro-Audio Console.
+//! HKM Audio System v2.0 — Calrec-Standard Broadcast Master Audio Console.
 //!
-//! Fixed-Viewport 3-Panel Studio OS Layout (Zero Scrolling!):
-//! - Top Bar (`44 px`): Native Menu + Glowing Violet Waveform Logo + Live Clock/Latency Pill + Power/Updater/Sidebar
-//! - Left Icon Rail (`70 px`): Overview, Inputs, DSP, Output EQ, Crossover, Outputs, Routing + Calibrate & Lock
-//! - Center Workspace: Fixed-viewport dashboards with interchangeable workspace sub-tabs (ZERO `ScrollArea`!)
-//! - Right `Control Room` Sidebar (`242 px`, collapsible): Master Output (Mute/Dim/Mono + L/R), Monitor Mix,
-//!   Quick Controls (Violet Toggle Switches), and Audio Engine Save/Recall.
+//! Fixed-Viewport 4-Zone Broadcast Console Shell (Zero Scrolling!):
+//! - Top Status Bar (`46 px`): Brand + Menus + Active Show/Cue + Live OLED Telemetry + Tallies (`PFL CLR`, `TONE`, `TB`, `ON AIR`)
+//! - Left Bezel Navigation Spine (`76 px`): Overview, Meters, Inputs, DSP, Output EQ, Crossover, Outputs, Routing, Shows + CAL & SAFE
+//! - Center Fixed-Viewport Workspace: 9 interchangeable Calrec broadcast dashboards (ZERO `ScrollArea`!)
+//! - Right `Control Room` Desk (`256 px`, collapsible): Program Master + L/R/GR + EBU R128 Loudness + Monitor + Interlocks + Show Memory
+//! - Bottom Telemetry Footer (`24 px`): Active Paths, Callback Latency, Integrity Counters, Tallies & Hotkey Legend.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -13,7 +13,10 @@
 pub mod engine;
 
 mod state;
+mod theme;
 mod ui_home;
+mod ui_meters;
+mod ui_shows;
 mod ui_stages;
 mod updater;
 mod widgets;
@@ -25,11 +28,14 @@ use engine::calibrate::{run_live_room_sweep, RoomCalibrationResult};
 use engine::io::enumerate_devices;
 use engine::params::{CallbackStats, EngineConfig, EngineDeviceInfo, EngineStatus};
 use engine::{FastMeters, NativeEngine};
-use state::{ConsoleState, ConsoleTab};
+use state::{ConsoleState, ConsoleTab, RecallScope};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use theme::*;
 use ui_home::{render_overview_dashboard, OverviewHistory};
+use ui_meters::render_meters_dashboard;
+use ui_shows::render_shows_dashboard;
 use ui_stages::{
     render_workspace_crossover, render_workspace_dsp, render_workspace_inputs,
     render_workspace_output_eq, render_workspace_outputs, render_workspace_routing,
@@ -239,7 +245,7 @@ struct HkmNativeConsoleApp {
 
 impl HkmNativeConsoleApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_studio_theme(&cc.egui_ctx);
+        apply_calrec_theme(&cc.egui_ctx);
         let engine = NativeEngine::new();
         let ctrl = AudioControlWorker::spawn(engine.clone());
         let updater = AutoUpdater::new();
@@ -487,6 +493,7 @@ impl HkmNativeConsoleApp {
                 if matches!(
                     self.tab,
                     ConsoleTab::Overview
+                        | ConsoleTab::Meters
                         | ConsoleTab::Dsp
                         | ConsoleTab::OutputEq
                         | ConsoleTab::Crossover
@@ -510,8 +517,10 @@ impl HkmNativeConsoleApp {
                     dsp_ms,
                     self.meters.post_rms_db,
                     self.ram_mb,
-                    self.meters.post_peak_db,
-                    (self.meters.post_peak_db - 0.3).max(-60.0),
+                    self.meters.post_l_peak_db,
+                    self.meters.post_r_peak_db,
+                    self.meters.master_gr_db + self.meters.limiter_gr_db,
+                    self.telemetry.short_term_lufs,
                 );
             }
         } else {
@@ -531,13 +540,14 @@ impl HkmNativeConsoleApp {
 
     fn render_control_room_sidebar(&mut self, ui: &mut egui::Ui) {
         let locked = self.sel.locked;
-        let inner_w = ui.available_width().max(200.0);
+        let inner_w = ui.available_width().max(216.0);
 
         // Header: Control Room + hide button
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Control Room")
-                    .size(13.0)
+                RichText::new("CONTROL ROOM DESK")
+                    .monospace()
+                    .size(10.5)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
@@ -550,292 +560,203 @@ impl HkmNativeConsoleApp {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
-        // Card 1: MASTER OUTPUT
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w - 20.0);
-                ui.horizontal(|ui| {
+        // Card 1: PROGRAM MASTER (146 px)
+        calrec_panel(ui, inner_w, 146.0, Some(CALREC_CRIMSON), |ui| {
+            let cw = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("PROGRAM MASTER").monospace().size(9.0).strong().color(CALREC_CRIMSON));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("MASTER OUTPUT")
+                        RichText::new(format!("{:+.1} dB", self.state.master_output_gain_db))
                             .monospace()
                             .size(9.5)
                             .strong()
-                            .color(TEXT_MUTED),
+                            .color(TEXT_PRIMARY),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let pct = (((self.state.master_output_gain_db + 48.0) / 54.0).clamp(0.0, 1.0) * 100.0).round();
-                        ui.label(
-                            RichText::new(format!("{pct:.0}%"))
-                                .monospace()
-                                .size(11.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                    });
                 });
-                ui.add_space(4.0);
-                if violet_slider_bar(
-                    ui,
-                    &mut self.state.master_output_gain_db,
-                    -48.0,
-                    6.0,
-                    inner_w - 24.0,
-                    locked,
-                ) {
+            });
+            ui.add_space(3.0);
+            if calrec_horizontal_fader(ui, &mut self.state.master_output_gain_db, -48.0, 6.0, 0.0, cw, CALREC_BLUE, locked) {
+                self.config_dirty = true;
+            }
+            ui.add_space(4.0);
+
+            // CUT | DIM | MONO | EMRG
+            let bw = ((cw - 12.0) / 4.0).max(40.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if calrec_tactile_button_sized(ui, "CUT", self.state.monitor_muted, CALREC_CRIMSON, locked, Vec2::new(bw, 21.0)).clicked() {
+                    self.state.monitor_muted = !self.state.monitor_muted;
                     self.config_dirty = true;
                 }
-                ui.add_space(6.0);
-                // Mute | Dim | Mono buttons
-                let btn_w = ((inner_w - 34.0) / 3.0).max(54.0);
+                if calrec_tactile_button_sized(ui, "DIM", self.state.dim_active, CALREC_AMBER, locked, Vec2::new(bw, 21.0)).clicked() {
+                    self.state.dim_active = !self.state.dim_active;
+                    self.config_dirty = true;
+                }
+                if calrec_tactile_button_sized(ui, "MONO", self.state.mono_sum, CALREC_BLUE, locked, Vec2::new(bw, 21.0)).clicked() {
+                    self.state.mono_sum = !self.state.mono_sum;
+                    self.config_dirty = true;
+                }
+                if calrec_tactile_button_sized(ui, "EMRG", self.state.emergency_mute, CALREC_CRIMSON, false, Vec2::new(bw, 21.0)).clicked() {
+                    self.state.emergency_mute = !self.state.emergency_mute;
+                    self.config_dirty = true;
+                }
+            });
+            ui.add_space(5.0);
+
+            let l_rms = if self.running { self.meters.post_l_rms_db } else { -60.0 };
+            let r_rms = if self.running { self.meters.post_r_rms_db } else { -60.0 };
+            let l_pk = if self.running { self.meters.post_l_peak_db } else { -60.0 };
+            let r_pk = if self.running { self.meters.post_r_peak_db } else { -60.0 };
+            for (lbl, rms, pk) in [("L", l_rms, l_pk), ("R", r_rms, r_pk)] {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    for (lbl, act, col, kind) in [
-                        ("Mute", self.state.monitor_muted, ACCENT_ROSE, 0u8),
-                        ("Dim", self.state.dim_active, ACCENT_AMBER, 1u8),
-                        ("Mono", self.state.mono_sum, ACCENT_CYAN, 2u8),
-                    ] {
-                        let fill = if act {
-                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 72)
-                        } else {
-                            BG_PANEL_DARK
-                        };
-                        let stroke = if act {
-                            Stroke::new(1.1_f32, col)
-                        } else {
-                            Stroke::new(1.0_f32, BORDER_SUBTLE)
-                        };
-                        if ui
-                            .add_enabled(
-                                !locked,
-                                egui::Button::new(
-                                    RichText::new(lbl)
-                                        .size(10.0)
-                                        .strong()
-                                        .color(if act { Color32::WHITE } else { TEXT_MUTED }),
-                                )
-                                .min_size(Vec2::new(btn_w, 24.0))
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
+                    ui.label(RichText::new(lbl).monospace().size(8.5).color(TEXT_MUTED));
+                    calrec_horizontal_led_meter(ui, rms, pk, cw - 62.0, 5.5, 16);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let s = if !self.running || rms <= -59.5 { "-inf".into() } else { format!("{rms:.1}") };
+                        ui.label(RichText::new(s).monospace().size(8.5).color(TEXT_SECONDARY));
+                    });
+                });
+                ui.add_space(2.0);
+            }
+            let lim_gr = if self.running { self.meters.limiter_gr_db } else { 0.0 };
+            calrec_gr_bar(ui, "LIM GR", lim_gr, cw);
+        });
+
+        ui.add_space(5.0);
+
+        // Card 2: EBU R128 LOUDNESS (74 px)
+        calrec_panel(ui, inner_w, 74.0, Some(CALREC_YELLOW), |ui| {
+            let cw = ui.available_width();
+            let hw = ((cw - 6.0) * 0.5).max(80.0);
+            let fmt_lu = |v: f32| if self.running && v > -70.0 { format!("{v:.1}") } else { "-inf".into() };
+            let tp = if self.running && self.telemetry.true_peak_dbtp > -80.0 {
+                format!("{:.1} dBTP", self.telemetry.true_peak_dbtp)
+            } else {
+                "-inf".into()
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("EBU R128").monospace().size(8.5).strong().color(CALREC_YELLOW));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("TP {tp}")).monospace().size(8.5).color(CALREC_TEAL));
+                });
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                calrec_metric_well(ui, "MOM (M)", &fmt_lu(self.telemetry.momentary_lufs), "LU", TEXT_PRIMARY, hw, 34.0);
+                calrec_metric_well(ui, "SHORT (S)", &fmt_lu(self.telemetry.short_term_lufs), "LU", CALREC_YELLOW, hw, 34.0);
+            });
+        });
+
+        ui.add_space(5.0);
+
+        // Card 3: CONTROL ROOM MONITOR & TRIM (72 px)
+        calrec_panel(ui, inner_w, 72.0, Some(CALREC_TEAL), |ui| {
+            let cw = ui.available_width();
+            ui.label(RichText::new("MONITOR & INPUT TRIM").monospace().size(8.5).strong().color(CALREC_TEAL));
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("MON").monospace().size(8.5).color(TEXT_MUTED));
+                if calrec_horizontal_fader(ui, &mut self.state.monitor_gain_db, -48.0, 6.0, 0.0, cw - 78.0, CALREC_TEAL, locked) {
+                    self.config_dirty = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:+.0}dB", self.state.monitor_gain_db)).monospace().size(8.5).color(TEXT_PRIMARY));
+                });
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("TRM").monospace().size(8.5).color(TEXT_MUTED));
+                if calrec_horizontal_fader(ui, &mut self.state.input_trim_db, -24.0, 24.0, 0.0, cw - 78.0, CALREC_BLUE_BRIGHT, locked) {
+                    self.config_dirty = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:+.0}dB", self.state.input_trim_db)).monospace().size(8.5).color(TEXT_PRIMARY));
+                });
+            });
+        });
+
+        ui.add_space(5.0);
+
+        // Card 4: SYSTEM INTERLOCKS (116 px)
+        calrec_panel(ui, inner_w, 116.0, Some(CALREC_BLUE), |ui| {
+            ui.label(RichText::new("SYSTEM INTERLOCKS").monospace().size(8.5).strong().color(CALREC_BLUE_BRIGHT));
+            ui.add_space(4.0);
+
+            let mut dsp_on = !self.state.dsp_bypassed;
+            for (lbl, checked, col, kind) in [
+                ("DSP Engine (64-bit)", dsp_on, CALREC_BLUE, 0u8),
+                ("Zero-Latency (0.0ms)", self.state.zero_latency_mode, CALREC_EMERALD, 1u8),
+                ("Source Isolation", self.state.isolation_enabled, CALREC_TEAL, 2u8),
+                ("True-Peak Limiter", self.state.limiter_enabled, CALREC_CRIMSON, 3u8),
+            ] {
+                let mut val = checked;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(lbl).size(9.5).color(TEXT_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if calrec_led_switch(ui, &mut val, col, locked) {
                             match kind {
-                                0 => self.state.monitor_muted = !self.state.monitor_muted,
-                                1 => self.state.dim_active = !self.state.dim_active,
-                                _ => self.state.mono_sum = !self.state.mono_sum,
+                                0 => {
+                                    dsp_on = val;
+                                    self.state.dsp_bypassed = !dsp_on;
+                                }
+                                1 => self.state.zero_latency_mode = val,
+                                2 => self.state.isolation_enabled = val,
+                                _ => self.state.limiter_enabled = val,
                             }
                             self.config_dirty = true;
                         }
-                    }
-                });
-                ui.add_space(7.0);
-                let l_db = if self.running { self.meters.post_rms_db } else { -60.0 };
-                let r_db = if self.running { (self.meters.post_rms_db - 0.5).max(-60.0) } else { -60.0 };
-                for (ch_lbl, db) in [("L", l_db), ("R", r_db)] {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(ch_lbl).monospace().size(9.5).color(TEXT_MUTED));
-                        horizontal_led_meter(ui, db, inner_w - 86.0, 6.0, 14);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let s = if !self.running || db <= -59.5 {
-                                "-inf".to_string()
-                            } else {
-                                format!("{db:.1}")
-                            };
-                            ui.label(RichText::new(s).monospace().size(9.0).color(TEXT_MUTED));
-                        });
-                    });
-                    ui.add_space(2.0);
-                }
-            });
-
-        ui.add_space(8.0);
-
-        // Card 2: MONITOR MIX
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w - 20.0);
-                ui.label(
-                    RichText::new("MONITOR MIX")
-                        .monospace()
-                        .size(9.5)
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Mon").size(10.0).color(TEXT_MUTED));
-                    if violet_slider_bar(ui, &mut self.state.monitor_gain_db, -48.0, 6.0, inner_w - 96.0, locked) {
-                        self.config_dirty = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{:+.0}dB", self.state.monitor_gain_db)).monospace().size(9.5).color(TEXT_PRIMARY));
                     });
                 });
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Trim").size(10.0).color(TEXT_MUTED));
-                    if violet_slider_bar(ui, &mut self.state.input_trim_db, -24.0, 24.0, inner_w - 96.0, locked) {
-                        self.config_dirty = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{:+.0}dB", self.state.input_trim_db)).monospace().size(9.5).color(TEXT_PRIMARY));
-                    });
-                });
-            });
+                ui.add_space(2.0);
+            }
+        });
 
-        ui.add_space(8.0);
+        ui.add_space(5.0);
 
-        // Card 3: QUICK CONTROLS (exact Aurora Electric Violet sliding toggles!)
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w - 20.0);
-                ui.label(
-                    RichText::new("QUICK CONTROLS")
-                        .monospace()
-                        .size(9.5)
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(6.0);
-
-                // 1) DSP Engine
-                let mut dsp_on = !self.state.dsp_bypassed;
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("DSP Engine").size(10.5).strong().color(TEXT_PRIMARY));
-                        ui.label(RichText::new("64-bit SVF processing").size(9.0).color(TEXT_MUTED));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill_toggle_switch(ui, &mut dsp_on, locked) {
-                            self.state.dsp_bypassed = !dsp_on;
-                            self.config_dirty = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-
-                // 2) Zero-Latency Mode
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Zero-Latency").size(10.5).strong().color(TEXT_PRIMARY));
-                        ui.label(
-                            RichText::new(if self.state.zero_latency_mode {
-                                "0.0 ms inbuilt DSP"
-                            } else {
-                                "5.0 ms lookahead"
-                            })
-                            .size(9.0)
-                            .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill_toggle_switch(ui, &mut self.state.zero_latency_mode, locked) {
-                            self.config_dirty = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-
-                // 3) Source Isolation
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Source Isolation").size(10.5).strong().color(TEXT_PRIMARY));
-                        ui.label(RichText::new("Mute raw desktop audio").size(9.0).color(TEXT_MUTED));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill_toggle_switch(ui, &mut self.state.isolation_enabled, locked) {
-                            self.config_dirty = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-
-                // 4) Master Limiter
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Master Limiter").size(10.5).strong().color(TEXT_PRIMARY));
-                        ui.label(
-                            RichText::new(format!("Ceiling {:.1} dBFS", self.state.limiter_ceiling_db))
-                                .size(9.0)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill_toggle_switch(ui, &mut self.state.limiter_enabled, locked) {
-                            self.config_dirty = true;
-                        }
-                    });
-                });
-            });
-
-        ui.add_space(8.0);
-
-        // Card 4: AUDIO ENGINE footer
-        egui::Frame::new()
-            .fill(BG_PANEL)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w - 20.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("AUDIO ENGINE")
-                            .monospace()
-                            .size(9.5)
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(if self.running { "● LIVE" } else { "○ IDLE" })
-                                .monospace()
-                                .size(9.0)
-                                .strong()
-                                .color(if self.running { ACCENT_EMERALD } else { TEXT_MUTED }),
-                        );
-                    });
-                });
-                ui.add_space(3.0);
+        // Card 5: SHOW MEMORY & ENGINE (68 px)
+        calrec_panel(ui, inner_w, 68.0, Some(CALREC_EMERALD), |ui| {
+            let cw = ui.available_width();
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} · {} kHz · {:.1} MB RAM",
+                        "{} · {}k · {:.0}MB",
                         self.render_mode.to_uppercase(),
                         self.sample_rate / 1000,
                         self.ram_mb
                     ))
                     .monospace()
-                    .size(9.0)
-                    .color(ACCENT_CYAN),
+                    .size(8.5)
+                    .color(CALREC_TEAL),
                 );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if console_button(ui, "Save", false, ACCENT_CYAN, false).clicked() {
-                        match self.state.save_to_disk() {
-                            Ok(()) => self.set_toast("Session saved"),
-                            Err(e) => self.last_error = Some(format!("Save failed: {e}")),
-                        }
-                    }
-                    if console_button(ui, "Recall", false, ACCENT_VIOLET_BRIGHT, locked).clicked() {
-                        self.recall_session_live_safe();
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(if self.running { "● LIVE" } else { "○ IDLE" })
+                            .monospace()
+                            .size(8.5)
+                            .strong()
+                            .color(if self.running { CALREC_EMERALD } else { TEXT_MUTED }),
+                    );
                 });
             });
+            ui.add_space(5.0);
+            let bw = ((cw - 6.0) * 0.5).max(60.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if calrec_tactile_button_sized(ui, "STORE", false, CALREC_EMERALD, false, Vec2::new(bw, 22.0)).clicked() {
+                    match self.state.save_to_disk() {
+                        Ok(()) => self.set_toast("Session stored to disk"),
+                        Err(e) => self.last_error = Some(format!("Save failed: {e}")),
+                    }
+                }
+                if calrec_tactile_button_sized(ui, "RECALL", false, CALREC_BLUE, locked, Vec2::new(bw, 22.0)).clicked() {
+                    self.recall_session_live_safe();
+                }
+            });
+        });
     }
 }
 
@@ -889,35 +810,33 @@ impl eframe::App for HkmNativeConsoleApp {
         }
 
         // -------------------------------------------------------------------
-        // 1. TOP STUDIO OS BAR (`44 px` — Menu + Logo + Session + Power + Controls)
+        // 1. TOP BROADCAST STATUS BAR (`46 px`)
         // -------------------------------------------------------------------
         let mut menu_exit = false;
-        egui::TopBottomPanel::top("hkm_studio_topbar")
-            .exact_height(44.0)
+        egui::TopBottomPanel::top("hkm_calrec_topbar")
+            .exact_height(46.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_HEADER)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .fill(BG_BEZEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 7.0;
 
-                    // Brand Glow Logo + Name
-                    paint_brand_waveform(ui);
+                    calrec_brand_badge(ui);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new("HKM AUDIO").size(12.0).strong().color(TEXT_PRIMARY));
-                        ui.label(RichText::new("STUDIO OS").monospace().size(8.5).color(ACCENT_VIOLET_BRIGHT));
+                        ui.label(RichText::new("HKM AUDIO").monospace().size(11.5).strong().color(TEXT_PRIMARY));
+                        ui.label(RichText::new("CALREC BROADCAST").monospace().size(8.0).color(CALREC_BLUE_BRIGHT));
                     });
                     ui.separator();
 
-                    // Compact native menu bar inline in top bar (saves 26 px vertical space!)
-                    ui.menu_button(RichText::new("File").size(11.0).color(TEXT_MUTED), |ui| {
+                    ui.menu_button(RichText::new("File").size(10.5).color(TEXT_SECONDARY), |ui| {
                         if ui.button("Save Session").clicked() {
                             match self.state.save_to_disk() {
-                                Ok(()) => self.set_toast("Session saved"),
+                                Ok(()) => self.set_toast("Session stored to disk"),
                                 Err(e) => self.last_error = Some(format!("Save failed: {e}")),
                             }
                             ui.close_menu();
@@ -938,8 +857,8 @@ impl eframe::App for HkmNativeConsoleApp {
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button(RichText::new("Audio").size(11.0).color(TEXT_MUTED), |ui| {
-                        if ui.button(if self.running { "Stop Audio Engine" } else { "Turn On Audio Engine" }).clicked() {
+                    ui.menu_button(RichText::new("Audio").size(10.5).color(TEXT_SECONDARY), |ui| {
+                        if ui.button(if self.running { "Stop Audio Engine" } else { "Engage Audio Engine" }).clicked() {
                             self.toggle_engine();
                             ui.close_menu();
                         }
@@ -958,7 +877,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button(RichText::new("View").size(11.0).color(TEXT_MUTED), |ui| {
+                    ui.menu_button(RichText::new("View").size(10.5).color(TEXT_SECONDARY), |ui| {
                         for tab in ConsoleTab::ALL {
                             if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
                                 self.tab = tab;
@@ -966,19 +885,28 @@ impl eframe::App for HkmNativeConsoleApp {
                             }
                         }
                         ui.separator();
-                        ui.checkbox(&mut self.show_control_room, "Show Control Room Sidebar");
+                        ui.checkbox(&mut self.show_control_room, "Show Control Room Desk");
                     });
-                    ui.menu_button(RichText::new("Tools").size(11.0).color(TEXT_MUTED), |ui| {
+                    ui.menu_button(RichText::new("Tools").size(10.5).color(TEXT_SECONDARY), |ui| {
+                        if ui.button("Broadcast Meter Bridge & Loudness").clicked() {
+                            self.tab = ConsoleTab::Meters;
+                            ui.close_menu();
+                        }
+                        if ui.button("Show & Snapshot Memories").clicked() {
+                            self.tab = ConsoleTab::Shows;
+                            ui.close_menu();
+                        }
                         if ui.button("Room Auto-Calibration (ATM / TuneEQ / FIR)").clicked() {
                             self.tab = ConsoleTab::Routing;
                             self.sel.routing_subtab = 2;
                             ui.close_menu();
                         }
-                        if ui.button("N x M Routing Matrix").clicked() {
+                        if ui.button("N x M Routing Matrix & Mix-Minus").clicked() {
                             self.tab = ConsoleTab::Routing;
                             self.sel.routing_subtab = 1;
                             ui.close_menu();
                         }
+                        ui.separator();
                         if ui.button("Check for Updates...").clicked() {
                             self.updater.check_async();
                             self.show_update_modal = true;
@@ -992,78 +920,144 @@ impl eframe::App for HkmNativeConsoleApp {
 
                     ui.separator();
 
-                    // Session Source Selector Pill
+                    // Source Mode Selector
                     let mode_label = match self.state.source_mode.as_str() {
-                        "live-mic" => "Main PA · Live Mic",
-                        "pink-noise" => "Main PA · Pink Test",
-                        _ => "Main PA · Desktop Audio",
+                        "live-mic" => "PA · Live Mic",
+                        "pink-noise" => "PA · Pink Test",
+                        _ => "PA · Desktop",
                     };
                     egui::ComboBox::from_id_salt("topbar_source_mode")
-                        .selected_text(RichText::new(mode_label).size(10.5).color(TEXT_PRIMARY))
-                        .width(154.0)
+                        .selected_text(RichText::new(mode_label).monospace().size(9.5).color(TEXT_PRIMARY))
+                        .width(114.0)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(self.state.source_mode == "desktop-audio", "Main PA · Desktop Audio").clicked() {
+                            if ui.selectable_label(self.state.source_mode == "desktop-audio", "PA · Desktop Audio").clicked() {
                                 self.switch_source_mode("desktop-audio");
                             }
-                            if ui.selectable_label(self.state.source_mode == "live-mic", "Main PA · Live Mic / Board").clicked() {
+                            if ui.selectable_label(self.state.source_mode == "live-mic", "PA · Live Mic / Board").clicked() {
                                 self.switch_source_mode("live-mic");
                             }
-                            if ui.selectable_label(self.state.source_mode == "pink-noise", "Main PA · Pink Noise Test").clicked() {
+                            if ui.selectable_label(self.state.source_mode == "pink-noise", "PA · Pink Noise Test").clicked() {
                                 self.switch_source_mode("pink-noise");
                             }
                         });
 
-                    // Right Controls (strict fixed-width controls, ZERO overlap!)
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                    // Active Show / Quick Memory Stepper
+                    let mem_count = self.state.memories.len();
+                    if mem_count > 0 {
+                        if calrec_tactile_button(ui, "<", false, CALREC_BLUE, self.sel.locked).clicked() {
+                            let cur = self.state.active_memory_idx.unwrap_or(0);
+                            let prev = if cur == 0 { mem_count - 1 } else { cur - 1 };
+                            let mem = self.state.memories[prev].clone();
+                            self.state.recall_memory(&mem, &RecallScope::default());
+                            self.state.active_memory_idx = Some(prev);
+                            self.config_dirty = true;
+                            self.set_toast(format!("Recalled M{:02}: {}", prev + 1, mem.name));
+                        }
+                        let cue_lbl = self
+                            .state
+                            .active_memory_idx
+                            .and_then(|i| self.state.memories.get(i).map(|m| format!("M{:02} {}", i + 1, m.name)))
+                            .unwrap_or_else(|| "LIVE".into());
+                        if calrec_tactile_button(ui, &cue_lbl, false, CALREC_TEAL, false).clicked() {
+                            self.tab = ConsoleTab::Shows;
+                        }
+                        if calrec_tactile_button(ui, ">", false, CALREC_BLUE, self.sel.locked).clicked() {
+                            let next = self
+                                .state
+                                .active_memory_idx
+                                .map(|i| (i + 1) % mem_count)
+                                .unwrap_or(0);
+                            let mem = self.state.memories[next].clone();
+                            self.state.recall_memory(&mem, &RecallScope::default());
+                            self.state.active_memory_idx = Some(next);
+                            self.config_dirty = true;
+                            self.set_toast(format!("Recalled M{:02}: {}", next + 1, mem.name));
+                        }
+                    }
 
-                        if console_button(ui, "Panel", self.show_control_room, ACCENT_VIOLET_BRIGHT, false).clicked() {
+                    // Right Controls & Global Broadcast Tallies
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        if calrec_tactile_button(ui, "CTRL", self.show_control_room, CALREC_BLUE, false).clicked() {
                             self.show_control_room = !self.show_control_room;
                         }
 
                         // Auto-Update Pill
                         let upd_status = self.updater.status();
                         let (upd_lbl, upd_act, upd_col) = match &upd_status {
-                            UpdateStatus::Checking => ("Scan...".to_string(), false, ACCENT_CYAN),
-                            UpdateStatus::Available(info) => (format!("UP v{}", info.version), true, ACCENT_VIOLET_BRIGHT),
-                            UpdateStatus::Downloading { progress, .. } => (format!("DL {:.0}%", progress * 100.0), true, ACCENT_AMBER),
-                            UpdateStatus::ReadyToInstall { version, .. } => (format!("Install v{version}"), true, ACCENT_EMERALD),
-                            UpdateStatus::UpToDate => (format!("v{CURRENT_VERSION}"), false, ACCENT_EMERALD),
+                            UpdateStatus::Checking => ("SCAN".to_string(), false, CALREC_TEAL),
+                            UpdateStatus::Available(info) => (format!("UP v{}", info.version), true, CALREC_BLUE_BRIGHT),
+                            UpdateStatus::Downloading { progress, .. } => (format!("DL {:.0}%", progress * 100.0), true, CALREC_AMBER),
+                            UpdateStatus::ReadyToInstall { version, .. } => (format!("INST v{version}"), true, CALREC_EMERALD),
+                            UpdateStatus::UpToDate => (format!("v{CURRENT_VERSION}"), false, CALREC_EMERALD),
                             _ => (format!("v{CURRENT_VERSION}"), false, TEXT_MUTED),
                         };
-                        if console_button(ui, &upd_lbl, upd_act, upd_col, false).clicked() {
+                        if calrec_tactile_button(ui, &upd_lbl, upd_act, upd_col, false).clicked() {
                             if !matches!(upd_status, UpdateStatus::Available(_) | UpdateStatus::Downloading { .. } | UpdateStatus::ReadyToInstall { .. }) {
                                 self.updater.check_async();
                             }
                             self.show_update_modal = true;
                         }
 
-                        // Primary Engine Power CTA
+                        // Primary ON AIR / ENGAGE CTA
                         let (pwr_lbl, pwr_col) = if self.running {
-                            ("STOP AUDIO", ACCENT_ROSE)
+                            ("ON AIR · STOP", CALREC_CRIMSON)
                         } else {
-                            ("TURN ON AUDIO", ACCENT_EMERALD)
+                            ("ENGAGE AUDIO", CALREC_EMERALD)
                         };
-                        if console_button(ui, pwr_lbl, true, pwr_col, false).clicked() {
+                        if calrec_tactile_button(ui, pwr_lbl, true, pwr_col, false).clicked() {
                             self.toggle_engine();
                         }
 
-                        // Compact Toast or Live Clock indicator
-                        if let Some((toast, _)) = &self.status_toast {
-                            ui.label(RichText::new(format!("● {toast}")).monospace().size(9.5).color(ACCENT_EMERALD));
-                        } else {
-                            let lat_txt = if self.state.zero_latency_mode { "0.0 ms DSP" } else { "5.0 ms LA" };
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} {}kHz · {lat_txt}",
-                                    if self.running { "● LIVE" } else { "○ STANDBY" },
-                                    self.sample_rate / 1000
-                                ))
-                                .monospace()
-                                .size(9.5)
-                                .color(if self.running { ACCENT_EMERALD } else { TEXT_MUTED }),
-                            );
+                        // Global Talkback Dim & Alignment Tone Tallies
+                        if calrec_tactile_button(ui, "TB", self.state.talkback_active, CALREC_AMBER, self.sel.locked).clicked() {
+                            self.state.talkback_active = !self.state.talkback_active;
+                            self.config_dirty = true;
                         }
+                        if calrec_tactile_button(ui, "TONE", self.state.test_tone_enabled, CALREC_AMBER, self.sel.locked).clicked() {
+                            self.state.test_tone_enabled = !self.state.test_tone_enabled;
+                            self.config_dirty = true;
+                        }
+                        if self.state.channels.iter().any(|c| c.solo)
+                            && calrec_tactile_button(ui, "PFL CLR", true, CALREC_AMBER, self.sel.locked).clicked()
+                        {
+                            for c in &mut self.state.channels {
+                                c.solo = false;
+                            }
+                            self.config_dirty = true;
+                        }
+
+                        // Recessed OLED Telemetry Strip (or active Toast)
+                        egui::Frame::new()
+                            .fill(BG_OLED_WELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                if let Some((toast, _)) = &self.status_toast {
+                                    ui.label(RichText::new(format!("● {toast}")).monospace().size(9.0).color(CALREC_EMERALD));
+                                } else {
+                                    let lat = if self.state.zero_latency_mode { "0.0ms" } else { "5.0ms" };
+                                    let lufs = if self.running && self.telemetry.short_term_lufs > -85.0 {
+                                        format!("{:.1}LU", self.telemetry.short_term_lufs)
+                                    } else {
+                                        "--LU".into()
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}k {} {}",
+                                            if self.running { "● LOCK" } else { "○ STBY" },
+                                            self.sample_rate / 1000,
+                                            lat,
+                                            lufs
+                                        ))
+                                        .monospace()
+                                        .size(9.0)
+                                        .color(if self.running { CALREC_TEAL } else { TEXT_MUTED }),
+                                    );
+                                }
+                            });
                     });
                 });
             });
@@ -1075,20 +1069,90 @@ impl eframe::App for HkmNativeConsoleApp {
         }
 
         // -------------------------------------------------------------------
-        // 2. LEFT ICON NAVIGATION RAIL (`70 px` fixed — exact Aurora Studio OS!)
+        // 2. BOTTOM BROADCAST TELEMETRY FOOTER (`24 px`)
+        // -------------------------------------------------------------------
+        egui::TopBottomPanel::bottom("hkm_calrec_footer")
+            .exact_height(24.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_BEZEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(10, 3)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let active_in = self.state.channels.iter().filter(|c| !c.mute).count();
+                    let routed_out = self
+                        .state
+                        .zones
+                        .iter()
+                        .filter(|z| z.routed_enabled || z.hardware_output_id == self.state.output_endpoint_id)
+                        .count();
+                    ui.label(
+                        RichText::new(format!(
+                            "PATHS: {active_in}/{} IN · {routed_out}/{} SPK",
+                            self.state.channels.len(),
+                            self.state.zones.len()
+                        ))
+                        .monospace()
+                        .size(8.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "CB: {}/{}/{} us",
+                            self.diag.avg_exec_us, self.diag.p99_exec_us, self.diag.max_exec_us
+                        ))
+                        .monospace()
+                        .size(8.5)
+                        .color(CALREC_TEAL),
+                    );
+                    let healthy = self.diag.deadline_misses == 0 && self.diag.clip_samples == 0;
+                    ui.label(
+                        RichText::new(format!(
+                            "{} DROPS · {} CLIPS",
+                            self.diag.deadline_misses, self.diag.clip_samples
+                        ))
+                        .monospace()
+                        .size(8.5)
+                        .color(if healthy { CALREC_EMERALD } else { CALREC_CRIMSON }),
+                    );
+                    if self.state.emergency_mute {
+                        ui.label(RichText::new("EMRG MUTE").monospace().size(8.5).strong().color(CALREC_CRIMSON));
+                    }
+                    if self.state.talkback_active {
+                        ui.label(RichText::new("TB DIM").monospace().size(8.5).strong().color(CALREC_AMBER));
+                    }
+                    if self.state.test_tone_enabled {
+                        ui.label(RichText::new("TONE ON").monospace().size(8.5).strong().color(CALREC_AMBER));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("SHIFT: FINE  |  DBL-CLICK: UNITY  |  WHEEL: TRIM")
+                                .monospace()
+                                .size(8.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+            });
+
+        // -------------------------------------------------------------------
+        // 3. LEFT CALREC BEZEL NAVIGATION SPINE (`76 px` fixed)
         // -------------------------------------------------------------------
         let mut open_cal_shortcut = false;
-        egui::SidePanel::left("hkm_left_nav_rail")
-            .exact_width(70.0)
+        egui::SidePanel::left("hkm_calrec_nav_spine")
+            .exact_width(76.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_PANEL_DARK)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(5, 6)),
+                    .fill(BG_BEZEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .inner_margin(egui::Margin::symmetric(5, 4)),
             )
             .show(ctx, |ui| {
-                left_nav_rail(ui, &mut self.tab, &mut open_cal_shortcut, &mut self.sel.locked);
+                calrec_nav_spine(ui, &mut self.tab, &mut open_cal_shortcut, &mut self.sel.locked);
             });
         if open_cal_shortcut {
             self.tab = ConsoleTab::Routing;
@@ -1096,17 +1160,17 @@ impl eframe::App for HkmNativeConsoleApp {
         }
 
         // -------------------------------------------------------------------
-        // 3. RIGHT PERSISTENT `CONTROL ROOM` SIDEBAR (`242 px` fixed, collapsible)
+        // 4. RIGHT PERSISTENT `CONTROL ROOM DESK` (`256 px` fixed, collapsible)
         // -------------------------------------------------------------------
         if self.show_control_room {
-            egui::SidePanel::right("hkm_control_room_sidebar")
-                .exact_width(242.0)
+            egui::SidePanel::right("hkm_calrec_control_room")
+                .exact_width(256.0)
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(BG_PANEL_DARK)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .inner_margin(egui::Margin::same(10)),
+                        .fill(BG_BEZEL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                        .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ctx, |ui| {
                     self.render_control_room_sidebar(ui);
@@ -1114,32 +1178,32 @@ impl eframe::App for HkmNativeConsoleApp {
         }
 
         // -------------------------------------------------------------------
-        // 4. CENTER FIXED-VIEWPORT WORKSPACE (ZERO SCROLLING!)
+        // 5. CENTER FIXED-VIEWPORT WORKSPACE (ZERO SCROLLING!)
         // -------------------------------------------------------------------
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(BG_CHASSIS)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin::same(10)),
             )
             .show(ctx, |ui| {
                 if let Some(err) = self.last_error.clone() {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 30))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_ROSE))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .fill(Color32::from_rgba_unmultiplied(230, 57, 70, 28))
+                        .stroke(Stroke::new(1.0_f32, CALREC_CRIMSON))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("AUDIO NOTICE: {err}")).monospace().size(10.0).color(ACCENT_ROSE));
+                                ui.label(RichText::new(format!("AUDIO NOTICE: {err}")).monospace().size(9.5).color(CALREC_CRIMSON));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if console_button(ui, "DISMISS", false, ACCENT_ROSE, false).clicked() {
+                                    if calrec_tactile_button(ui, "DISMISS", false, CALREC_CRIMSON, false).clicked() {
                                         self.last_error = None;
                                     }
                                 });
                             });
                         });
-                    ui.add_space(6.0);
+                    ui.add_space(5.0);
                 }
 
                 let mut rescan = false;
@@ -1184,19 +1248,30 @@ impl eframe::App for HkmNativeConsoleApp {
                         }
                         a.changed || a.reset_unity
                     }
+                    ConsoleTab::Meters => render_meters_dashboard(
+                        ui,
+                        &mut self.state,
+                        &self.meters,
+                        &self.telemetry,
+                        &self.hist,
+                        self.running,
+                    ),
                     ConsoleTab::Inputs => render_workspace_inputs(
                         ui,
                         &mut self.state,
                         &mut self.sel,
                         &self.meters,
                         self.running,
+                        self.sample_rate,
                     ),
                     ConsoleTab::Dsp => render_workspace_dsp(
                         ui,
                         &mut self.state,
                         &mut self.sel,
+                        &self.meters,
                         &self.telemetry,
                         &self.spectrum,
+                        self.running,
                     ),
                     ConsoleTab::OutputEq => render_workspace_output_eq(
                         ui,
@@ -1226,6 +1301,7 @@ impl eframe::App for HkmNativeConsoleApp {
                         &mut self.sel,
                         &mut self.cal,
                         &self.devices,
+                        &self.meters,
                         &self.diag,
                         self.ram_mb,
                         self.running,
@@ -1235,6 +1311,16 @@ impl eframe::App for HkmNativeConsoleApp {
                         &mut save_now,
                         &mut trigger_sweep,
                         &mut navigate_to,
+                        &mut toast_out,
+                    ),
+                    ConsoleTab::Shows => render_shows_dashboard(
+                        ui,
+                        &mut self.state,
+                        self.sel.locked,
+                        &mut self.sel.new_memory_name,
+                        &mut self.sel.recall_scope,
+                        &mut self.sel.undo_memory,
+                        &mut save_now,
                         &mut toast_out,
                     ),
                 };
@@ -1250,7 +1336,7 @@ impl eframe::App for HkmNativeConsoleApp {
                 }
                 if save_now {
                     match self.state.save_to_disk() {
-                        Ok(()) => self.set_toast("Session saved to disk"),
+                        Ok(()) => self.set_toast("Session stored to disk"),
                         Err(e) => self.last_error = Some(format!("Save failed: {e}")),
                     }
                 }
@@ -1278,7 +1364,7 @@ impl eframe::App for HkmNativeConsoleApp {
                         RichText::new(format!("Installed Version: v{CURRENT_VERSION} (Pure Native 64-Bit)"))
                             .monospace()
                             .size(11.0)
-                            .color(ACCENT_CYAN),
+                            .color(CALREC_TEAL),
                     );
                     ui.add_space(6.0);
                     match status {
@@ -1286,9 +1372,9 @@ impl eframe::App for HkmNativeConsoleApp {
                             ui.label(RichText::new("Scanning GitHub Releases for signed updates...").color(TEXT_PRIMARY));
                         }
                         UpdateStatus::UpToDate | UpdateStatus::Idle => {
-                            ui.label(RichText::new("● HKM Audio System is up to date.").strong().color(ACCENT_EMERALD));
+                            ui.label(RichText::new("● HKM Audio System is up to date.").strong().color(CALREC_EMERALD));
                             ui.add_space(8.0);
-                            if console_button(ui, "Scan Again", false, ACCENT_CYAN, false).clicked() {
+                            if calrec_tactile_button(ui, "SCAN AGAIN", false, CALREC_TEAL, false).clicked() {
                                 self.updater.check_async();
                             }
                         }
@@ -1297,7 +1383,7 @@ impl eframe::App for HkmNativeConsoleApp {
                                 RichText::new(format!("New signed release available: v{}", info.version))
                                     .size(13.0)
                                     .strong()
-                                    .color(ACCENT_VIOLET_BRIGHT),
+                                    .color(CALREC_BLUE_BRIGHT),
                             );
                             if let Some(d) = &info.pub_date {
                                 ui.label(RichText::new(format!("Published: {d}")).size(10.0).color(TEXT_MUTED));
@@ -1309,26 +1395,26 @@ impl eframe::App for HkmNativeConsoleApp {
                             }
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                if console_button(ui, "Download & Verify (Ed25519)", true, ACCENT_VIOLET, false).clicked() {
+                                if calrec_tactile_button(ui, "DOWNLOAD & VERIFY (Ed25519)", true, CALREC_BLUE, false).clicked() {
                                     self.updater.download_and_verify_async(info.clone());
                                 }
-                                if console_button(ui, "Later", false, TEXT_MUTED, false).clicked() {
+                                if calrec_tactile_button(ui, "LATER", false, TEXT_MUTED, false).clicked() {
                                     self.show_update_modal = false;
                                 }
                             });
                         }
                         UpdateStatus::Downloading { version, progress } => {
-                            ui.label(RichText::new(format!("Downloading & verifying v{version}...")).color(ACCENT_AMBER));
+                            ui.label(RichText::new(format!("Downloading & verifying v{version}...")).color(CALREC_AMBER));
                             ui.add(egui::ProgressBar::new(progress).show_percentage());
                         }
                         UpdateStatus::ReadyToInstall { version, installer_path } => {
                             ui.label(
                                 RichText::new(format!("OK: v{version} signature verified (Minisign Ed25519)"))
                                     .strong()
-                                    .color(ACCENT_EMERALD),
+                                    .color(CALREC_EMERALD),
                             );
                             ui.add_space(8.0);
-                            if console_button(ui, "Install Update & Restart", true, ACCENT_EMERALD, false).clicked() {
+                            if calrec_tactile_button(ui, "INSTALL UPDATE & RESTART", true, CALREC_EMERALD, false).clicked() {
                                 match AutoUpdater::launch_installer(&installer_path) {
                                     Ok(()) => trigger_exit = true,
                                     Err(e) => self.last_error = Some(e),
@@ -1336,9 +1422,9 @@ impl eframe::App for HkmNativeConsoleApp {
                             }
                         }
                         UpdateStatus::Error(err) => {
-                            ui.label(RichText::new(err).size(10.5).color(ACCENT_ROSE));
+                            ui.label(RichText::new(err).size(10.5).color(CALREC_CRIMSON));
                             ui.add_space(8.0);
-                            if console_button(ui, "Retry Scan", false, ACCENT_CYAN, false).clicked() {
+                            if calrec_tactile_button(ui, "RETRY SCAN", false, CALREC_TEAL, false).clicked() {
                                 self.updater.check_async();
                             }
                         }
@@ -1360,26 +1446,26 @@ impl eframe::App for HkmNativeConsoleApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .fixed_size([410.0, 190.0])
+                .fixed_size([420.0, 195.0])
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new(format!("HKM Audio System v{CURRENT_VERSION} — Studio OS"))
-                            .size(15.0)
+                        RichText::new(format!("HKM Audio System v{CURRENT_VERSION} — Broadcast Console"))
+                            .size(14.5)
                             .strong()
-                            .color(ACCENT_VIOLET_BRIGHT),
+                            .color(CALREC_BLUE_BRIGHT),
                     );
                     ui.label(
-                        RichText::new("Ultra-Lean Pure Native 64-Bit Rust GPU Pro-Audio Console")
+                        RichText::new("Pure Native 64-Bit Rust GPU Pro-Broadcast Audio Console")
                             .monospace()
-                            .size(10.5)
-                            .color(ACCENT_CYAN),
+                            .size(10.0)
+                            .color(CALREC_TEAL),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
                             "• Exact 0.00 ms Out-Of-The-Box DSP Algorithmic Latency\n\
-                             • Discrete Multichannel ASIO/USB + True N x M Routing Matrix\n\
-                             • 6–48 dB/oct Crossover, All-Pass Phase, Linear-Phase FIR & ATM/TuneEQ\n\
+                             • VCA Master Groups, Mix-Minus (N-1), EBU R128 Meter Bridge & Show Memories\n\
+                             • 6-48 dB/oct Crossover, All-Pass Phase, Linear-Phase FIR & ATM/TuneEQ\n\
                              • Cryptographic Ed25519 Signed Auto-Updater (Zero WebView2)",
                         )
                         .size(10.5)
@@ -1443,7 +1529,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("HKM Audio System v2.0 — Studio OS Native 64-Bit Console")
+        .with_title("HKM Audio System v2.0 — Broadcast Master Audio Console")
         .with_inner_size([1360.0, 820.0])
         .with_min_inner_size([1120.0, 680.0]);
     if let Some(icon) = load_app_icon() {

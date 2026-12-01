@@ -1,16 +1,17 @@
-//! `Overview` — Fixed-Viewport Aurora Studio OS Dashboard for HKM Audio System v2.0.
+//! `Overview` — Calrec Assist Broadcast Console Overview & Upstand Meter Bridge.
 //!
-//! Uses `studio_card` / `studio_inner_card` (strict explicit `top_down` layout inside
-//! every horizontal grid row!) so ZERO cards ever stretch or clip, with ZERO scrolling!
+//! Zero `ScrollArea`, strict `calrec_panel` / `calrec_well` layout, 100% real stereo L/R
+//! and per-channel telemetry with live acoustic protection tallies.
 
 use crate::engine::analyzer::SignalTelemetry;
 use crate::engine::params::CallbackStats;
 use crate::engine::FastMeters;
 use crate::state::{ConsoleState, ConsoleTab};
+use crate::theme::*;
 use crate::widgets::*;
-use egui::{Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui, Vec2};
+use egui::{Align, Layout, RichText, Ui, Vec2};
 
-/// Live sparkline & peak-hold state owned by the app and fed into Overview.
+/// Live sparkline, peak-hold, and loudness trend state owned by the console app.
 pub struct OverviewHistory {
     pub dsp_load: [f32; 24],
     pub latency: [f32; 24],
@@ -20,38 +21,45 @@ pub struct OverviewHistory {
     pub spec_peaks_db: [f32; 31],
     pub peak_l_hold_db: f32,
     pub peak_r_hold_db: f32,
+    pub gr_hold_db: f32,
+    pub lufs_history: [f32; 48],
 }
 
 impl Default for OverviewHistory {
     fn default() -> Self {
         OverviewHistory {
-            dsp_load: [0.15; 24],
-            latency: [0.12; 24],
-            signal: [0.10; 24],
-            memory: [0.22; 24],
+            dsp_load: [0.12; 24],
+            latency: [0.10; 24],
+            signal: [0.08; 24],
+            memory: [0.20; 24],
             spec_bars_db: [-72.0; 31],
             spec_peaks_db: [-72.0; 31],
             peak_l_hold_db: -60.0,
             peak_r_hold_db: -60.0,
+            gr_hold_db: 0.0,
+            lufs_history: [-48.0; 48],
         }
     }
 }
 
 impl OverviewHistory {
+    #[allow(clippy::too_many_arguments)]
     pub fn push_telemetry(
         &mut self,
         dsp_pct: f32,
         latency_ms: f32,
         rms_db: f32,
         ram_mb: f32,
-        post_peak_l: f32,
-        post_peak_r: f32,
+        post_l_peak_db: f32,
+        post_r_peak_db: f32,
+        gr_db: f32,
+        short_lufs: f32,
     ) {
         self.dsp_load.rotate_left(1);
         self.dsp_load[23] = (dsp_pct / 50.0).clamp(0.06, 0.95);
 
         self.latency.rotate_left(1);
-        self.latency[23] = (0.12 + latency_ms / 30.0).clamp(0.10, 0.92);
+        self.latency[23] = (0.10 + latency_ms / 30.0).clamp(0.08, 0.92);
 
         self.signal.rotate_left(1);
         self.signal[23] = ((rms_db + 60.0) / 60.0).clamp(0.08, 0.95);
@@ -59,16 +67,30 @@ impl OverviewHistory {
         self.memory.rotate_left(1);
         self.memory[23] = (ram_mb / 256.0).clamp(0.12, 0.88);
 
-        if post_peak_l >= self.peak_l_hold_db {
-            self.peak_l_hold_db = post_peak_l;
+        if post_l_peak_db >= self.peak_l_hold_db {
+            self.peak_l_hold_db = post_l_peak_db;
         } else {
             self.peak_l_hold_db = (self.peak_l_hold_db - 0.55).max(-60.0);
         }
-        if post_peak_r >= self.peak_r_hold_db {
-            self.peak_r_hold_db = post_peak_r;
+        if post_r_peak_db >= self.peak_r_hold_db {
+            self.peak_r_hold_db = post_r_peak_db;
         } else {
             self.peak_r_hold_db = (self.peak_r_hold_db - 0.55).max(-60.0);
         }
+
+        let gr_mag = gr_db.abs();
+        if gr_mag >= self.gr_hold_db {
+            self.gr_hold_db = gr_mag;
+        } else {
+            self.gr_hold_db = (self.gr_hold_db - 0.35).max(0.0);
+        }
+
+        self.lufs_history.rotate_left(1);
+        self.lufs_history[47] = if short_lufs > -70.0 {
+            short_lufs.clamp(-48.0, 0.0)
+        } else {
+            -48.0
+        };
     }
 
     pub fn update_spectrum_bars(&mut self, freqs: &[f32], post_db: &[f32], running: bool) {
@@ -142,71 +164,53 @@ pub fn render_overview_dashboard(
 
     let avail = ui.available_size();
     let total_w = avail.x.max(660.0);
-    let total_h = avail.y.max(480.0);
-    let gap = 10.0_f32;
+    let total_h = avail.y.max(460.0);
+    let gap = 8.0_f32;
 
     // -----------------------------------------------------------------------
-    // 1. HEADER BAR (`38 px`) — Exact Aurora Studio OS "Overview" header
+    // 1. HEADER BAR (`36 px`)
     // -----------------------------------------------------------------------
-    let header_h = 38.0_f32;
+    let header_h = 36.0_f32;
     ui.allocate_ui_with_layout(
         Vec2::new(total_w, header_h),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("Overview")
-                        .size(19.0)
+                    RichText::new("CONSOLE OVERVIEW")
+                        .monospace()
+                        .size(16.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(
                     RichText::new(format!(
-                        "System & session status — {} ({} kHz · {})",
-                        if engine_running {
-                            "live from the 64-bit audio engine"
-                        } else {
-                            "engine in zero-heat standby"
-                        },
+                        "{} · {} kHz · {} · 64-BIT FLOAT DSP",
+                        state.show_name,
                         sample_rate / 1000,
                         render_mode.to_uppercase()
                     ))
-                    .size(10.5)
-                    .color(TEXT_MUTED),
+                    .monospace()
+                    .size(9.5)
+                    .color(TEXT_SECONDARY),
                 );
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                if ui
-                    .add_enabled(
-                        !locked,
-                        egui::Button::new(
-                            RichText::new("Reset Unity")
-                                .size(11.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(ACCENT_VIOLET)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_VIOLET_BRIGHT))
-                        .corner_radius(CornerRadius::same(6)),
-                    )
-                    .clicked()
-                {
+                if calrec_tactile_button(ui, "UNITY RESET", false, CALREC_AMBER, locked).clicked() {
                     act.reset_unity = true;
                 }
-
-                if console_button(ui, "Save", false, ACCENT_CYAN, false).clicked() {
+                if calrec_tactile_button(ui, "STORE", false, CALREC_BLUE, false).clicked() {
                     act.save_now = true;
                 }
-
                 let zl = state.zero_latency_mode;
-                if console_button(
+                if calrec_tactile_button(
                     ui,
-                    if zl { "0.0 ms DSP" } else { "5 ms Lookahead" },
+                    if zl { "0.0ms LIVE" } else { "5ms LA" },
                     zl,
-                    if zl { ACCENT_EMERALD } else { ACCENT_AMBER },
+                    if zl { CALREC_EMERALD } else { CALREC_AMBER },
                     locked,
                 )
                 .clicked()
@@ -221,9 +225,9 @@ pub fn render_overview_dashboard(
     ui.add_space(gap);
 
     // -----------------------------------------------------------------------
-    // 2. ROW 1: 4 EQUAL-WIDTH KPI METRIC CARDS WITH SPARKLINES (`84 px`)
+    // 2. ROW 1: 4 CALREC TELEMETRY KPI TILES (`78 px`)
     // -----------------------------------------------------------------------
-    let kpi_h = 84.0_f32;
+    let kpi_h = 78.0_f32;
     let kpi_w = ((total_w - gap * 3.0) / 4.0).max(140.0);
 
     let active_ch = state.channels.iter().filter(|c| !c.mute).count();
@@ -234,11 +238,7 @@ pub fn render_overview_dashboard(
         .filter(|z| z.routed_enabled || z.hardware_output_id == state.output_endpoint_id)
         .count();
     let total_out = state.zones.len();
-    let dsp_pct = if engine_running {
-        diag.cpu_load_pct
-    } else {
-        0.0
-    };
+    let dsp_pct = if engine_running { diag.cpu_load_pct } else { 0.0 };
     let max_zone_delay = state
         .zones
         .iter()
@@ -251,67 +251,55 @@ pub fn render_overview_dashboard(
         5.0
     }) + state.master_delay_ms
         + max_zone_delay;
-    let dsp_badge = if dsp_ms <= 0.01 {
-        "zero inbuilt"
-    } else {
-        "intentional"
-    };
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        kpi_metric_card(
+        calrec_kpi_tile(
             ui,
-            "Active Inputs",
+            "ACTIVE PATHS",
             &format!("{active_ch}"),
-            &format!("/ {total_ch}"),
-            &format!("{routed_out}/{total_out} spk"),
-            ACCENT_EMERALD,
+            &format!("/{total_ch} IN"),
+            &format!("{routed_out}/{total_out} SPK"),
+            CALREC_TEAL,
             &hist.signal,
-            ACCENT_VIOLET_BRIGHT,
+            CALREC_TEAL,
             kpi_w,
             kpi_h,
         );
-        kpi_metric_card(
+        calrec_kpi_tile(
             ui,
-            "DSP Load",
+            "DSP CORE LOAD",
             &format!("{dsp_pct:.1}"),
             "%",
-            if state.dsp_bypassed { "bypass" } else { "64-bit" },
-            ACCENT_CYAN,
+            if state.dsp_bypassed { "BYPASS" } else { "64-BIT" },
+            if state.dsp_bypassed { CALREC_AMBER } else { CALREC_BLUE_BRIGHT },
             &hist.dsp_load,
-            ACCENT_EMERALD,
+            CALREC_BLUE,
             kpi_w,
             kpi_h,
         );
-        kpi_metric_card(
+        calrec_kpi_tile(
             ui,
-            "DSP Latency",
-            &format!("{dsp_ms:.1}"),
+            "DSP LATENCY",
+            &format!("{dsp_ms:.2}"),
             "ms",
-            dsp_badge,
-            if dsp_ms <= 0.01 { ACCENT_CYAN } else { ACCENT_AMBER },
+            if dsp_ms <= 0.01 { "0.00ms LIVE" } else { "INTENTIONAL" },
+            if dsp_ms <= 0.01 { CALREC_EMERALD } else { CALREC_AMBER },
             &hist.latency,
-            ACCENT_CYAN,
+            if dsp_ms <= 0.01 { CALREC_EMERALD } else { CALREC_AMBER },
             kpi_w,
             kpi_h,
         );
-        kpi_metric_card(
+        let healthy = diag.deadline_misses == 0 && diag.clip_samples == 0;
+        calrec_kpi_tile(
             ui,
-            "Native Memory",
+            "INTEGRITY / RAM",
             &format!("{ram_mb:.0}"),
             "MB",
-            if diag.deadline_misses == 0 && diag.clip_samples == 0 {
-                "0 drops"
-            } else {
-                "check"
-            },
-            if diag.deadline_misses == 0 && diag.clip_samples == 0 {
-                ACCENT_AMBER
-            } else {
-                ACCENT_ROSE
-            },
+            if healthy { "0 DROPS" } else { "FAULT" },
+            if healthy { CALREC_EMERALD } else { CALREC_CRIMSON },
             &hist.memory,
-            ACCENT_AMBER,
+            if healthy { CALREC_EMERALD } else { CALREC_CRIMSON },
             kpi_w,
             kpi_h,
         );
@@ -319,116 +307,109 @@ pub fn render_overview_dashboard(
 
     ui.add_space(gap);
 
-    // Exact proportional split between Row 2 (58%) and Row 3 (42%)
-    let rem_h = (total_h - header_h - kpi_h - gap * 3.0).max(280.0);
-    let mid_h = (rem_h * 0.58).max(185.0);
-    let bot_h = (rem_h - mid_h - gap).max(125.0);
-    let left_w = ((total_w - gap) * 0.63).max(360.0);
+    let rem_h = (total_h - header_h - kpi_h - gap * 3.0).max(260.0);
+    let mid_h = (rem_h * 0.58).max(175.0);
+    let bot_h = (rem_h - mid_h - gap).max(120.0);
+    let left_w = ((total_w - gap) * 0.62).max(360.0);
     let right_w = (total_w - gap - left_w).max(240.0);
 
     // -----------------------------------------------------------------------
-    // 3. ROW 2: SPECTRUM ANALYZER (LEFT 63%) + OUTPUT METERS & LUFS (RIGHT 37%)
+    // 3. ROW 2: SPECTRUM METER BRIDGE (LEFT 62%) + MASTER PROGRAM & LOUDNESS (RIGHT 38%)
     // -----------------------------------------------------------------------
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
 
-        // Left Card: Spectrum Analyzer
-        studio_card(ui, left_w, mid_h, BORDER_SUBTLE, |ui| {
+        calrec_panel(ui, left_w, mid_h, Some(CALREC_BLUE), |ui| {
             let iw = ui.available_width();
             ui.allocate_ui_with_layout(
-                Vec2::new(iw, 30.0),
+                Vec2::new(iw, 22.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Spectrum Analyzer")
-                                .size(13.5)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new("Master bus · post-fader · 1/6 octave")
-                                .size(9.5)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let status_col = if engine_running {
-                            ACCENT_EMERALD
-                        } else {
-                            TEXT_MUTED
-                        };
-                        ui.label(
-                            RichText::new(if engine_running { "● LIVE" } else { "○ IDLE" })
-                                .monospace()
-                                .size(9.5)
-                                .strong()
-                                .color(status_col),
-                        );
-                        ui.label(
-                            RichText::new(if state.clarity.enabled {
-                                "Clarity ON"
-                            } else {
-                                "Flat Bus"
-                            })
+                    ui.label(
+                        RichText::new("SPECTRUM METER BRIDGE · 1/3 OCTAVE POST-DSP")
                             .monospace()
-                            .size(9.5)
-                            .color(ACCENT_CYAN),
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(if engine_running { "● ON AIR" } else { "○ STANDBY" })
+                                .monospace()
+                                .size(9.0)
+                                .strong()
+                                .color(if engine_running { CALREC_CRIMSON } else { TEXT_MUTED }),
                         );
+                        ui.label(
+                            RichText::new(if state.clarity.enabled { "CLARITY ON" } else { "FLAT BUS" })
+                                .monospace()
+                                .size(8.5)
+                                .color(CALREC_TEAL),
+                        );
+                        if telemetry.mud_risk.detected {
+                            ui.label(RichText::new("MUD").monospace().size(8.5).strong().color(CALREC_YELLOW));
+                        }
+                        if telemetry.hum_risk.detected {
+                            ui.label(RichText::new("HUM").monospace().size(8.5).strong().color(CALREC_AMBER));
+                        }
+                        if telemetry.feedback_risk.detected {
+                            ui.label(RichText::new("FBK").monospace().size(8.5).strong().color(CALREC_CRIMSON));
+                        }
                     });
                 },
             );
-
             ui.add_space(4.0);
-            let plot_h = (mid_h - 60.0).max(100.0);
-            bar_spectrum_analyzer(
-                ui,
-                iw,
-                plot_h,
-                &hist.spec_bars_db,
-                &hist.spec_peaks_db,
-            );
+            let plot_h = (mid_h - 48.0).max(100.0);
+            calrec_spectrum_bridge(ui, iw, plot_h, &hist.spec_bars_db, &hist.spec_peaks_db);
         });
 
-        // Right Card: Output Tall L/R Meter + 4 Metric Well Tiles
-        studio_card(ui, right_w, mid_h, BORDER_SUBTLE, |ui| {
+        calrec_panel(ui, right_w, mid_h, Some(CALREC_CRIMSON), |ui| {
             let iw = ui.available_width();
-            ui.label(
-                RichText::new("Output")
-                    .size(13.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new("Master bus · peak hold 1.5 s")
-                    .size(9.5)
-                    .color(TEXT_MUTED),
+            ui.allocate_ui_with_layout(
+                Vec2::new(iw, 20.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("MASTER PROGRAM BUS")
+                            .monospace()
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if calrec_tactile_button(ui, "METERS", false, CALREC_BLUE, false).clicked() {
+                            act.navigate_to = Some(ConsoleTab::Meters);
+                        }
+                    });
+                },
             );
             ui.add_space(4.0);
 
-            let tiles_h = 88.0_f32;
-            let meter_h = (mid_h - 66.0 - tiles_h).max(66.0);
+            let tiles_h = 80.0_f32;
+            let meter_h = (mid_h - 50.0 - tiles_h).max(64.0);
 
-            let post_l = if engine_running { meters.post_rms_db } else { -60.0 };
-            let post_r = if engine_running {
-                (meters.post_rms_db - 0.6).max(-60.0)
-            } else {
-                -60.0
-            };
+            let post_l = if engine_running { meters.post_l_rms_db } else { -60.0 };
+            let post_r = if engine_running { meters.post_r_rms_db } else { -60.0 };
             let pk_l = if engine_running {
-                hist.peak_l_hold_db.max(meters.post_peak_db)
+                hist.peak_l_hold_db.max(meters.post_l_peak_db)
             } else {
                 -60.0
             };
             let pk_r = if engine_running {
-                hist.peak_r_hold_db.max(meters.post_peak_db - 0.4)
+                hist.peak_r_hold_db.max(meters.post_r_peak_db)
             } else {
                 -60.0
             };
-            studio_tall_lr_meter(ui, iw, meter_h, post_l, post_r, pk_l, pk_r);
+            let total_gr = if engine_running {
+                (meters.master_gr_db + meters.limiter_gr_db).abs().max(hist.gr_hold_db)
+            } else {
+                0.0
+            };
+            calrec_broadcast_lr_meter(ui, iw, meter_h, post_l, post_r, pk_l, pk_r, total_gr, true);
 
             ui.add_space(4.0);
-            let tile_w = ((iw - 6.0) * 0.5).max(80.0);
+            let tile_w = ((iw - 6.0) * 0.5).max(76.0);
             let fmt_db = |v: f32| {
                 if !engine_running || v <= -59.5 {
                     "-inf".to_string()
@@ -436,22 +417,27 @@ pub fn render_overview_dashboard(
                     format!("{v:.1}")
                 }
             };
-            let lufs_val = if engine_running && telemetry.short_term_lufs > -85.0 {
+            let lufs_s = if engine_running && telemetry.short_term_lufs > -85.0 {
                 format!("{:.1}", telemetry.short_term_lufs)
+            } else {
+                "-inf".to_string()
+            };
+            let tp_s = if engine_running && telemetry.true_peak_dbtp > -85.0 {
+                format!("{:.1}", telemetry.true_peak_dbtp)
             } else {
                 "-inf".to_string()
             };
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                metric_well_tile(ui, "PEAK L", &fmt_db(pk_l), "dBFS", TEXT_PRIMARY, tile_w, 40.0);
-                metric_well_tile(ui, "PEAK R", &fmt_db(pk_r), "dBFS", TEXT_PRIMARY, tile_w, 40.0);
+                calrec_metric_well(ui, "PEAK L", &fmt_db(pk_l), "dBFS", TEXT_PRIMARY, tile_w, 36.0);
+                calrec_metric_well(ui, "PEAK R", &fmt_db(pk_r), "dBFS", TEXT_PRIMARY, tile_w, 36.0);
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                metric_well_tile(ui, "RMS", &fmt_db(post_l), "dBFS", ACCENT_CYAN, tile_w, 40.0);
-                metric_well_tile(ui, "LOUDNESS", &lufs_val, "LUFS", ACCENT_VIOLET_BRIGHT, tile_w, 40.0);
+                calrec_metric_well(ui, "LUFS-S", &lufs_s, "LU", CALREC_YELLOW, tile_w, 36.0);
+                calrec_metric_well(ui, "TRUE PEAK", &tp_s, "dBTP", CALREC_TEAL, tile_w, 36.0);
             });
         });
     });
@@ -459,51 +445,38 @@ pub fn render_overview_dashboard(
     ui.add_space(gap);
 
     // -----------------------------------------------------------------------
-    // 4. ROW 3: AVAILABLE INPUT STRIPS (LEFT 63%) + ENGINE PERFORMANCE (RIGHT 37%)
+    // 4. ROW 3: ACTIVE INPUT FADER BAY (LEFT 62%) + ENGINE HEALTH (RIGHT 38%)
     // -----------------------------------------------------------------------
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
 
-        // Left Card: Real Available Input Channel Strips
-        studio_card(ui, left_w, bot_h, BORDER_SUBTLE, |ui| {
+        calrec_panel(ui, left_w, bot_h, Some(CALREC_TEAL), |ui| {
             let iw = ui.available_width();
             ui.allocate_ui_with_layout(
-                Vec2::new(iw, 24.0),
+                Vec2::new(iw, 22.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("Available Inputs")
-                            .size(13.0)
+                        RichText::new(format!("ACTIVE INPUT FADER BAY ({active_ch}/{total_ch})"))
+                            .monospace()
+                            .size(10.5)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
-                    ui.label(
-                        RichText::new(format!("{active_ch} of {total_ch} active"))
-                            .size(10.0)
-                            .color(TEXT_MUTED),
-                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if console_button(ui, "Open Inputs ->", false, ACCENT_VIOLET_BRIGHT, false)
-                            .clicked()
-                        {
+                        if calrec_tactile_button(ui, "FADER BANK", false, CALREC_BLUE, false).clicked() {
                             act.navigate_to = Some(ConsoleTab::Inputs);
                         }
                         if state.channels.iter().any(|c| c.solo) {
-                            ui.label(
-                                RichText::new("SOLO")
-                                    .monospace()
-                                    .size(9.5)
-                                    .strong()
-                                    .color(ACCENT_AMBER),
-                            );
+                            ui.label(RichText::new("PFL ACTIVE").monospace().size(9.0).strong().color(CALREC_AMBER));
                         }
                     });
                 },
             );
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             let n_ch = state.channels.len().min(4);
-            let strip_h = (bot_h - 54.0).max(74.0);
+            let strip_h = (bot_h - 48.0).max(70.0);
             if n_ch == 0 {
                 ui.centered_and_justified(|ui| {
                     ui.label(
@@ -513,20 +486,26 @@ pub fn render_overview_dashboard(
                     );
                 });
             } else {
-                let strip_w = ((iw - (n_ch as f32 - 1.0) * 8.0) / n_ch as f32).max(100.0);
+                let strip_w = ((iw - (n_ch as f32 - 1.0) * 7.0) / n_ch as f32).max(100.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 7.0;
                     for (idx, ch) in state.channels.iter_mut().enumerate().take(n_ch) {
-                        let ch_db = if engine_running && !ch.mute {
-                            meters.pre_rms_db
+                        let ch_col = calrec_strip_color(&ch.color_tag);
+                        let ch_rms = if engine_running && !ch.mute {
+                            meters.channel_rms_db.get(idx).copied().unwrap_or(meters.pre_rms_db)
                         } else {
                             -60.0
                         };
-                        studio_inner_card(ui, strip_w, strip_h, Color32::from_rgb(32, 42, 66), |ui| {
+                        let ch_pk = if engine_running && !ch.mute {
+                            meters.channel_peak_db.get(idx).copied().unwrap_or(ch_rms)
+                        } else {
+                            -60.0
+                        };
+                        calrec_well(ui, strip_w, strip_h, BORDER_HAIRLINE, |ui| {
                             let sw = ui.available_width();
                             ui.horizontal(|ui| {
-                                let short = if ch.name.chars().count() > 14 {
-                                    format!("{}..", ch.name.chars().take(12).collect::<String>())
+                                let short = if ch.name.chars().count() > 13 {
+                                    format!("{}..", ch.name.chars().take(11).collect::<String>())
                                 } else {
                                     ch.name.clone()
                                 };
@@ -536,7 +515,7 @@ pub fn render_overview_dashboard(
                                             RichText::new(short)
                                                 .size(10.0)
                                                 .strong()
-                                                .color(TEXT_PRIMARY),
+                                                .color(ch_col),
                                         )
                                         .frame(false),
                                     )
@@ -548,28 +527,29 @@ pub fn render_overview_dashboard(
                                     ui.label(
                                         RichText::new(format!("{:+.0}dB", ch.fader_db))
                                             .monospace()
-                                            .size(9.0)
-                                            .color(ACCENT_CYAN),
+                                            .size(8.5)
+                                            .color(TEXT_PRIMARY),
                                     );
                                 });
                             });
                             ui.add_space(2.0);
-                            horizontal_led_meter(ui, ch_db, sw, 6.0, 14);
-                            ui.add_space(3.0);
-                            if violet_slider_bar(ui, &mut ch.fader_db, -48.0, 12.0, sw, locked) {
+                            calrec_horizontal_led_meter(ui, ch_rms, ch_pk, sw, 5.5, 14);
+                            ui.add_space(2.0);
+                            if calrec_horizontal_fader(ui, &mut ch.fader_db, -48.0, 12.0, 0.0, sw, ch_col, locked) {
                                 act.changed = true;
                             }
-                            ui.add_space(3.0);
+                            ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                if console_button(ui, "M", ch.mute, ACCENT_ROSE, locked).clicked() {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if calrec_tactile_button(ui, "CUT", ch.mute, CALREC_CRIMSON, locked).clicked() {
                                     ch.mute = !ch.mute;
                                     act.changed = true;
                                 }
-                                if console_button(ui, "S", ch.solo, ACCENT_AMBER, locked).clicked() {
+                                if calrec_tactile_button(ui, "PFL", ch.solo, CALREC_AMBER, locked).clicked() {
                                     ch.solo = !ch.solo;
                                     act.changed = true;
                                 }
-                                if console_button(ui, "FX", ch.fx_enabled, ACCENT_CYAN, locked).clicked() {
+                                if calrec_tactile_button(ui, "FX", ch.fx_enabled, CALREC_TEAL, locked).clicked() {
                                     ch.fx_enabled = !ch.fx_enabled;
                                     act.changed = true;
                                 }
@@ -580,71 +560,69 @@ pub fn render_overview_dashboard(
             }
         });
 
-        // Right Card: Engine Performance + Quick Jump Pills
-        studio_card(ui, right_w, bot_h, BORDER_SUBTLE, |ui| {
+        calrec_panel(ui, right_w, bot_h, Some(CALREC_EMERALD), |ui| {
             let iw = ui.available_width();
             ui.allocate_ui_with_layout(
                 Vec2::new(iw, 20.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("Engine Performance")
-                            .size(13.0)
+                        RichText::new("ENGINE HEALTH & ACCESS")
+                            .monospace()
+                            .size(10.5)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("Peak {} us", diag.max_exec_us))
+                            RichText::new(format!("Avg {} / Pk {} us", diag.avg_exec_us, diag.max_exec_us))
                                 .monospace()
-                                .size(9.5)
-                                .color(ACCENT_CYAN),
+                                .size(8.5)
+                                .color(CALREC_TEAL),
                         );
                     });
                 },
             );
 
-            ui.add_space(4.0);
-            perf_bar_row(
-                ui,
-                "DSP CORE LOAD",
-                &format!("{dsp_pct:.1}%"),
-                dsp_pct / 100.0,
-                ACCENT_VIOLET_BRIGHT,
-            );
+            ui.add_space(3.0);
+            calrec_perf_bar(ui, "DSP CORE LOAD", &format!("{dsp_pct:.1}%"), dsp_pct / 100.0, CALREC_BLUE_BRIGHT);
             let headroom = if engine_running {
                 (1.0 - (dsp_pct / 100.0)).clamp(0.05, 1.0)
             } else {
                 1.0
             };
-            perf_bar_row(
+            calrec_perf_bar(
                 ui,
-                "REALTIME HEADROOM",
+                "CALLBACK HEADROOM",
                 &format!("{:.0}%", headroom * 100.0),
                 headroom,
-                ACCENT_EMERALD,
+                CALREC_EMERALD,
             );
-            perf_bar_row(
+            calrec_perf_bar(
                 ui,
-                "SPEAKERS ROUTED",
+                "ROUTED SPEAKERS",
                 &format!("{routed_out} / {total_out}"),
                 if total_out > 0 {
                     routed_out as f32 / total_out as f32
                 } else {
                     0.0
                 },
-                ACCENT_CYAN,
+                CALREC_TEAL,
             );
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if console_button(ui, "Speakers", false, ACCENT_SKY, false).clicked() {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if calrec_tactile_button(ui, "PATCHBAY", false, CALREC_BLUE, false).clicked() {
                     act.navigate_to = Some(ConsoleTab::Routing);
                 }
-                if console_button(ui, "Crossover", false, ACCENT_VIOLET_BRIGHT, false).clicked() {
+                if calrec_tactile_button(ui, "XOVER", false, CALREC_TEAL, false).clicked() {
                     act.navigate_to = Some(ConsoleTab::Crossover);
                 }
-                if console_button(ui, "Calibrate", false, ACCENT_EMERALD, false).clicked() {
+                if calrec_tactile_button(ui, "SHOWS", false, CALREC_AMBER, false).clicked() {
+                    act.navigate_to = Some(ConsoleTab::Shows);
+                }
+                if calrec_tactile_button(ui, "CAL", false, CALREC_EMERALD, false).clicked() {
                     act.open_calibration = true;
                 }
             });

@@ -35,37 +35,43 @@ pub const ZONE_EQ_20_HZ: [f64; 20] = [
 pub enum ConsoleTab {
     #[serde(alias = "Home")]
     Overview = 0,
+    Meters = 1,
     #[serde(alias = "Mixer")]
-    Inputs = 1,
-    Dsp = 2,
-    OutputEq = 3,
-    Crossover = 4,
+    Inputs = 2,
+    Dsp = 3,
+    OutputEq = 4,
+    Crossover = 5,
     #[serde(alias = "Amplifiers", alias = "Speakers")]
-    Outputs = 5,
+    Outputs = 6,
     #[serde(alias = "Patchbay")]
-    Routing = 6,
+    Routing = 7,
+    Shows = 8,
 }
 
 impl ConsoleTab {
-    pub const ALL: [ConsoleTab; 7] = [
+    pub const ALL: [ConsoleTab; 9] = [
         ConsoleTab::Overview,
+        ConsoleTab::Meters,
         ConsoleTab::Inputs,
         ConsoleTab::Dsp,
         ConsoleTab::OutputEq,
         ConsoleTab::Crossover,
         ConsoleTab::Outputs,
         ConsoleTab::Routing,
+        ConsoleTab::Shows,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             ConsoleTab::Overview => "Overview",
+            ConsoleTab::Meters => "Meters",
             ConsoleTab::Inputs => "Inputs",
             ConsoleTab::Dsp => "DSP",
             ConsoleTab::OutputEq => "Output EQ",
             ConsoleTab::Crossover => "Crossover",
             ConsoleTab::Outputs => "Outputs",
             ConsoleTab::Routing => "Routing",
+            ConsoleTab::Shows => "Shows",
         }
     }
 }
@@ -98,6 +104,19 @@ pub struct ChannelModel {
     pub hardware_input_id: String,
     pub fx_enabled: bool,
     pub fx_slots: BTreeMap<String, FxPedalModel>,
+    /// Calrec user-assigned path color tag (`"teal"`, `"blue"`, `"emerald"`, `"yellow"`, `"amber"`, `"orange"`, `"crimson"`, `"magenta"`).
+    #[serde(default = "default_teal_tag")]
+    pub color_tag: String,
+    /// Optional VCA Master group assignment (`Some(0..=3)` for VCA 1..4).
+    #[serde(default)]
+    pub vca_group: Option<u8>,
+    /// Per-path DSP processing order (`false` = EQ/FX -> Dynamics, `true` = Dynamics -> EQ/FX).
+    #[serde(default)]
+    pub dyn_pre_eq: bool,
+}
+
+fn default_teal_tag() -> String {
+    "teal".into()
 }
 
 impl ChannelModel {
@@ -152,6 +171,9 @@ impl ChannelModel {
             hardware_input_id: id,
             fx_enabled: false,
             fx_slots,
+            color_tag: "teal".into(),
+            vca_group: None,
+            dyn_pre_eq: false,
         }
     }
 }
@@ -456,6 +478,135 @@ fn default_true() -> bool {
     true
 }
 
+fn default_show_name() -> String {
+    "HKM LIVE BROADCAST".into()
+}
+
+fn default_tone_hz() -> f64 {
+    1000.0
+}
+
+fn default_tone_db() -> f64 {
+    -18.0
+}
+
+fn default_agc_target() -> f64 {
+    -18.0
+}
+
+fn default_agc_boost() -> f64 {
+    6.0
+}
+
+fn default_agc_cut() -> f64 {
+    12.0
+}
+
+fn default_quality_score() -> f64 {
+    80.0
+}
+
+fn default_standby_thresh() -> f64 {
+    -58.0
+}
+
+fn default_standby_hold() -> f64 {
+    2000.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VcaGroupModel {
+    pub name: String,
+    pub fader_db: f64,
+    pub mute: bool,
+    pub color_tag: String,
+}
+
+pub fn default_vca_groups() -> Vec<VcaGroupModel> {
+    vec![
+        VcaGroupModel {
+            name: "VCA 1 VOX".into(),
+            fader_db: 0.0,
+            mute: false,
+            color_tag: "blue".into(),
+        },
+        VcaGroupModel {
+            name: "VCA 2 MUSIC".into(),
+            fader_db: 0.0,
+            mute: false,
+            color_tag: "emerald".into(),
+        },
+        VcaGroupModel {
+            name: "VCA 3 MEDIA".into(),
+            fader_db: 0.0,
+            mute: false,
+            color_tag: "amber".into(),
+        },
+        VcaGroupModel {
+            name: "VCA 4 AUX".into(),
+            fader_db: 0.0,
+            mute: false,
+            color_tag: "teal".into(),
+        },
+    ]
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RecallScope {
+    pub mix: bool,
+    pub dsp: bool,
+    pub output_eq_xover: bool,
+    pub routing_matrix: bool,
+}
+
+impl Default for RecallScope {
+    fn default() -> Self {
+        RecallScope {
+            mix: true,
+            dsp: true,
+            output_eq_xover: true,
+            routing_matrix: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShowMemory {
+    pub name: String,
+    pub notes: String,
+    pub channels: Vec<ChannelModel>,
+    #[serde(default = "default_vca_groups")]
+    pub vca_groups: Vec<VcaGroupModel>,
+    pub dsp_bypassed: bool,
+    pub input_trim_db: f64,
+    pub master_output_gain_db: f64,
+    pub stereo_width: f64,
+    pub polarity_inverted: bool,
+    pub master_delay_ms: f64,
+    pub mains_hum_notch: String,
+    pub dc_blocker_enabled: bool,
+    pub clarity: ClarityModel,
+    pub gate_enabled: bool,
+    pub gate_threshold_db: f64,
+    pub gate_range_db: f64,
+    pub de_esser_enabled: bool,
+    pub de_esser_hz: f64,
+    pub de_esser_threshold_db: f64,
+    pub comp_enabled: bool,
+    pub comp_threshold_db: f64,
+    pub comp_ratio: f64,
+    pub comp_attack_ms: f64,
+    pub comp_release_ms: f64,
+    pub comp_makeup_db: f64,
+    pub limiter_enabled: bool,
+    pub limiter_ceiling_db: f64,
+    pub limiter_release_ms: f64,
+    pub zero_latency_mode: bool,
+    pub geq31_enabled: bool,
+    pub geq31_gains: Vec<f64>,
+    pub zones: Vec<ZoneModel>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConsoleState {
     pub source_mode: String,
@@ -501,6 +652,52 @@ pub struct ConsoleState {
     /// Control Room Mono sum check (`stereo_width = 0.0`)
     #[serde(default)]
     pub mono_sum: bool,
+    /// Calrec Show & Snapshot Memory metadata
+    #[serde(default = "default_show_name")]
+    pub show_name: String,
+    #[serde(default = "default_vca_groups")]
+    pub vca_groups: Vec<VcaGroupModel>,
+    #[serde(default)]
+    pub memories: Vec<ShowMemory>,
+    #[serde(default)]
+    pub active_memory_idx: Option<usize>,
+    /// Global Broadcast Tallies & Alignment Oscillator
+    #[serde(default)]
+    pub talkback_active: bool,
+    #[serde(default)]
+    pub emergency_mute: bool,
+    #[serde(default)]
+    pub test_tone_enabled: bool,
+    #[serde(default = "default_tone_hz")]
+    pub test_tone_hz: f64,
+    #[serde(default = "default_tone_db")]
+    pub test_tone_db: f64,
+    /// Broadcast Protection Suite (Smart AGC + Quality Gate + Clean Standby Gate)
+    #[serde(default)]
+    pub smart_agc_enabled: bool,
+    #[serde(default = "default_agc_target")]
+    pub smart_agc_target_rms_db: f64,
+    #[serde(default = "default_agc_boost")]
+    pub smart_agc_max_boost_db: f64,
+    #[serde(default = "default_agc_cut")]
+    pub smart_agc_max_cut_db: f64,
+    #[serde(default)]
+    pub quality_gate_enabled: bool,
+    #[serde(default = "default_quality_score")]
+    pub quality_gate_min_score: f64,
+    #[serde(default = "default_true")]
+    pub quality_gate_feedback_protect: bool,
+    #[serde(default = "default_true")]
+    pub quality_gate_clip_protect: bool,
+    #[serde(default)]
+    pub standby_gate_enabled: bool,
+    #[serde(default = "default_standby_thresh")]
+    pub standby_gate_threshold_db: f64,
+    #[serde(default = "default_standby_hold")]
+    pub standby_gate_hold_ms: f64,
+    /// Loudness Compliance Target (`0`: EBU -23, `1`: ATSC -24, `2`: LIVE -16, `3`: STREAM -14)
+    #[serde(default)]
+    pub loudness_target_preset: u8,
 }
 
 impl Default for ConsoleState {
@@ -543,6 +740,27 @@ impl Default for ConsoleState {
             monitor_muted: false,
             dim_active: false,
             mono_sum: false,
+            show_name: default_show_name(),
+            vca_groups: default_vca_groups(),
+            memories: Vec::new(),
+            active_memory_idx: None,
+            talkback_active: false,
+            emergency_mute: false,
+            test_tone_enabled: false,
+            test_tone_hz: 1000.0,
+            test_tone_db: -18.0,
+            smart_agc_enabled: false,
+            smart_agc_target_rms_db: -18.0,
+            smart_agc_max_boost_db: 6.0,
+            smart_agc_max_cut_db: 12.0,
+            quality_gate_enabled: false,
+            quality_gate_min_score: 80.0,
+            quality_gate_feedback_protect: true,
+            quality_gate_clip_protect: true,
+            standby_gate_enabled: false,
+            standby_gate_threshold_db: -58.0,
+            standby_gate_hold_ms: 2000.0,
+            loudness_target_preset: 0,
         }
     }
 }
@@ -647,6 +865,221 @@ impl ConsoleState {
             }
         }
     }
+    pub fn ensure_vca_defaults(&mut self) {
+        if self.vca_groups.len() < 4 {
+            let defs = default_vca_groups();
+            for item in defs.into_iter().take(4).skip(self.vca_groups.len()) {
+                self.vca_groups.push(item);
+            }
+        }
+        self.vca_groups.truncate(4);
+    }
+
+    pub fn capture_memory(&self, name: String, notes: String) -> ShowMemory {
+        ShowMemory {
+            name,
+            notes,
+            channels: self.channels.clone(),
+            vca_groups: self.vca_groups.clone(),
+            dsp_bypassed: self.dsp_bypassed,
+            input_trim_db: self.input_trim_db,
+            master_output_gain_db: self.master_output_gain_db,
+            stereo_width: self.stereo_width,
+            polarity_inverted: self.polarity_inverted,
+            master_delay_ms: self.master_delay_ms,
+            mains_hum_notch: self.mains_hum_notch.clone(),
+            dc_blocker_enabled: self.dc_blocker_enabled,
+            clarity: self.clarity.clone(),
+            gate_enabled: self.gate_enabled,
+            gate_threshold_db: self.gate_threshold_db,
+            gate_range_db: self.gate_range_db,
+            de_esser_enabled: self.de_esser_enabled,
+            de_esser_hz: self.de_esser_hz,
+            de_esser_threshold_db: self.de_esser_threshold_db,
+            comp_enabled: self.comp_enabled,
+            comp_threshold_db: self.comp_threshold_db,
+            comp_ratio: self.comp_ratio,
+            comp_attack_ms: self.comp_attack_ms,
+            comp_release_ms: self.comp_release_ms,
+            comp_makeup_db: self.comp_makeup_db,
+            limiter_enabled: self.limiter_enabled,
+            limiter_ceiling_db: self.limiter_ceiling_db,
+            limiter_release_ms: self.limiter_release_ms,
+            zero_latency_mode: self.zero_latency_mode,
+            geq31_enabled: self.geq31_enabled,
+            geq31_gains: self.geq31_gains.clone(),
+            zones: self.zones.clone(),
+        }
+    }
+
+    /// Recall a ShowMemory safely onto live hardware channels/speakers WITHOUT
+    /// touching `output_endpoint_id` or `exclusive_mode` (live audio uninterrupted!).
+    pub fn recall_memory(&mut self, mem: &ShowMemory, scope: &RecallScope) {
+        if scope.mix {
+            for (idx, ch) in self.channels.iter_mut().enumerate() {
+                let src = mem
+                    .channels
+                    .iter()
+                    .find(|c| !c.hardware_input_id.is_empty() && c.hardware_input_id == ch.hardware_input_id)
+                    .or_else(|| mem.channels.get(idx));
+                if let Some(s) = src {
+                    ch.gain_db = s.gain_db;
+                    ch.fader_db = s.fader_db;
+                    ch.mute = s.mute;
+                    ch.solo = s.solo;
+                    ch.pad_db = s.pad_db;
+                    ch.polarity_inverted = s.polarity_inverted;
+                    ch.hpf_hz = s.hpf_hz;
+                    ch.pan = s.pan;
+                    ch.comp_enabled = s.comp_enabled;
+                    ch.comp_threshold_db = s.comp_threshold_db;
+                    ch.comp_ratio = s.comp_ratio;
+                    ch.eq_low_db = s.eq_low_db;
+                    ch.eq_mid_db = s.eq_mid_db;
+                    ch.eq_mid_freq_hz = s.eq_mid_freq_hz;
+                    ch.eq_high_db = s.eq_high_db;
+                    ch.fx_enabled = s.fx_enabled;
+                    ch.fx_slots = s.fx_slots.clone();
+                    ch.color_tag = s.color_tag.clone();
+                    ch.vca_group = s.vca_group;
+                    ch.dyn_pre_eq = s.dyn_pre_eq;
+                }
+            }
+            if mem.vca_groups.len() == 4 {
+                self.vca_groups = mem.vca_groups.clone();
+            }
+            self.master_output_gain_db = mem.master_output_gain_db;
+            self.input_trim_db = mem.input_trim_db;
+        }
+        if scope.dsp {
+            self.dsp_bypassed = mem.dsp_bypassed;
+            self.stereo_width = mem.stereo_width;
+            self.polarity_inverted = mem.polarity_inverted;
+            self.master_delay_ms = mem.master_delay_ms;
+            self.mains_hum_notch = mem.mains_hum_notch.clone();
+            self.dc_blocker_enabled = mem.dc_blocker_enabled;
+            self.clarity = mem.clarity.clone();
+            self.gate_enabled = mem.gate_enabled;
+            self.gate_threshold_db = mem.gate_threshold_db;
+            self.gate_range_db = mem.gate_range_db;
+            self.de_esser_enabled = mem.de_esser_enabled;
+            self.de_esser_hz = mem.de_esser_hz;
+            self.de_esser_threshold_db = mem.de_esser_threshold_db;
+            self.comp_enabled = mem.comp_enabled;
+            self.comp_threshold_db = mem.comp_threshold_db;
+            self.comp_ratio = mem.comp_ratio;
+            self.comp_attack_ms = mem.comp_attack_ms;
+            self.comp_release_ms = mem.comp_release_ms;
+            self.comp_makeup_db = mem.comp_makeup_db;
+            self.limiter_enabled = mem.limiter_enabled;
+            self.limiter_ceiling_db = mem.limiter_ceiling_db;
+            self.limiter_release_ms = mem.limiter_release_ms;
+            self.zero_latency_mode = mem.zero_latency_mode;
+            self.geq31_enabled = mem.geq31_enabled;
+            if mem.geq31_gains.len() >= 31 {
+                self.geq31_gains = mem.geq31_gains[..31].to_vec();
+            }
+        }
+        if scope.output_eq_xover || scope.routing_matrix {
+            for (idx, z) in self.zones.iter_mut().enumerate() {
+                let src = mem
+                    .zones
+                    .iter()
+                    .find(|mz| !mz.hardware_output_id.is_empty() && mz.hardware_output_id == z.hardware_output_id)
+                    .or_else(|| mem.zones.get(idx));
+                if let Some(sz) = src {
+                    if scope.output_eq_xover {
+                        z.eq_enabled = sz.eq_enabled;
+                        z.eq_bands = sz.eq_bands.clone();
+                        z.xover_enabled = sz.xover_enabled;
+                        z.hpf_enabled = sz.hpf_enabled;
+                        z.hpf_hz = sz.hpf_hz;
+                        z.hpf_lr24 = sz.hpf_lr24;
+                        z.hpf_slope = sz.hpf_slope.clone();
+                        z.lpf_enabled = sz.lpf_enabled;
+                        z.lpf_hz = sz.lpf_hz;
+                        z.lpf_lr24 = sz.lpf_lr24;
+                        z.lpf_slope = sz.lpf_slope.clone();
+                        z.phase_ap = sz.phase_ap;
+                        z.three_way_enabled = sz.three_way_enabled;
+                        z.three_way_sub_mid_hz = sz.three_way_sub_mid_hz;
+                        z.three_way_mid_high_hz = sz.three_way_mid_high_hz;
+                        z.three_way_sub_gain_db = sz.three_way_sub_gain_db;
+                        z.three_way_mid_gain_db = sz.three_way_mid_gain_db;
+                        z.three_way_high_gain_db = sz.three_way_high_gain_db;
+                        z.super_bass_enabled = sz.super_bass_enabled;
+                        z.super_bass_boost_db = sz.super_bass_boost_db;
+                        z.limiter_enabled = sz.limiter_enabled;
+                        z.limiter_ceiling_db = sz.limiter_ceiling_db;
+                        z.delay_ms = sz.delay_ms;
+                        z.level_db = sz.level_db;
+                    }
+                    if scope.routing_matrix {
+                        z.matrix_enabled = sz.matrix_enabled;
+                        z.matrix_sends_db = sz.matrix_sends_db.clone();
+                        z.matrix_sends_db.resize(self.channels.len().max(1), -96.0);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_broadcast_template(&mut self, template_id: &str) {
+        match template_id {
+            "worship-live" => {
+                self.clarity = ClarityModel::preset("live-worship");
+                self.comp_enabled = true;
+                self.comp_threshold_db = -18.0;
+                self.comp_ratio = 2.5;
+                self.comp_attack_ms = 14.0;
+                self.comp_makeup_db = 1.5;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -1.0;
+                self.smart_agc_enabled = true;
+                self.smart_agc_target_rms_db = -16.0;
+                self.loudness_target_preset = 2;
+            }
+            "broadcast-speech" => {
+                self.clarity = ClarityModel::preset("broadcast-voice");
+                self.de_esser_enabled = true;
+                self.de_esser_hz = 6200.0;
+                self.de_esser_threshold_db = -22.0;
+                self.comp_enabled = true;
+                self.comp_threshold_db = -20.0;
+                self.comp_ratio = 3.2;
+                self.comp_attack_ms = 8.0;
+                self.comp_makeup_db = 2.0;
+                self.gate_enabled = true;
+                self.gate_threshold_db = -48.0;
+                self.smart_agc_enabled = true;
+                self.smart_agc_target_rms_db = -23.0;
+                self.loudness_target_preset = 0;
+            }
+            "concert-full" => {
+                self.clarity = ClarityModel::preset("studio-clarity");
+                self.comp_enabled = true;
+                self.comp_threshold_db = -15.0;
+                self.comp_ratio = 2.0;
+                self.comp_attack_ms = 22.0;
+                self.comp_makeup_db = 1.0;
+                self.gate_enabled = false;
+                self.de_esser_enabled = false;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -0.8;
+                self.loudness_target_preset = 2;
+            }
+            _ => {
+                self.reset_clean_unity();
+                self.clarity = ClarityModel::preset("reference-pure");
+                self.gate_enabled = false;
+                self.de_esser_enabled = false;
+                self.smart_agc_enabled = false;
+                self.quality_gate_enabled = false;
+                self.standby_gate_enabled = false;
+            }
+        }
+    }
+
     pub fn reset_clean_unity(&mut self) {
         self.dsp_bypassed = false;
         self.input_trim_db = 0.0;
@@ -694,16 +1127,23 @@ impl ConsoleState {
                         },
                     );
                 }
+                let (vca_db, vca_mute) = c
+                    .vca_group
+                    .and_then(|g| self.vca_groups.get(g as usize))
+                    .map(|v| (v.fader_db, v.mute))
+                    .unwrap_or((0.0, false));
+                let eff_fader = (c.fader_db + vca_db).clamp(-48.0, 12.0);
+                let eff_mute = c.mute || vca_mute;
                 InputChannel {
                     id: c.id.clone(),
                     gain_db: c.gain_db,
-                    fader_db: c.fader_db,
-                    mute: c.mute,
+                    fader_db: eff_fader,
+                    mute: eff_mute,
                     solo: c.solo,
                     pad_db: c.pad_db,
                     polarity_inverted: c.polarity_inverted,
                     hpf_hz: c.hpf_hz,
-                    pan: c.pan,
+                    pan: (c.pan * 100.0).clamp(-100.0, 100.0),
                     comp_enabled: Some(c.comp_enabled),
                     comp_threshold_db: Some(c.comp_threshold_db),
                     comp_ratio: Some(c.comp_ratio),
@@ -720,6 +1160,7 @@ impl ConsoleState {
                         enabled: c.fx_enabled,
                         slots,
                     }),
+                    dyn_pre_eq: c.dyn_pre_eq,
                 }
             })
             .collect();
@@ -870,8 +1311,19 @@ impl ConsoleState {
                 stereo_width: if self.mono_sum { 0.0 } else { self.stereo_width },
                 master_delay_ms: self.master_delay_ms,
                 master_output_gain_db: self.master_output_gain_db,
-                smart_agc: SmartAgcConfig::default(),
-                quality_gate: QualityGateConfig::default(),
+                smart_agc: SmartAgcConfig {
+                    enabled: self.smart_agc_enabled,
+                    target_rms_db: self.smart_agc_target_rms_db,
+                    max_boost_db: self.smart_agc_max_boost_db,
+                    max_cut_db: self.smart_agc_max_cut_db,
+                    gate_floor_db: -52.0,
+                },
+                quality_gate: QualityGateConfig {
+                    enabled: self.quality_gate_enabled,
+                    min_quality_score_pct: self.quality_gate_min_score,
+                    auto_protect_on_feedback: self.quality_gate_feedback_protect,
+                    auto_protect_on_clip: self.quality_gate_clip_protect,
+                },
                 graphic_eq31: GraphicEq31Config {
                     enabled: self.geq31_enabled,
                     bands: self
@@ -885,10 +1337,10 @@ impl ConsoleState {
                 crossover: ActiveCrossoverConfig::default(),
                 clean_standby: CleanStandbyConfig {
                     dc_blocker_enabled: self.dc_blocker_enabled,
-                    adaptive_standby_gate: false,
-                    standby_gate_enabled: Some(false),
-                    standby_gate_threshold_db: -58.0,
-                    standby_gate_hold_ms: 2000.0,
+                    adaptive_standby_gate: self.standby_gate_enabled,
+                    standby_gate_enabled: Some(self.standby_gate_enabled),
+                    standby_gate_threshold_db: self.standby_gate_threshold_db,
+                    standby_gate_hold_ms: self.standby_gate_hold_ms,
                     mains_hum_notch: self.mains_hum_notch.clone(),
                 },
                 clarity: ClarityConfig {
@@ -909,8 +1361,8 @@ impl ConsoleState {
             monitor: MonitorParams {
                 audible: !self.monitor_muted,
                 level_db: self.monitor_gain_db - if self.dim_active { 15.0 } else { 0.0 },
-                talkback_active: false,
-                emergency_mute: false,
+                talkback_active: self.talkback_active,
+                emergency_mute: self.emergency_mute,
                 output_endpoint_id: out_ep.clone(),
                 stream_endpoint_id: None,
                 raw_output: RawOutputConfig {
@@ -923,6 +1375,9 @@ impl ConsoleState {
                         None
                     },
                 },
+                test_tone_enabled: self.test_tone_enabled,
+                test_tone_hz: self.test_tone_hz,
+                test_tone_db: self.test_tone_db,
             },
         }
     }
@@ -946,6 +1401,7 @@ impl ConsoleState {
                         z.compile_fir_kernel(48_000);
                     }
                 }
+                parsed.ensure_vca_defaults();
                 return parsed;
             }
         }

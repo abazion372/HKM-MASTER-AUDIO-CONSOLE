@@ -75,6 +75,8 @@ pub struct EngineGraph {
     aux_endpoint_count: usize,
     primary_rail_idx: Option<usize>,
     pink: PinkNoise,
+    tone_phase: f64,
+    tone_gain: Smoother,
     monitor_gain: Smoother,
     stream_gain: Smoother,
     // routing state
@@ -130,6 +132,8 @@ impl EngineGraph {
             aux_endpoint_count: 0,
             primary_rail_idx: None,
             pink: PinkNoise::new(),
+            tone_phase: 0.0,
+            tone_gain: Smoother::new(0.0, 0.015),
             monitor_gain: Smoother::new(0.0, 0.015),
             stream_gain: Smoother::new(0.0, 0.015),
             primary_channels: 2,
@@ -442,6 +446,33 @@ impl EngineGraph {
                 );
             } else {
                 strip.process_into_bus(input, &mut self.bus, dt);
+            }
+        }
+
+        // 1b. Calrec Broadcast Alignment Test Tone Oscillator (phase-continuous, smoothed)
+        let tone_target = if cfg.monitor.test_tone_enabled {
+            db_to_gain_f32(cfg.monitor.test_tone_db.clamp(-48.0, -3.0) as f32)
+        } else {
+            0.0
+        };
+        self.tone_gain.set_target(tone_target);
+        if tone_target > 0.0 || !self.tone_gain.is_settled() {
+            let a_tone = self.tone_gain.sample_alpha(fs);
+            let hz = if cfg.monitor.test_tone_hz.is_finite() {
+                cfg.monitor.test_tone_hz.clamp(20.0, 20_000.0)
+            } else {
+                1000.0
+            };
+            let dphi = std::f64::consts::TAU * hz / fs;
+            for dst in self.bus.iter_mut() {
+                let g = self.tone_gain.next_sample(a_tone) as f32;
+                let s = (self.tone_phase.sin() as f32) * g;
+                dst.0 += s;
+                dst.1 += s;
+                self.tone_phase += dphi;
+                if self.tone_phase >= std::f64::consts::TAU {
+                    self.tone_phase -= std::f64::consts::TAU;
+                }
             }
         }
 

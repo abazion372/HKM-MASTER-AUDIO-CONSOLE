@@ -33,6 +33,7 @@ pub struct ChannelStrip {
     bypass_fader: Smoother,
     pub meter: Meter,
     comp_gr: f32,
+    dyn_pre_eq: bool,
     dsp_bypassed: bool,
     was_in_fast_bypass: bool,
     active: bool,
@@ -65,6 +66,7 @@ impl ChannelStrip {
             bypass_fader: Smoother::new(0.0, GAIN_TAU),
             meter: Meter::with_window(1024),
             comp_gr: 0.0,
+            dyn_pre_eq: false,
             dsp_bypassed: false,
             was_in_fast_bypass: false,
             active: false,
@@ -144,6 +146,7 @@ impl ChannelStrip {
         self.comp
             .set_params(thr as f32, 8.0, ratio as f32, 0.012, 0.14, COMP_TAU);
         self.comp.set_enabled(comp_needed);
+        self.dyn_pre_eq = ch.dyn_pre_eq;
 
         let pan = if ch.pan.is_finite() { ch.pan / 100.0 } else { 0.0 };
         self.panner.set_pan(pan as f32);
@@ -311,13 +314,21 @@ impl ChannelStrip {
             return;
         }
 
-        // Stage 2: Wet 64-bit SVF HPF -> 3-Band EQ -> FX Rack -> VCA Comp -> Per-sample Pan
+        // Stage 2: Wet 64-bit SVF HPF -> (EQ/FX <-> Dynamics order selectable!) -> Per-sample Pan
         self.hpf.process_block(&mut self.scratch);
-        self.eq_low.process_block(&mut self.scratch);
-        self.eq_mid.process_block(&mut self.scratch);
-        self.eq_high.process_block(&mut self.scratch);
-        self.fx.process(&mut self.scratch, dt);
-        self.comp.process_block(&mut self.scratch);
+        if self.dyn_pre_eq {
+            self.comp.process_block(&mut self.scratch);
+            self.eq_low.process_block(&mut self.scratch);
+            self.eq_mid.process_block(&mut self.scratch);
+            self.eq_high.process_block(&mut self.scratch);
+            self.fx.process(&mut self.scratch, dt);
+        } else {
+            self.eq_low.process_block(&mut self.scratch);
+            self.eq_mid.process_block(&mut self.scratch);
+            self.eq_high.process_block(&mut self.scratch);
+            self.fx.process(&mut self.scratch, dt);
+            self.comp.process_block(&mut self.scratch);
+        }
         self.comp_gr = -self.comp.reduction_db();
         self.panner.process_block(&mut self.scratch);
 

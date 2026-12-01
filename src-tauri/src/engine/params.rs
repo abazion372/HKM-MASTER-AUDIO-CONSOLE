@@ -103,6 +103,8 @@ pub struct InputChannel {
     pub eq_high_db: f64,
     pub hardware_input_id: Option<String>,
     pub fx_rack: Option<FxRackState>,
+    /// Calrec per-path DSP processing order: `false` = EQ/FX -> Dynamics, `true` = Dynamics -> EQ/FX.
+    pub dyn_pre_eq: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -817,6 +819,10 @@ pub struct MonitorParams {
     pub stream_endpoint_id: Option<String>,
     /// Single-speaker / raw native path override.
     pub raw_output: RawOutputConfig,
+    /// Calrec broadcast alignment test tone oscillator.
+    pub test_tone_enabled: bool,
+    pub test_tone_hz: f64,
+    pub test_tone_db: f64,
 }
 
 impl Default for MonitorParams {
@@ -829,6 +835,9 @@ impl Default for MonitorParams {
             output_endpoint_id: None,
             stream_endpoint_id: None,
             raw_output: RawOutputConfig::default(),
+            test_tone_enabled: false,
+            test_tone_hz: 1000.0,
+            test_tone_db: -18.0,
         }
     }
 }
