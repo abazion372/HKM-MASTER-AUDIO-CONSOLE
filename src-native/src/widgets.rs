@@ -2060,15 +2060,85 @@ pub fn calrec_calibration_graph(
     );
 }
 
-/// Broadcast 31-Band 1/3-Octave Segmented LED RTA Meter Bridge with left dBFS scale.
+const SPECTRUM_BANDS_HZ: [f32; 31] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0,
+    400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0,
+    5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 19500.0,
+];
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgb(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+    )
+}
+
+fn spectrum_ramp_color(norm: f32) -> Color32 {
+    let n = norm.clamp(0.0, 1.0);
+    if n < 0.32 {
+        lerp_color(Color32::from_rgb(0, 118, 145), CALREC_TEAL, n / 0.32)
+    } else if n < 0.62 {
+        lerp_color(CALREC_TEAL, CALREC_EMERALD, (n - 0.32) / 0.30)
+    } else if n < 0.80 {
+        lerp_color(CALREC_EMERALD, CALREC_YELLOW, (n - 0.62) / 0.18)
+    } else if n < 0.92 {
+        lerp_color(CALREC_YELLOW, CALREC_AMBER, (n - 0.80) / 0.12)
+    } else {
+        lerp_color(CALREC_AMBER, CALREC_CRIMSON, (n - 0.92) / 0.08)
+    }
+}
+
+fn smooth_polyline(nodes: &[Pos2]) -> Vec<Pos2> {
+    if nodes.len() < 3 {
+        return nodes.to_vec();
+    }
+    let mut out = Vec::with_capacity(nodes.len() * 4);
+    out.push(nodes[0]);
+    for i in 0..nodes.len() - 1 {
+        let p0 = if i == 0 { nodes[0] } else { nodes[i - 1] };
+        let p1 = nodes[i];
+        let p2 = nodes[i + 1];
+        let p3 = if i + 2 < nodes.len() { nodes[i + 2] } else { nodes[nodes.len() - 1] };
+        for s in 1..=4 {
+            let t = s as f32 / 4.0;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let catmull = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+                0.5 * ((2.0 * b)
+                    + (-a + c) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                    + (-a + 3.0 * b - 3.0 * c + d) * t3)
+            };
+            out.push(Pos2::new(
+                catmull(p0.x, p1.x, p2.x, p3.x),
+                catmull(p0.y, p1.y, p2.y, p3.y),
+            ));
+        }
+    }
+    out
+}
+
+fn freq_note_name(hz: f32) -> String {
+    const NOTES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let midi = (69.0 + 12.0 * (hz.max(16.0) / 440.0).log2()).round() as i32;
+    let note = NOTES[(midi.rem_euclid(12)) as usize];
+    let oct = (midi / 12) - 1;
+    format!("{note}{oct}")
+}
+
+/// Broadcast 31-Band 1/3-Octave Calrec Spectrum Bridge (`0 = HYBRID`, `1 = CURVE`, `2 = SEG LED`)
+/// with spectral balance zones, smooth peak-hold ribbon, and interactive hover crosshair readout.
 pub fn calrec_spectrum_bridge(
     ui: &mut Ui,
     width: f32,
     height: f32,
     bars_db: &[f32; 31],
     peaks_db: &[f32; 31],
+    mode: u8,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(220.0), height.max(100.0)), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(220.0), height.max(100.0)), Sense::hover());
     let p = ui.painter();
 
     p.rect_filled(rect, CornerRadius::same(4), BG_OLED_WELL);
@@ -2079,52 +2149,176 @@ pub fn calrec_spectrum_bridge(
         egui::StrokeKind::Inside,
     );
 
+    let zone_bar_h = 13.0_f32;
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left() + 28.0, rect.top() + 6.0),
+        Pos2::new(rect.left() + 28.0, rect.top() + zone_bar_h + 4.0),
         Pos2::new(rect.right() - 6.0, rect.bottom() - 17.0),
     );
-
-    for (db, lbl) in [(0.0_f32, "0"), (-18.0, "-18"), (-36.0, "-36"), (-54.0, "-54"), (-72.0, "-72")] {
-        let norm = ((db + 72.0) / 72.0).clamp(0.0, 1.0);
-        let y = plot.bottom() - norm * plot.height();
-        p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(0.8_f32, GRID_LINE));
-        p.text(Pos2::new(rect.left() + 24.0, y), Align2::RIGHT_CENTER, lbl, FontId::monospace(7.5), TEXT_MUTED);
-    }
-
     let n = 31usize;
     let inner_w = (plot.width() - 8.0).max(60.0);
-    let gap = 2.6_f32;
+    let gap = 2.2_f32;
     let bar_w = ((inner_w - gap * (n as f32 - 1.0)) / n as f32).max(2.5);
     let x_start = plot.left() + 4.0;
+    let col_x = |idx: usize| -> f32 { x_start + idx as f32 * (bar_w + gap) };
 
-    for i in 0..n {
-        let x0 = x_start + i as f32 * (bar_w + gap);
-        let norm = ((bars_db[i] + 72.0) / 72.0).clamp(0.02, 0.99);
-        let bh = norm * (plot.height() - 4.0);
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(x0, plot.bottom() - 2.0 - bh),
-            Pos2::new(x0 + bar_w, plot.bottom() - 2.0),
-        );
-        let bar_col = if norm > 0.93 {
-            CALREC_CRIMSON
-        } else if norm > 0.80 {
-            CALREC_AMBER
-        } else if norm > 0.62 {
-            CALREC_YELLOW
-        } else {
-            CALREC_EMERALD
-        };
-        p.rect_filled(bar_rect, CornerRadius::same(1), bar_col);
-
-        let pnorm = ((peaks_db[i] + 72.0) / 72.0).clamp(norm, 0.99);
-        let py = (plot.bottom() - 2.0 - pnorm * (plot.height() - 4.0) - 3.0).max(plot.top() + 2.0);
+    // Top spectral tonal-balance zone strip (SUB | BASS | MID | PRESENCE | AIR)
+    for &(b_start, b_end, lbl, zcol) in &[
+        (0usize, 5usize, "SUB", CALREC_AMBER),
+        (5, 11, "BASS", CALREC_YELLOW),
+        (11, 20, "MID", CALREC_TEAL),
+        (20, 25, "PRES", CALREC_BLUE_BRIGHT),
+        (25, 31, "AIR", CALREC_EMERALD),
+    ] {
+        let zx0 = col_x(b_start);
+        let zx1 = col_x(b_end - 1) + bar_w;
+        let zrect = Rect::from_min_max(Pos2::new(zx0, rect.top() + 3.0), Pos2::new(zx1, rect.top() + zone_bar_h + 1.0));
         p.rect_filled(
-            Rect::from_min_size(Pos2::new(x0, py), Vec2::new(bar_w, 2.2)),
-            CornerRadius::same(1),
-            CALREC_BLUE_BRIGHT,
+            zrect,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(zcol.r(), zcol.g(), zcol.b(), 20),
+        );
+        p.text(
+            zrect.center(),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::monospace(7.0),
+            Color32::from_rgba_unmultiplied(zcol.r(), zcol.g(), zcol.b(), 190),
+        );
+        if b_start > 0 {
+            let sep_x = zx0 - gap * 0.5;
+            p.line_segment(
+                [Pos2::new(sep_x, plot.top()), Pos2::new(sep_x, plot.bottom())],
+                Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(zcol.r(), zcol.g(), zcol.b(), 32)),
+            );
+        }
+    }
+
+    // Calibrated dBFS graticule (-72..0 dB) with subtle -18 dBFS broadcast ref & 0 dB ceiling
+    for (db, lbl) in [
+        (0.0_f32, "0"),
+        (-12.0, "-12"),
+        (-18.0, "-18"),
+        (-36.0, "-36"),
+        (-54.0, "-54"),
+        (-72.0, "-72"),
+    ] {
+        let norm = ((db + 72.0) / 72.0).clamp(0.0, 1.0);
+        let y = plot.bottom() - norm * plot.height();
+        let line_col = if db.abs() < 0.1 {
+            Color32::from_rgba_unmultiplied(230, 57, 70, 75)
+        } else if (db + 18.0).abs() < 0.1 {
+            Color32::from_rgba_unmultiplied(234, 179, 8, 65)
+        } else {
+            GRID_LINE
+        };
+        p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(0.8_f32, line_col));
+        let lbl_col = if (db + 18.0).abs() < 0.1 {
+            Color32::from_rgba_unmultiplied(234, 179, 8, 190)
+        } else {
+            TEXT_MUTED
+        };
+        p.text(Pos2::new(rect.left() + 24.0, y), Align2::RIGHT_CENTER, lbl, FontId::monospace(7.5), lbl_col);
+    }
+
+    // Check pointer hover for interactive frequency/dBFS inspector
+    let hover_band = resp.hover_pos().and_then(|pos| {
+        if plot.contains(pos) {
+            let rel = ((pos.x - x_start) / (bar_w + gap)).floor() as isize;
+            if rel >= 0 && (rel as usize) < n {
+                Some((rel as usize, pos))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
+
+    if let Some((hb, _)) = hover_band {
+        let hx0 = col_x(hb) - 1.0;
+        p.rect_filled(
+            Rect::from_min_max(Pos2::new(hx0, plot.top()), Pos2::new(hx0 + bar_w + 2.0, plot.bottom())),
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(56, 196, 255, 24),
         );
     }
 
+    let mut live_nodes = Vec::with_capacity(n);
+    let mut peak_nodes = Vec::with_capacity(n);
+    let usable_h = (plot.height() - 4.0).max(20.0);
+
+    for i in 0..n {
+        let x0 = col_x(i);
+        let norm = ((bars_db[i] + 72.0) / 72.0).clamp(0.015, 0.995);
+        let pnorm = ((peaks_db[i] + 72.0) / 72.0).clamp(norm, 0.995);
+        let ly = (plot.bottom() - 2.0 - norm * usable_h).clamp(plot.top() + 1.0, plot.bottom() - 2.0);
+        let py = (plot.bottom() - 2.0 - pnorm * usable_h).clamp(plot.top() + 1.0, plot.bottom() - 2.0);
+        live_nodes.push(Pos2::new(x0 + bar_w * 0.5, ly));
+        peak_nodes.push(Pos2::new(x0 + bar_w * 0.5, py));
+
+        // Discrete Micro-LED Brick Columns in HYBRID (0) and SEG LED (2) modes
+        if mode != 1 {
+            let brick_pitch = 3.8_f32;
+            let brick_gap = 1.3_f32;
+            let brick_rows = ((usable_h / brick_pitch).floor() as usize).clamp(12, 40);
+            let row_h = ((usable_h - brick_gap * (brick_rows as f32 - 1.0)) / brick_rows as f32).max(1.4);
+            let lit_rows = ((norm * brick_rows as f32).round() as usize).min(brick_rows);
+            let peak_row = ((pnorm * (brick_rows as f32 - 1.0)).round() as usize).min(brick_rows - 1);
+            let is_hovered = hover_band.map(|(hb, _)| hb == i).unwrap_or(false);
+
+            for r in 0..brick_rows {
+                let y1 = plot.bottom() - 2.0 - r as f32 * (row_h + brick_gap);
+                let y0 = y1 - row_h;
+                let srect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + bar_w, y1));
+                let r_frac = (r as f32 + 1.0) / brick_rows as f32;
+                let base = spectrum_ramp_color(r_frac);
+                let col = if peaks_db[i] > -70.0 && r == peak_row && mode == 2 {
+                    CALREC_BLUE_BRIGHT
+                } else if r < lit_rows {
+                    let alpha = if is_hovered { 255 } else if mode == 0 { 200 } else { 235 };
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
+                } else {
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if is_hovered { 26 } else { 14 })
+                };
+                p.rect_filled(srect, CornerRadius::same(1), col);
+            }
+        }
+    }
+
+    // Luminous Smooth Spectral Contour & Peak Ribbon in HYBRID (0) and CURVE (1) modes
+    if mode == 1 {
+        let smooth_live = smooth_polyline(&live_nodes);
+        let smooth_peaks = smooth_polyline(&peak_nodes);
+        paint_curve_area_fill(
+            p,
+            &smooth_live,
+            plot.bottom() - 2.0,
+            Color32::from_rgba_unmultiplied(0, 156, 230, 52),
+        );
+        p.add(Shape::line(
+            smooth_peaks,
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(165, 230, 255, 165)),
+        ));
+        p.add(Shape::line(smooth_live, Stroke::new(2.1_f32, CALREC_BLUE_BRIGHT)));
+    } else if mode == 0 {
+        let smooth_live = smooth_polyline(&live_nodes);
+        let smooth_peaks = smooth_polyline(&peak_nodes);
+        p.add(Shape::line(
+            smooth_live,
+            Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(241, 245, 249, 130)),
+        ));
+        p.add(Shape::line(
+            smooth_peaks,
+            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(56, 196, 255, 220)),
+        ));
+        for (i, &pn) in peak_nodes.iter().enumerate() {
+            if peaks_db[i] > -69.5 {
+                p.circle_filled(pn, 1.8, Color32::WHITE);
+            }
+        }
+    }
+
+    // Bottom ISO Band Scale Labels
     for &(idx, txt) in &[
         (2usize, "31"),
         (5, "63"),
@@ -2137,14 +2331,52 @@ pub fn calrec_spectrum_bridge(
         (26, "8k"),
         (29, "16k"),
     ] {
-        let cx = x_start + idx as f32 * (bar_w + gap) + bar_w * 0.5;
+        let cx = col_x(idx) + bar_w * 0.5;
+        let active_tick = hover_band.map(|(hb, _)| hb == idx).unwrap_or(false);
         p.text(
             Pos2::new(cx.min(rect.right() - 16.0), rect.bottom() - 8.0),
             Align2::CENTER_CENTER,
             txt,
             FontId::monospace(8.0),
-            TEXT_MUTED,
+            if active_tick { CALREC_BLUE_BRIGHT } else { TEXT_MUTED },
         );
+    }
+
+    // Interactive Hover Crosshair & Top-Right OLED Frequency / Musical Note / dB Readout
+    if let Some((hb, pointer_pos)) = hover_band {
+        let node = live_nodes[hb];
+        p.line_segment(
+            [Pos2::new(node.x, plot.top()), Pos2::new(node.x, plot.bottom())],
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(56, 196, 255, 110)),
+        );
+        p.line_segment(
+            [Pos2::new(plot.left(), pointer_pos.y), Pos2::new(plot.right(), pointer_pos.y)],
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(56, 196, 255, 75)),
+        );
+        p.circle_filled(node, 3.2, CALREC_BLUE_BRIGHT);
+
+        let hz = SPECTRUM_BANDS_HZ[hb];
+        let hz_txt = if hz >= 1000.0 {
+            format!("{:.1}kHz", hz / 1000.0)
+        } else {
+            format!("{:.0}Hz", hz)
+        };
+        let readout = format!(
+            "{} ({})  {:+.1}dB  PK {:+.1}",
+            hz_txt,
+            freq_note_name(hz),
+            bars_db[hb],
+            peaks_db[hb]
+        );
+        let galley = p.layout_no_wrap(readout, FontId::monospace(8.5), TEXT_PRIMARY);
+        let bw = galley.size().x + 12.0;
+        let pill = Rect::from_min_size(
+            Pos2::new((plot.right() - bw - 4.0).max(plot.left() + 4.0), plot.top() + 3.0),
+            Vec2::new(bw, 16.0),
+        );
+        p.rect_filled(pill, CornerRadius::same(3), Color32::from_rgba_unmultiplied(9, 12, 17, 232));
+        p.rect_stroke(pill, CornerRadius::same(3), Stroke::new(1.0_f32, CALREC_BLUE_BRIGHT), egui::StrokeKind::Inside);
+        p.galley(Pos2::new(pill.left() + 6.0, pill.center().y - galley.size().y * 0.5), galley, TEXT_PRIMARY);
     }
 }
 

@@ -4,8 +4,9 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.x   | Yes |
-| < 0.2   | No |
+| 2.0.x   | Yes (Active Native Broadcast Console — zero open HTTP/WS ports) |
+| 1.4.x   | Security fixes only (Legacy Tauri/Next stack) |
+| < 1.4   | No |
 
 ## Reporting a Vulnerability
 
@@ -27,6 +28,7 @@ You should receive an acknowledgment within 72 hours. Please avoid public disclo
 
 ## Scope Notes
 
-- The desktop app runs its own local Next.js server and WebSocket service (`127.0.0.1` only) — reports about loopback-only exposure should still be filed, but note that localhost-bound services are lower severity.
+- **v2.0.x Native Console (`src-native`)**: Runs offline/local pure-Rust DSP and native GPU console with zero open HTTP/WebSocket ports.
+- **v1.4.x Legacy Web/Tauri Companion**: Binds WebSocket to `127.0.0.1` by default (`HKM_WS_HOST`), verifies desktop identity via per-launch secret or session token, validates HTTP `Host`/`Origin` via middleware, uses strict per-role allowlists blocking remote protection edits, and enforces PIN rate-limiting with constant-time comparisons.
 - Remote companion pairing uses short-lived tokens; token handling weaknesses are in scope.
 - Dependency vulnerabilities (npm/Rust) are in scope and will be patched via dependency bumps.

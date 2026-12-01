@@ -185,7 +185,7 @@ pub fn render_overview_dashboard(
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{} · {} kHz · {} · 64-BIT FLOAT DSP",
+                        "{} · {} kHz · {} · 64-BIT SVF DSP",
                         state.show_name,
                         sample_rate / 1000,
                         render_mode.to_uppercase()
@@ -333,7 +333,7 @@ pub fn render_overview_dashboard(
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         ui.label(
                             RichText::new(if engine_running { "● ON AIR" } else { "○ STANDBY" })
                                 .monospace()
@@ -347,6 +347,12 @@ pub fn render_overview_dashboard(
                                 .size(8.5)
                                 .color(CALREC_TEAL),
                         );
+                        for &(m, lbl) in &[(2u8, "LED"), (1u8, "CRV"), (0u8, "HYB")] {
+                            if calrec_tactile_button(ui, lbl, state.spectrum_mode == m, CALREC_BLUE, false).clicked() {
+                                state.spectrum_mode = m;
+                                act.changed = true;
+                            }
+                        }
                         if telemetry.mud_risk.detected {
                             ui.label(RichText::new("MUD").monospace().size(8.5).strong().color(CALREC_YELLOW));
                         }
@@ -361,7 +367,7 @@ pub fn render_overview_dashboard(
             );
             ui.add_space(4.0);
             let plot_h = (mid_h - 48.0).max(100.0);
-            calrec_spectrum_bridge(ui, iw, plot_h, &hist.spec_bars_db, &hist.spec_peaks_db);
+            calrec_spectrum_bridge(ui, iw, plot_h, &hist.spec_bars_db, &hist.spec_peaks_db, state.spectrum_mode);
         });
 
         calrec_panel(ui, right_w, mid_h, Some(CALREC_CRIMSON), |ui| {

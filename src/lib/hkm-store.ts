@@ -68,6 +68,10 @@ export function generateToken(): string {
   return crypto.randomBytes(12).toString('base64url');
 }
 
+export function generatePin(): string {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
 export const DATA_DIR = process.env.HKM_DATA_DIR
   ? path.resolve(process.env.HKM_DATA_DIR)
   : path.join(process.cwd(), 'db');
@@ -116,8 +120,8 @@ export function buildDefaultState(): PersistedState {
     findings: [],
     remoteAccess: {
       sessionToken: generateToken(),
-      pinEnabled: false,
-      pinCode: '2026',
+      pinEnabled: true,
+      pinCode: generatePin(),
       allowGainAdjustment: true,
       allowMuteControl: true,
       allowMasterTrim: true,

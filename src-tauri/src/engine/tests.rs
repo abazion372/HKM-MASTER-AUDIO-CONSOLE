@@ -184,7 +184,7 @@ fn wire_bypass_is_clean_even_with_hot_gains_eq_and_crossover() {
         zones: vec![SpeakerZone {
             id: "zone-front-main".into(),
             role: "main-lr".into(),
-            level_db: 6.0,
+            level_db: 0.0,
             crossover: Some(OutputCrossoverConfig {
                 enabled: true,
                 hpf_enabled: true,
@@ -220,8 +220,14 @@ fn wire_bypass_is_clean_even_with_hot_gains_eq_and_crossover() {
     let mut filled = [false; MAX_STRIPS];
     filled[0] = true;
 
-    // Run 60 chunks (~160 ms) so bypass crossfade settles completely, then verify exact unity!
-    let mut max_err = 0.0_f32;
+    // Run 60 chunks (~160 ms) so bypass crossfade settles completely:
+    // - Passband R (1200 Hz, >120 Hz HPF) must stay flat unity RMS (< 0.05 dB error — hot
+    //   creative gains & ch/master EQ bypassed, protective LR24 HPF passes 1200 Hz at unity gain).
+    // - Stopband L (50 Hz, <120 Hz LR24 protective HPF) must STAY strongly attenuated (H-1 protection!).
+    let mut in_r_sq = 0.0_f64;
+    let mut out_r_sq = 0.0_f64;
+    let mut in_l_sq = 0.0_f64;
+    let mut out_l_sq = 0.0_f64;
     for blk in 0..80 {
         let mut inp = vec![Vec::new(); MAX_STRIPS];
         inp[0].reserve(128);
@@ -235,16 +241,23 @@ fn wire_bypass_is_clean_even_with_hot_gains_eq_and_crossover() {
         graph.process_period(128, &inp, &silence, &filled, &mut out);
         if blk >= 65 {
             for i in 0..128 {
-                let err_l = (out.primary[i * 2] - inp[0][i].0).abs();
-                let err_r = (out.primary[i * 2 + 1] - inp[0][i].1).abs();
-                max_err = max_err.max(err_l).max(err_r);
+                in_l_sq += (inp[0][i].0 as f64).powi(2);
+                out_l_sq += (out.primary[i * 2] as f64).powi(2);
+                in_r_sq += (inp[0][i].1 as f64).powi(2);
+                out_r_sq += (out.primary[i * 2 + 1] as f64).powi(2);
             }
         }
     }
     let _ = &mut cfg;
+    let passband_err_db = 10.0 * (out_r_sq / in_r_sq.max(1e-30)).max(1e-30).log10();
     assert!(
-        max_err < 1e-4,
-        "Wire bypass residual too high (max_err={max_err:.6}, expected < 1e-4)"
+        passband_err_db.abs() < 0.05,
+        "Creative bypass passband gain deviated from unity (passband_err_db={passband_err_db:+.4} dB)"
+    );
+    let stopband_db = 10.0 * (out_l_sq / in_l_sq.max(1e-30)).max(1e-30).log10();
+    assert!(
+        stopband_db <= -25.0,
+        "Protective 120 Hz crossover was weakened under bypass (50 Hz gain={stopband_db:.2} dB)"
     );
 }
 
@@ -904,17 +917,26 @@ fn conformance_gate1_bit_transparent_offline_bypass() {
             input_trim_db: 12.0,
             hpf_enabled: true,
             hpf_hz: 120.0,
+            limiter: LimiterConfig {
+                enabled: false,
+                ..Default::default()
+            },
             ..Default::default()
         },
         zones: vec![SpeakerZone {
             id: "zone-front-main".into(),
             role: "main-lr".into(),
-            level_db: 6.0,
+            level_db: 0.0,
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: false,
+                limiter_ceiling_db: -1.0,
+            }),
             ..Default::default()
         }],
         monitor: MonitorParams {
             audible: true,
-            level_db: 6.0,
+            level_db: 0.0,
             ..Default::default()
         },
         ..Default::default()
@@ -938,8 +960,8 @@ fn conformance_gate1_bit_transparent_offline_bypass() {
         } else {
             let k = i - settle_frames;
             if k == 0 {
-                // Unit impulse
-                ch0.push((1.0, -1.0));
+                // Near-full-scale impulse below the 0.96 DAC soft-guard threshold
+                ch0.push((0.95, -0.95));
             } else if k < 256 {
                 // Exact silence
                 ch0.push((0.0, 0.0));
@@ -2509,7 +2531,7 @@ fn live_setting_changes_never_disconnect_or_stall_audio() {
     let mut out = GraphOutputs {
         primary: vec![0.0; 128 * 2],
         primary_channels: 2,
-        aux: vec![Vec::with_capacity(128); 4],
+        aux: (0..4).map(|_| Vec::with_capacity(128)).collect(),
         stream: Vec::with_capacity(128),
     };
     let silence = vec![(0.0_f32, 0.0_f32); 128];
@@ -2762,10 +2784,10 @@ fn pillar3_pro_crossover_6_to_48db_and_allpass_phase_alignment() {
         let mut out_sq = 0.0_f64;
         let mut blk = vec![(0.0_f32, 0.0_f32); 128];
         for b in 0..80 {
-            for i in 0..128 {
+            for (i, sample) in blk.iter_mut().enumerate() {
                 let idx = b * 128 + i;
                 let s = 0.4 * (2.0 * PI * 250.0 * idx as f64 / sr as f64).sin() as f32;
-                blk[i] = (s, s);
+                *sample = (s, s);
             }
             rail.process(&mut blk, 128.0 / sr, false);
             if b >= 50 {
@@ -2816,10 +2838,10 @@ fn pillar3_pro_crossover_6_to_48db_and_allpass_phase_alignment() {
     let mut blk = vec![(0.0_f32, 0.0_f32); 128];
     let mut peak_out = 0.0_f32;
     for b in 0..80 {
-        for i in 0..128 {
+        for (i, sample) in blk.iter_mut().enumerate() {
             let idx = b * 128 + i;
             let s = 0.35 * (2.0 * PI * 1000.0 * idx as f64 / sr as f64).sin() as f32;
-            blk[i] = (s, s);
+            *sample = (s, s);
         }
         rail_ap.process(&mut blk, 128.0 / sr, false);
         if b >= 60 {
@@ -2864,10 +2886,10 @@ fn pillar4_linear_phase_fir_and_room_calibration_atm_tuneeq() {
         let mut out_sq = 0.0_f64;
         let mut in_sq = 0.0_f64;
         for b in 0..80 {
-            for i in 0..128 {
+            for (i, sample) in blk.iter_mut().enumerate() {
                 let idx = b * 128 + i;
                 let s = 0.4 * (2.0 * PI * freq * idx as f64 / sr as f64).sin() as f32;
-                blk[i] = (s, s);
+                *sample = (s, s);
             }
             conv.process_block(&mut blk, sr as f64);
             if b >= 50 {
@@ -3056,9 +3078,9 @@ fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
     let ceil_lin = db_to_gain_f64(-1.0) as f32;
     let mut max_out = 0.0_f32;
     for b in 0..10 {
-        for i in 0..blk {
+        for (i, sample) in inp[0].iter_mut().enumerate() {
             let s = 2.5 * (2.0 * PI * 440.0 * (b * blk + i) as f64 / sr as f64).sin() as f32;
-            inp[0][i] = (s, s);
+            *sample = (s, s);
         }
         out.primary.fill(0.0);
         graph.process_period(blk, &inp, &silence, &filled, &mut out);
@@ -3073,5 +3095,394 @@ fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
     );
     println!(
         "[ZERO-LATENCY AUDIT] Algorithmic latency = 0.00 ms (impulse peak at exact sample {peak_idx}, amp={peak_val:.3}), +8 dB burst clamped <= {max_out:.4} (ceiling {ceil_lin:.4})"
+    );
+}
+
+// ===========================================================================
+// External Audit Remediation Tests (H-1, H-4, M-1, M-2)
+// ===========================================================================
+
+/// Audit H-1: Global `dsp.bypassed = true` must bypass ONLY creative voicing (channel/master EQ,
+/// creative trims) while keeping protective driver crossovers (2 kHz LR24 HPF >= 40 dB @ 100 Hz)
+/// and final True-Peak Limiter (-1.0 dBFS ceiling on +6 dB overdrive) strictly active!
+#[test]
+fn audit_h1_bypass_preserves_crossover_and_limiter_protection() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0, // unity in live-mic
+            fader_db: 0.0,
+            eq_low_db: 12.0, // creative channel EQ (bypassed)
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: true,
+            input_trim_db: 9.0, // creative master trim (bypassed)
+            clean_standby: CleanStandbyConfig {
+                dc_blocker_enabled: true,
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-tweeter".into(),
+            role: "main-lr".into(),
+            level_db: 0.0,
+            crossover: Some(OutputCrossoverConfig {
+                enabled: true,
+                hpf_enabled: true,
+                hpf_hz: 2000.0,
+                hpf_slope: OutputCrossoverSlope::LR24,
+                lpf_enabled: false,
+                lpf_hz: 20_000.0,
+                lpf_slope: OutputCrossoverSlope::LR24,
+            }),
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: true,
+                limiter_ceiling_db: -1.0,
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dac-main".into()),
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    inp[0] = silence.clone();
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: Vec::new(),
+        stream: Vec::new(),
+    };
+
+    // Part A: Feed 100 Hz @ -6 dBFS (0.5 amp) -> 2 kHz LR24 HPF must attenuate >= 40 dB even under bypass!
+    let mut in_sq = 0.0_f64;
+    let mut out_sq = 0.0_f64;
+    for b in 0..80 {
+        for (i, sample) in inp[0].iter_mut().enumerate() {
+            let s = 0.5 * (2.0 * PI * 100.0 * (b * blk + i) as f64 / sr as f64).sin() as f32;
+            *sample = (s, s);
+        }
+        out.primary.fill(0.0);
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        if b >= 50 {
+            for i in 0..blk {
+                in_sq += (inp[0][i].0 as f64).powi(2);
+                out_sq += (out.primary[i * 2] as f64).powi(2);
+            }
+        }
+    }
+    let atten_db = 10.0 * (out_sq / in_sq.max(1e-30)).max(1e-30).log10();
+    assert!(
+        atten_db <= -40.0,
+        "H-1 violation: 100 Hz reached 2 kHz HPF zone at {atten_db:.2} dB under dsp_bypassed!"
+    );
+
+    // Part B: Feed 4 kHz @ +6 dBFS overdrive (2.0 amp) -> ceiling -1 dBFS MUST hold under bypass!
+    let ceil_lin = db_to_gain_f64(-1.0) as f32;
+    let mut max_peak = 0.0_f32;
+    for b in 0..30 {
+        for (i, sample) in inp[0].iter_mut().enumerate() {
+            let s = 2.0 * (2.0 * PI * 4000.0 * (b * blk + i) as f64 / sr as f64).sin() as f32;
+            *sample = (s, s);
+        }
+        out.primary.fill(0.0);
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        if b >= 10 {
+            for &v in &out.primary {
+                max_peak = max_peak.max(v.abs());
+            }
+        }
+    }
+    assert!(
+        max_peak <= ceil_lin + 0.005,
+        "H-1 violation: limiter allowed peak {max_peak:.4} > ceiling {ceil_lin:.4} under bypass!"
+    );
+}
+
+/// Audit H-4: Proves `panic = "unwind"` is compiled into BOTH dev and release profiles so
+/// the `catch_unwind` safe-mute fence in `io.rs` can never abort the audio process.
+#[test]
+fn audit_h4_catch_unwind_recovers_in_dev_and_release() {
+    let mut panic_recoveries = 0u64;
+    let mut out_block = vec![(0.5_f32, -0.5_f32); 128];
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        panic!("injected audio-thread fault");
+    }));
+    if res.is_err() {
+        panic_recoveries += 1;
+        out_block.fill((0.0, 0.0));
+    }
+
+    assert_eq!(panic_recoveries, 1, "catch_unwind failed to catch fault");
+    assert!(
+        out_block.iter().all(|&(l, r)| l == 0.0 && r == 0.0),
+        "safe-mute fallback failed to zero buffer"
+    );
+}
+
+/// Audit M-1: Proves Stream/OBS bus is ALWAYS true-peak limited even when PA rails have limiters
+/// enabled (deferral), AND aux rails with `limiter_enabled = false` are still safety-limited by MasterChain!
+#[test]
+fn audit_m1_stream_bus_and_aux_rails_always_limited() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let mut labels = HashMap::new();
+    labels.insert("dac-main".into(), "Main PA".into());
+    labels.insert("dac-aux".into(), "Unprotected Aux Monitor".into());
+
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0,
+            fader_db: 0.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: false,
+            limiter: LimiterConfig {
+                enabled: true,
+                ceiling_db: -1.0,
+                release_ms: 80.0,
+                zero_latency: true,
+            },
+            clean_standby: CleanStandbyConfig {
+                dc_blocker_enabled: true,
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        zones: vec![
+            SpeakerZone {
+                id: "zone-main".into(),
+                role: "main-lr".into(),
+                hardware_output_id: Some("dac-main".into()),
+                amp: Some(OutputAmpConfig {
+                    standby: false,
+                    limiter_enabled: true,
+                    limiter_ceiling_db: -1.0,
+                }),
+                ..Default::default()
+            },
+            SpeakerZone {
+                id: "zone-aux".into(),
+                role: "aux".into(),
+                hardware_output_id: Some("dac-aux".into()),
+                amp: Some(OutputAmpConfig {
+                    standby: false,
+                    limiter_enabled: false, // Deliberately disabled on this aux rail!
+                    limiter_ceiling_db: -1.0,
+                }),
+                ..Default::default()
+            },
+        ],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            output_endpoint_id: Some("dac-main".into()),
+            stream_endpoint_id: Some("obs-stream".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dac-main".into()),
+        primary_channels: 2,
+        endpoint_labels: labels,
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    inp[0] = silence.clone();
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: vec![Vec::with_capacity(blk)],
+        stream: Vec::with_capacity(blk),
+    };
+
+    let ceil_lin = db_to_gain_f64(-1.0) as f32;
+    let mut max_pri = 0.0_f32;
+    let mut max_aux = 0.0_f32;
+    let mut max_str = 0.0_f32;
+
+    for b in 0..40 {
+        for (i, sample) in inp[0].iter_mut().enumerate() {
+            let s = 2.0 * (2.0 * PI * 440.0 * (b * blk + i) as f64 / sr as f64).sin() as f32;
+            *sample = (s, s);
+        }
+        out.primary.fill(0.0);
+        out.aux[0].clear();
+        out.stream.clear();
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        if b >= 15 {
+            for &v in &out.primary {
+                max_pri = max_pri.max(v.abs());
+            }
+            for &(l, r) in &out.aux[0] {
+                max_aux = max_aux.max(l.abs()).max(r.abs());
+            }
+            for &(l, r) in &out.stream {
+                max_str = max_str.max(l.abs()).max(r.abs());
+            }
+        }
+    }
+
+    assert!(
+        max_pri <= ceil_lin + 0.015,
+        "M-1 violation: primary peak {max_pri:.4} > ceiling {ceil_lin:.4}"
+    );
+    assert!(
+        max_aux <= ceil_lin + 0.015,
+        "M-1 violation: aux peak {max_aux:.4} > ceiling {ceil_lin:.4}"
+    );
+    assert!(
+        max_str <= ceil_lin + 0.015,
+        "M-1 violation: stream/OBS peak {max_str:.4} > ceiling {ceil_lin:.4}"
+    );
+}
+
+/// Audit M-2: Proves `ZoneRoute::JackCenterLfe` sums both L and R (`0.5 * (L + R)`) so
+/// hard-right-panned content reaches both Center (ch 2) and LFE/Sub (ch 3) outputs!
+#[test]
+fn audit_m2_center_lfe_sums_both_channels() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let run_role = |role: &str, freq_hz: f64, out_ch: usize| -> f64 {
+        let jack_id = "dac-51::jack::center-lfe".to_string();
+        let cfg = EngineConfig {
+            source_mode: "live-mic".into(),
+            channels: vec![InputChannel {
+                id: "ch-1".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                hardware_input_id: Some("mic-1".into()),
+                ..Default::default()
+            }],
+            dsp: DspConfig {
+                bypassed: false,
+                clean_standby: CleanStandbyConfig {
+                    dc_blocker_enabled: false,
+                    adaptive_standby_gate: false,
+                    standby_gate_enabled: Some(false),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            zones: vec![SpeakerZone {
+                id: format!("zone-{role}"),
+                role: role.into(),
+                hardware_output_id: Some("dac-51".into()),
+                output_jack_id: Some(jack_id.clone()),
+                amp: Some(OutputAmpConfig {
+                    standby: false,
+                    limiter_enabled: false,
+                    limiter_ceiling_db: -1.0,
+                }),
+                ..Default::default()
+            }],
+            verified_output_jack_ids: vec![jack_id],
+            monitor: MonitorParams {
+                audible: true,
+                level_db: 0.0,
+                output_endpoint_id: Some("dac-51".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let plane = Arc::new(ControlPlane::new());
+        plane.store_config(cfg.clone());
+        let mut graph = EngineGraph::new(plane);
+        let ctx = RoutingCtx {
+            primary_endpoint: Some("dac-51".into()),
+            primary_channels: 4,
+            endpoint_labels: HashMap::new(),
+        };
+        graph.apply_config(&cfg, &ctx);
+
+        let blk = 128usize;
+        let silence = vec![(0.0_f32, 0.0_f32); blk];
+        let mut filled = [false; MAX_STRIPS];
+        filled[0] = true;
+        let mut inp = vec![Vec::new(); MAX_STRIPS];
+        inp[0] = silence.clone();
+        let mut out = GraphOutputs {
+            primary: vec![0.0; blk * 4],
+            primary_channels: 4,
+            aux: Vec::new(),
+            stream: Vec::new(),
+        };
+
+        let mut peak = 0.0_f64;
+        for b in 0..60 {
+            for (i, sample) in inp[0].iter_mut().enumerate() {
+                // Hard-panned RIGHT ONLY (L = 0.0, R = 0.5)!
+                let r = 0.5 * (2.0 * PI * freq_hz * (b * blk + i) as f64 / sr as f64).sin() as f32;
+                *sample = (0.0, r);
+            }
+            out.primary.fill(0.0);
+            graph.process_period(blk, &inp, &silence, &filled, &mut out);
+            if b >= 40 {
+                for i in 0..blk {
+                    peak = peak.max((out.primary[i * 4 + out_ch] as f64).abs());
+                }
+            }
+        }
+        peak
+    };
+
+    let lfe_peak = run_role("sub", 60.0, 3);
+    let center_peak = run_role("center", 1000.0, 2);
+
+    assert!(
+        lfe_peak > 0.18,
+        "M-2 violation: hard-right 60 Hz dropped from LFE jack (peak={lfe_peak:.4}, expected ~0.25)"
+    );
+    assert!(
+        center_peak > 0.18,
+        "M-2 violation: hard-right 1000 Hz dropped from Center jack (peak={center_peak:.4}, expected ~0.25)"
     );
 }

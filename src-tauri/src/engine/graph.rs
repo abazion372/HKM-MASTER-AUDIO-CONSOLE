@@ -79,6 +79,8 @@ pub struct EngineGraph {
     tone_gain: Smoother,
     monitor_gain: Smoother,
     stream_gain: Smoother,
+    /// Dedicated broadcast True-Peak Limiter for the pre-rail OBS/Stream bus (M-1).
+    stream_limiter: TruePeakLimiter,
     // routing state
     primary_channels: usize,
     source_mode: String,
@@ -136,6 +138,7 @@ impl EngineGraph {
             tone_gain: Smoother::new(0.0, 0.015),
             monitor_gain: Smoother::new(0.0, 0.015),
             stream_gain: Smoother::new(0.0, 0.015),
+            stream_limiter: TruePeakLimiter::new(fs),
             primary_channels: 2,
             source_mode,
             self_loopback_blocked: false,
@@ -218,6 +221,14 @@ impl EngineGraph {
         }
 
         self.master.apply(&cfg.dsp);
+
+        // Configure dedicated Stream/OBS True-Peak Limiter (always active even if PA defers!).
+        self.stream_limiter.set_zero_latency(cfg.dsp.limiter.zero_latency);
+        self.stream_limiter.configure(
+            true,
+            cfg.dsp.limiter.ceiling_db.clamp(-24.0, -0.3) as f32,
+            cfg.dsp.limiter.release_ms.clamp(40.0, 500.0) as f32,
+        );
 
         // All MAX_RAILS (32) rails are pre-allocated; rebind zone IDs in place (ZERO heap alloc!)
         let zone_n = cfg.zones.len().min(super::control::MAX_RAILS);
@@ -476,13 +487,25 @@ impl EngineGraph {
             }
         }
 
-        // 2. Master DSP Chain (defer brickwall limiter to primary OutputRail if active!)
+        // 2. Master DSP Chain (defer brickwall limiter ONLY when >=1 active physical rail exists
+        //    AND every active physical rail has its own true-peak limiter enabled — M-1!).
         let dsp_bypassed = self.master.is_bypassed();
-        let defer_limiter_to_zone = self
-            .primary_rail_idx
-            .and_then(|idx| self.rails.get(idx))
-            .map(|r| r.limiter_enabled())
-            .unwrap_or(false);
+        let mut any_physical_rail = false;
+        let mut all_physical_rails_limited = true;
+        for rail_idx in 0..self.active_rail_count {
+            let route = self
+                .routes
+                .get(rail_idx)
+                .unwrap_or(&ZoneRoute::Virtual);
+            if !matches!(route, ZoneRoute::Virtual) {
+                any_physical_rail = true;
+                if !self.rails[rail_idx].limiter_enabled() {
+                    all_physical_rails_limited = false;
+                    break;
+                }
+            }
+        }
+        let defer_limiter_to_zone = any_physical_rail && all_physical_rails_limited;
 
         self.master_out.clear();
         self.master_out.resize(n, (0.0, 0.0));
@@ -617,8 +640,11 @@ impl EngineGraph {
                     for (i, s) in self.rail_scratch.iter().enumerate() {
                         let base = (offset + i) * ch;
                         if base + 3 < out.primary.len() {
-                            let mut l = s.0;
-                            let mut r = s.0;
+                            // Equal-amplitude L+R mono sum before LPF/HPF so hard-panned right
+                            // content reaches Center & LFE jacks accurately (M-2).
+                            let mono = 0.5 * (s.0 + s.1);
+                            let mut l = mono;
+                            let mut r = mono;
                             if is_sub {
                                 self.fc_lpf.process(&mut l, &mut r);
                                 out.primary[base + 3] = l;
@@ -659,7 +685,7 @@ impl EngineGraph {
             }
         }
 
-        // 5. Per-sample smoothed Stream/OBS Bus
+        // 5. Per-sample smoothed Stream/OBS Bus + Dedicated Broadcast True-Peak Limiter (M-1)
         let stream_on = cfg
             .monitor
             .stream_endpoint_id
@@ -669,9 +695,16 @@ impl EngineGraph {
             && !cfg.monitor.emergency_mute;
         self.stream_gain.set_target(if stream_on { 1.0 } else { 0.0 });
         let a_str = self.stream_gain.sample_alpha(fs);
+        let s_start = out.stream.len();
         for &(ml, mr) in self.master_out.iter() {
             let sg = self.stream_gain.next_sample(a_str) as f32;
             out.stream.push((ml * sg, mr * sg));
+        }
+        let stream_slice = &mut out.stream[s_start..];
+        if !stream_on && self.stream_gain.is_settled() && block_peak_abs(stream_slice) < SILENCE_THRESH {
+            self.stream_limiter.warm_bypass_block(stream_slice);
+        } else {
+            self.stream_limiter.process_block(stream_slice);
         }
 
         // 6. Publish lock-free atomic meters

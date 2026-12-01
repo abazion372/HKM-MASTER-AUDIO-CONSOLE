@@ -514,6 +514,10 @@ fn default_standby_hold() -> f64 {
     2000.0
 }
 
+fn default_ui_zoom() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VcaGroupModel {
     pub name: String,
@@ -698,6 +702,12 @@ pub struct ConsoleState {
     /// Loudness Compliance Target (`0`: EBU -23, `1`: ATSC -24, `2`: LIVE -16, `3`: STREAM -14)
     #[serde(default)]
     pub loudness_target_preset: u8,
+    /// Interactive UI Zoom factor (`0.85..=1.50`, default `1.0` = 100%)
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f32,
+    /// Broadcast Spectrum Meter Bridge mode (`0` = HYBRID, `1` = CURVE, `2` = SEG LED)
+    #[serde(default)]
+    pub spectrum_mode: u8,
 }
 
 impl Default for ConsoleState {
@@ -761,6 +771,8 @@ impl Default for ConsoleState {
             standby_gate_threshold_db: -58.0,
             standby_gate_hold_ms: 2000.0,
             loudness_target_preset: 0,
+            ui_zoom: 1.0,
+            spectrum_mode: 0,
         }
     }
 }
@@ -1401,6 +1413,12 @@ impl ConsoleState {
                         z.compile_fir_kernel(48_000);
                     }
                 }
+                parsed.ui_zoom = if parsed.ui_zoom.is_finite() {
+                    parsed.ui_zoom.clamp(0.85, 1.50)
+                } else {
+                    1.0
+                };
+                parsed.spectrum_mode = parsed.spectrum_mode.min(2);
                 parsed.ensure_vca_defaults();
                 return parsed;
             }
@@ -1409,11 +1427,22 @@ impl ConsoleState {
     }
 
     pub fn save_to_disk(&self) -> Result<(), String> {
+        use std::io::Write;
         let path = Self::session_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, json).map_err(|e| e.to_string())
+        let tmp_path = path.with_extension("json.tmp");
+        let bak_path = path.with_extension("json.bak");
+        {
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        if path.exists() {
+            let _ = std::fs::copy(&path, &bak_path);
+        }
+        std::fs::rename(&tmp_path, &path).map_err(|e| e.to_string())
     }
 }

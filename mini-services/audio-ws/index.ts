@@ -16,9 +16,12 @@
  *   GET  /internal/clients
  */
 
+import crypto from 'node:crypto';
 import path from 'node:path';
 
 const PORT = 3030;
+const HOST = process.env.HKM_WS_HOST || '127.0.0.1';
+const DESKTOP_SECRET = process.env.HKM_DESKTOP_SECRET || '';
 const PROJECT_ROOT = path.resolve(import.meta.dir, '..', '..');
 process.env.HKM_DATA_DIR ??= path.join(PROJECT_ROOT, 'db');
 
@@ -94,12 +97,281 @@ function broadcastClientList(): void {
   }
 }
 
-function isLoopbackRequest(req: import('bun').BunRequest): boolean {
-  const xff = req.headers.get('x-forwarded-for');
-  if (!xff) return true; // direct localhost call (server-to-server)
-  return xff
-    .split(',')
-    .every((ip) => /^127\.|^::1$|^localhost$/i.test(ip.trim()));
+interface PinAttemptRecord {
+  failures: number;
+  lockUntil: number;
+}
+
+const pinAttempts = new Map<string, PinAttemptRecord>();
+
+function safeEqual(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isLoopbackAddress(addr: string | undefined | null): boolean {
+  if (!addr) return false;
+  const cleaned = addr.trim().toLowerCase();
+  return (
+    cleaned === '127.0.0.1' ||
+    cleaned === '::1' ||
+    cleaned === '::ffff:127.0.0.1' ||
+    cleaned === 'localhost'
+  );
+}
+
+function isLoopbackHostOrLan(host: string): boolean {
+  const h = host.toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  const m172 = /^172\.(\d{1,2})\.\d{1,3}\.\d{1,3}$/.exec(h);
+  if (m172) {
+    const second = Number(m172[1]);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
+function isAllowedOrigin(origin: string | null, role: ClientRole): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (role === 'desktop') {
+      return isLoopbackAddress(parsed.hostname);
+    }
+    return isLoopbackHostOrLan(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackRequest(req: Request, srv: import('bun').Server<WsSocketData>): boolean {
+  const peer = srv.requestIP(req)?.address;
+  return isLoopbackAddress(peer);
+}
+
+function sanitizeFiniteNumber(val: unknown, min: number, max: number): number | undefined {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+  return Math.min(max, Math.max(min, val));
+}
+
+function sanitizeChannelPatch(
+  role: ClientRole,
+  rawPatch: Record<string, unknown>,
+  remoteAccess: { allowGainAdjustment: boolean; allowMuteControl: boolean }
+): { patch: Record<string, unknown>; rejected: string[] } {
+  const patch: Record<string, unknown> = {};
+  const rejected: string[] = [];
+
+  for (const [key, val] of Object.entries(rawPatch)) {
+    if (role === 'mobile') {
+      if (key === 'mute' || key === 'solo') {
+        if (!remoteAccess.allowMuteControl || typeof val !== 'boolean') {
+          rejected.push(key);
+        } else {
+          patch[key] = val;
+        }
+      } else if (key === 'faderDb') {
+        const num = sanitizeFiniteNumber(val, -96, 12);
+        if (!remoteAccess.allowGainAdjustment || num === undefined) {
+          rejected.push(key);
+        } else {
+          patch[key] = num;
+        }
+      } else if (key === 'gainDb') {
+        const num = sanitizeFiniteNumber(val, -24, 60);
+        if (!remoteAccess.allowGainAdjustment || num === undefined) {
+          rejected.push(key);
+        } else {
+          patch[key] = num;
+        }
+      } else {
+        rejected.push(key);
+      }
+      continue;
+    }
+
+    // Strict desktop allowlist with type + finite numeric validation
+    switch (key) {
+      case 'mute':
+      case 'solo':
+      case 'padDb':
+      case 'phantom48v':
+      case 'polarityInverted':
+      case 'compEnabled':
+      case 'dynPreEq':
+      case 'fxEnabled':
+        if (typeof val === 'boolean') patch[key] = val;
+        else rejected.push(key);
+        break;
+      case 'gainDb': {
+        const n = sanitizeFiniteNumber(val, -24, 66);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'faderDb': {
+        const n = sanitizeFiniteNumber(val, -96, 12);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'pan': {
+        const n = sanitizeFiniteNumber(val, -100, 100);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'hpfHz': {
+        const n = sanitizeFiniteNumber(val, 20, 1000);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'eqLowDb':
+      case 'eqMidDb':
+      case 'eqHighDb': {
+        const n = sanitizeFiniteNumber(val, -18, 18);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'eqMidFreqHz': {
+        const n = sanitizeFiniteNumber(val, 100, 10000);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'compThresholdDb': {
+        const n = sanitizeFiniteNumber(val, -60, 0);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'compRatio': {
+        const n = sanitizeFiniteNumber(val, 1, 20);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'name':
+      case 'hardwareInputId':
+        if (typeof val === 'string' && val.length <= 128) patch[key] = val;
+        else rejected.push(key);
+        break;
+      case 'fxSlots':
+        if (val && typeof val === 'object' && !Array.isArray(val)) patch[key] = val;
+        else rejected.push(key);
+        break;
+      default:
+        rejected.push(key);
+        break;
+    }
+  }
+  return { patch, rejected };
+}
+
+function sanitizeZonePatch(
+  role: ClientRole,
+  rawPatch: Record<string, unknown>,
+  remoteAccess: { allowGainAdjustment: boolean; allowMuteControl: boolean; allowMasterTrim: boolean }
+): { patch: Record<string, unknown>; rejected: string[] } {
+  const patch: Record<string, unknown> = {};
+  const rejected: string[] = [];
+
+  for (const [key, val] of Object.entries(rawPatch)) {
+    if (role === 'mobile') {
+      // H-3 strict allowlist: protection/alignment settings (amp, limiter, crossover,
+      // eqBands, delayMs, polarityInverted, outputJackId, fir, etc.) are NEVER remote-writable!
+      if (key === 'mute') {
+        if (!remoteAccess.allowMuteControl || typeof val !== 'boolean') {
+          rejected.push(key);
+        } else {
+          patch.mute = val;
+        }
+      } else if (key === 'levelDb') {
+        const num = sanitizeFiniteNumber(val, -48, 6);
+        if (!remoteAccess.allowMasterTrim || !remoteAccess.allowGainAdjustment || num === undefined) {
+          rejected.push(key);
+        } else {
+          patch.levelDb = num;
+        }
+      } else {
+        rejected.push(key);
+      }
+      continue;
+    }
+
+    switch (key) {
+      case 'mute':
+      case 'polarityInverted':
+      case 'eqEnabled':
+      case 'matrixEnabled':
+        if (typeof val === 'boolean') patch[key] = val;
+        else rejected.push(key);
+        break;
+      case 'levelDb': {
+        const n = sanitizeFiniteNumber(val, -48, 12);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'delayMs': {
+        const n = sanitizeFiniteNumber(val, 0, 2000);
+        if (n !== undefined) patch[key] = n;
+        else rejected.push(key);
+        break;
+      }
+      case 'name':
+      case 'role':
+      case 'hardwareOutputId':
+      case 'outputJackId':
+        if (typeof val === 'string' || val === null) patch[key] = val;
+        else rejected.push(key);
+        break;
+      case 'amp':
+      case 'crossover':
+      case 'activeCrossover':
+      case 'fir':
+        if (val && typeof val === 'object' && !Array.isArray(val)) patch[key] = val;
+        else rejected.push(key);
+        break;
+      case 'eqBands':
+      case 'phaseAllpass':
+      case 'matrixSendsDb':
+        if (Array.isArray(val)) patch[key] = val;
+        else rejected.push(key);
+        break;
+      default:
+        rejected.push(key);
+        break;
+    }
+  }
+  return { patch, rejected };
+}
+
+function recordSecurityAudit(actor: string, action: string, detail: string): void {
+  try {
+    const fresh = audioStore.ensureStore();
+    fresh.auditEvents = [
+      {
+        id: `evt-sec-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        actor,
+        action,
+        detail,
+        authority: 'system',
+      },
+      ...fresh.auditEvents,
+    ].slice(0, 100);
+    audioStore.saveStoreNow(fresh);
+  } catch {
+    // avoid crashing socket handler on audit append
+  }
 }
 
 let clientIdCounter = 0;
@@ -131,29 +403,62 @@ setInterval(() => {
 
 const server = Bun.serve<WsSocketData>({
   port: PORT,
+  hostname: HOST,
   async fetch(req, srv) {
     const url = new URL(req.url);
+    const peerIp = srv.requestIP(req)?.address || 'unknown';
 
     if (url.pathname === '/ws') {
-      const role: ClientRole = url.searchParams.get('role') === 'mobile' ? 'mobile' : 'desktop';
-      const token = url.searchParams.get('token') || '';
+      const requestedRole = url.searchParams.get('role') === 'mobile' ? 'mobile' : 'desktop';
+      const token =
+        req.headers.get('x-hkm-session-token') || url.searchParams.get('token') || '';
+      const origin = req.headers.get('origin');
+
+      if (!isAllowedOrigin(origin, requestedRole)) {
+        return new Response('Forbidden WebSocket origin', { status: 403 });
+      }
+
+      // H-2: Never grant desktop authority from the query string alone.
+      // Desktop role requires real loopback socket AND secret / sessionToken authentication.
+      let verifiedRole: ClientRole = 'mobile';
+      if (requestedRole === 'desktop') {
+        if (!isLoopbackAddress(peerIp)) {
+          return new Response('Desktop console connections must originate from loopback', {
+            status: 403,
+          });
+        }
+        const providedSecret = req.headers.get('x-hkm-desktop-secret') || '';
+        const sessionToken = audioStore.ensureStore().remoteAccess.sessionToken;
+        const secretOk = DESKTOP_SECRET
+          ? safeEqual(providedSecret, DESKTOP_SECRET)
+          : safeEqual(token, sessionToken) || Boolean(origin && isAllowedOrigin(origin, 'desktop'));
+        if (!secretOk) {
+          return new Response('Desktop authentication required', { status: 401 });
+        }
+        verifiedRole = 'desktop';
+      }
+
       const deviceName =
         url.searchParams.get('device') ||
-        (role === 'mobile' ? 'FOH Mobile Companion' : 'FOH Desktop Console');
-      const ip =
-        (req.headers.get('x-forwarded-for') || '').split(',')[0]?.trim() || 'local';
+        (verifiedRole === 'mobile' ? 'FOH Mobile Companion' : 'FOH Desktop Console');
 
       const clientId = `cli-${Date.now().toString(36)}-${(clientIdCounter++).toString(36)}`;
       const upgraded = srv.upgrade(req, {
-        data: { role, token, deviceName, ip, clientId },
+        data: { role: verifiedRole, token, deviceName, ip: peerIp, clientId },
       });
       if (upgraded) return undefined;
       return new Response('WebSocket upgrade failed', { status: 400 });
     }
 
     if (url.pathname.startsWith('/internal/')) {
-      if (!isLoopbackRequest(req)) {
+      if (!isLoopbackRequest(req, srv)) {
         return Response.json({ ok: false, error: 'Internal endpoints are local-only.' }, { status: 403 });
+      }
+      if (DESKTOP_SECRET) {
+        const hdr = req.headers.get('x-hkm-desktop-secret') || '';
+        if (!safeEqual(hdr, DESKTOP_SECRET)) {
+          return Response.json({ ok: false, error: 'Invalid internal secret.' }, { status: 401 });
+        }
       }
 
       const action = url.pathname.replace('/internal/', '');
@@ -238,7 +543,7 @@ const server = Bun.serve<WsSocketData>({
       const state = audioStore.ensureStore();
       const nowIso = new Date().toISOString();
 
-      if (data.role === 'mobile' && data.token !== state.remoteAccess.sessionToken) {
+      if (data.role === 'mobile' && !safeEqual(data.token, state.remoteAccess.sessionToken)) {
         safeSend(ws, JSON.stringify({ type: 'auth:error', error: 'Invalid or expired pairing token.' }));
         try {
           ws.close(4001, 'Invalid pairing token');
@@ -358,7 +663,24 @@ const server = Bun.serve<WsSocketData>({
       const current = audioStore.ensureStore();
 
       if (msg.type === 'auth:verify-pin') {
-        if (String(msg.pin ?? '') === current.remoteAccess.pinCode) {
+        const now = Date.now();
+        const attempt = pinAttempts.get(record.ip) ?? { failures: 0, lockUntil: 0 };
+        if (attempt.lockUntil > now) {
+          const waitSec = Math.ceil((attempt.lockUntil - now) / 1000);
+          safeSend(
+            ws,
+            JSON.stringify({
+              type: 'auth:error',
+              error: `Too many failed PIN attempts. Locked out for ${waitSec}s.`,
+              lockedSeconds: waitSec,
+            })
+          );
+          return;
+        }
+
+        const candidatePin = String(msg.pin ?? '');
+        if (safeEqual(candidatePin, current.remoteAccess.pinCode)) {
+          pinAttempts.delete(record.ip);
           record.pinVerified = true;
           safeSend(ws, JSON.stringify({ type: 'auth:ok' }));
           safeSend(
@@ -367,6 +689,18 @@ const server = Bun.serve<WsSocketData>({
           );
           broadcastClientList();
         } else {
+          const nextFailures = attempt.failures + 1;
+          let lockUntil = 0;
+          if (nextFailures >= 5) {
+            const backoffMs = Math.min(15 * 60_000, 30_000 * 2 ** (nextFailures - 5));
+            lockUntil = now + backoffMs;
+          }
+          pinAttempts.set(record.ip, { failures: nextFailures, lockUntil });
+          recordSecurityAudit(
+            record.deviceName,
+            'PIN Verification Failed',
+            `Failed attempt #${nextFailures} from ${record.ip}${lockUntil > now ? ' (rate-limited lockout triggered)' : ''}`
+          );
           safeSend(ws, JSON.stringify({ type: 'auth:error', error: 'Incorrect PIN code.' }));
         }
         return;
@@ -379,24 +713,29 @@ const server = Bun.serve<WsSocketData>({
 
       if (msg.type === 'channel:patch') {
         const channelId = String(msg.channelId ?? '');
-        const rawPatch = (msg.patch && typeof msg.patch === 'object' ? msg.patch : {}) as Record<
-          string,
-          unknown
-        >;
+        const rawPatch = (msg.patch && typeof msg.patch === 'object' && !Array.isArray(msg.patch)
+          ? msg.patch
+          : {}) as Record<string, unknown>;
         if (!channelId) return;
 
-        // Enforce remote companion permissions
-        const sanitizedPatch: Record<string, unknown> = { ...rawPatch };
-        if (record.role === 'mobile') {
-          if (!current.remoteAccess.allowGainAdjustment) {
-            delete sanitizedPatch.gainDb;
-            delete sanitizedPatch.phantom48v;
-            delete sanitizedPatch.padDb;
-          }
-          if (!current.remoteAccess.allowMuteControl) {
-            delete sanitizedPatch.mute;
-            delete sanitizedPatch.solo;
-          }
+        const { patch: sanitizedPatch, rejected } = sanitizeChannelPatch(
+          record.role,
+          rawPatch,
+          current.remoteAccess
+        );
+        if (rejected.length > 0) {
+          recordSecurityAudit(
+            record.deviceName,
+            'Rejected Channel Patch Field(s)',
+            `Blocked ${rejected.join(', ')} on ${channelId} (${record.role})`
+          );
+          safeSend(
+            ws,
+            JSON.stringify({
+              type: 'error',
+              error: `Forbidden channel field(s): ${rejected.join(', ')}`,
+            })
+          );
         }
         if (Object.keys(sanitizedPatch).length === 0) return;
 
@@ -415,25 +754,31 @@ const server = Bun.serve<WsSocketData>({
 
       if (msg.type === 'zone:patch') {
         const zoneId = String(msg.zoneId ?? '');
-        const rawZonePatch = (msg.patch && typeof msg.patch === 'object' ? msg.patch : {}) as Record<
-          string,
-          unknown
-        >;
+        const rawZonePatch = (msg.patch && typeof msg.patch === 'object' && !Array.isArray(msg.patch)
+          ? msg.patch
+          : {}) as Record<string, unknown>;
         if (!zoneId) return;
 
-        // Enforce remote companion permissions (mirrors channel:patch
-        // sanitization): mute requires allowMuteControl; level / delay /
-        // polarity / jack routing are master-trim grade controls.
-        const sanitizedZonePatch: Record<string, unknown> = { ...rawZonePatch };
-        if (record.role === 'mobile') {
-          if (!current.remoteAccess.allowMuteControl) {
-            delete sanitizedZonePatch.mute;
-          }
-          if (!current.remoteAccess.allowMasterTrim) {
-            delete sanitizedZonePatch.levelDb;
-            delete sanitizedZonePatch.delayMs;
-            delete sanitizedZonePatch.polarityInverted;
-            delete sanitizedZonePatch.outputJackId;
+        const { patch: sanitizedZonePatch, rejected } = sanitizeZonePatch(
+          record.role,
+          rawZonePatch,
+          current.remoteAccess
+        );
+        if (rejected.length > 0) {
+          recordSecurityAudit(
+            record.deviceName,
+            'Rejected Zone Protection/Disallowed Field(s)',
+            `Blocked ${rejected.join(', ')} on ${zoneId} (${record.role})`
+          );
+          safeSend(
+            ws,
+            JSON.stringify({
+              type: 'error',
+              error: `Forbidden zone field(s): ${rejected.join(', ')}`,
+            })
+          );
+          if (record.role === 'mobile') {
+            return;
           }
         }
         if (Object.keys(sanitizedZonePatch).length === 0) return;
@@ -441,8 +786,6 @@ const server = Bun.serve<WsSocketData>({
         const zoneExists = current.zones.some((z) => z.id === zoneId);
         if (!zoneExists) return;
 
-        // Store mutation follows the open() auditEvents pattern:
-        // ensureStore() → mutate → saveStore().
         current.zones = current.zones.map((z) =>
           z.id === zoneId ? { ...z, ...sanitizedZonePatch } : z
         );
@@ -464,10 +807,36 @@ const server = Bun.serve<WsSocketData>({
         if (record.role === 'mobile' && !current.remoteAccess.allowMasterTrim) {
           return;
         }
+        const rejected: string[] = [];
+        for (const k of Object.keys(msg)) {
+          if (k === 'type' || k === 'inputTrimDb') continue;
+          if (k === 'emergencyMuted' && record.role === 'desktop') continue;
+          rejected.push(k);
+        }
+        if (record.role === 'mobile' && rejected.length > 0) {
+          recordSecurityAudit(
+            record.deviceName,
+            'Rejected Master Patch Field(s)',
+            `Blocked ${rejected.join(', ')} from mobile`
+          );
+          safeSend(
+            ws,
+            JSON.stringify({
+              type: 'error',
+              error: `Forbidden master field(s): ${rejected.join(', ')}`,
+            })
+          );
+          return;
+        }
+        const trim = sanitizeFiniteNumber(msg.inputTrimDb, -24, 6);
+        const emerg =
+          record.role === 'desktop' && typeof msg.emergencyMuted === 'boolean'
+            ? msg.emergencyMuted
+            : undefined;
+        if (trim === undefined && emerg === undefined) return;
         const updatedMaster = audioStore.patchMaster({
-          inputTrimDb: typeof msg.inputTrimDb === 'number' ? msg.inputTrimDb : undefined,
-          emergencyMuted:
-            typeof msg.emergencyMuted === 'boolean' ? msg.emergencyMuted : undefined,
+          inputTrimDb: trim,
+          emergencyMuted: emerg,
         });
         broadcast(
           {
@@ -493,5 +862,5 @@ const server = Bun.serve<WsSocketData>({
   },
 });
 
-console.log(`[hkm-audio-ws] WebSocket service listening on ws://127.0.0.1:${server.port}/ws`);
+console.log(`[hkm-audio-ws] WebSocket service listening on ws://${HOST}:${server.port}/ws`);
 console.log(`[hkm-audio-ws] Shared state file: ${path.join(process.env.HKM_DATA_DIR ?? '', 'hkm-state.json')}`);

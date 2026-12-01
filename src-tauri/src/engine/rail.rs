@@ -548,7 +548,14 @@ impl OutputRail {
         );
     }
 
-    /// Process one <=128-frame chunk in place with per-sample smoothing & true wire bypass.
+    /// Process one <=128-frame chunk in place with click-free creative bypass.
+    ///
+    /// **Safety-critical split (H-1):**
+    /// - *Creative voicing* (20-band EQ, FIR room voicing) is bypassed cleanly when `dsp_bypassed` is true.
+    /// - *Loudspeaker protection & alignment* (protective HPF/LPF, phase all-pass, 3-way LR24 crossover,
+    ///   time alignment delay, mute/standby/invalid-passband silence, amp trim/polarity, and final 4x
+    ///   oversampled True-Peak Limiter) ALWAYS stay in path so no bypassed toggle can send full-range or
+    ///   unlimited program into a protected driver.
     pub fn process(&mut self, block: &mut [(f32, f32)], dt: f32, dsp_bypassed: bool) {
         if block.is_empty() {
             return;
@@ -613,65 +620,66 @@ impl OutputRail {
             self.sleeping = false;
         }
 
-        // Fast bit-exact wire bypass once crossfade settles (zero EQ/xover/limiter CPU!)
-        // Keeps delay & limiter lookahead rings continuously warm so un-bypass NEVER scratches!
+        // Phase 1: Creative voicing stages ONLY (20-band EQ + optional FIR) — safely bypassable!
         if dsp_bypassed
             && self.chain_gate.is_settled()
             && self.chain_gate.value_f64() < 1e-6
             && self.bypass_wire.is_settled()
         {
             self.was_in_fast_bypass = true;
-            for (l, r) in block.iter_mut() {
-                let _ = self.amp_gain.next_sample(a_amp);
-                let bm = self.bypass_mute_gain.next_sample(a_bmute) as f32;
-                *l *= bm;
-                *r *= bm;
+            for _ in 0..block.len() {
+                let _ = self.chain_gate.next_sample(a_chain);
+                let _ = self.bypass_wire.next_sample(a_wire);
+                let _ = self.bypass_mute_gain.next_sample(a_bmute);
             }
-            self.delay.warm_passthrough(block);
-            self.limiter.warm_bypass_block(block);
-            self.meter.feed(block);
-            self.clipping = self.meter.read_peak_db() >= -0.2;
-            return;
-        }
+        } else {
+            // Transitioning out of settled creative bypass: flush stale creative EQ/FIR states
+            // cleanly BEFORE crossfading wet in from 0.000 (ZERO un-bypass pop/scratch!)
+            if self.was_in_fast_bypass {
+                self.was_in_fast_bypass = false;
+                for band in self.eq.iter_mut() {
+                    band.reset_and_snap();
+                }
+                if let Some(fir) = self.fir.as_mut() {
+                    fir.reset();
+                }
+            }
 
-        // Transitioning out of settled fast bypass: flush stale EQ/crossover states
-        // cleanly BEFORE crossfading wet in from 0.000 (ZERO un-bypass pop/scratch!)
-        if self.was_in_fast_bypass {
-            self.was_in_fast_bypass = false;
+            let need_blend = !self.chain_gate.is_settled()
+                || !self.bypass_wire.is_settled()
+                || self.bypass_wire.value_f64() > 1e-6;
+            if need_blend {
+                self.dry_scratch.clear();
+                self.dry_scratch.extend_from_slice(block);
+            }
+
             for band in self.eq.iter_mut() {
-                band.reset_and_snap();
-            }
-            for s in self.hpf.iter_mut() {
-                s.reset_and_snap();
-            }
-            for s in self.lpf.iter_mut() {
-                s.reset_and_snap();
-            }
-            for s in self.phase_ap.iter_mut() {
-                s.reset_and_snap();
-            }
-            if let Some(tw) = self.three_way.as_mut() {
-                tw.reset();
+                if band.is_active_or_modulating() {
+                    band.tick(dt);
+                    band.process_block(block);
+                }
             }
             if let Some(fir) = self.fir.as_mut() {
-                fir.reset();
+                fir.process_block(block, fs);
+            }
+
+            if need_blend {
+                for (i, (wl, wr)) in block.iter_mut().enumerate() {
+                    let cg = self.chain_gate.next_sample(a_chain) as f32;
+                    let wg = self.bypass_wire.next_sample(a_wire) as f32;
+                    let _ = self.bypass_mute_gain.next_sample(a_bmute);
+                    let (dl, dr) = self.dry_scratch[i];
+                    *wl = *wl * cg + dl * wg;
+                    *wr = *wr * cg + dr * wg;
+                }
+            } else {
+                for _ in 0..block.len() {
+                    let _ = self.bypass_mute_gain.next_sample(a_bmute);
+                }
             }
         }
 
-        let need_blend = !self.chain_gate.is_settled()
-            || !self.bypass_wire.is_settled()
-            || self.bypass_wire.value_f64() > 1e-6;
-        if need_blend {
-            self.dry_scratch.clear();
-            self.dry_scratch.extend_from_slice(block);
-        }
-
-        for band in self.eq.iter_mut() {
-            if band.is_active_or_modulating() {
-                band.tick(dt);
-                band.process_block(block);
-            }
-        }
+        // Phase 2: Loudspeaker Protection, Alignment & Final Limiting (NEVER bypassed by global DSP toggle!)
         for s in self.hpf.iter_mut() {
             if s.is_active_or_modulating() {
                 s.tick(dt);
@@ -693,12 +701,9 @@ impl OutputRail {
         if let Some(tw) = self.three_way.as_mut() {
             tw.process(block, fs);
         }
-        if let Some(fir) = self.fir.as_mut() {
-            fir.process_block(block, fs);
-        }
         self.delay.process_block(block);
 
-        // Per-sample smoothed Amp Gain STRICTLY BEFORE TruePeakLimiter!
+        // Per-sample smoothed Amp Gain (includes mute/standby/invalid-passband silence & polarity)
         for (l, r) in block.iter_mut() {
             let g = self.amp_gain.next_sample(a_amp) as f32;
             *l *= g;
@@ -707,22 +712,6 @@ impl OutputRail {
 
         // Mastering 4x Oversampled True-Peak Limiter (STRICTLY FINAL STAGE — zero DAC clipping!)
         self.limiter.process_block(block);
-
-        if need_blend {
-            for (i, (wl, wr)) in block.iter_mut().enumerate() {
-                let cg = self.chain_gate.next_sample(a_chain) as f32;
-                let wg = self.bypass_wire.next_sample(a_wire) as f32;
-                let bm = self.bypass_mute_gain.next_sample(a_bmute) as f32;
-                let (dl, dr) = self.dry_scratch[i];
-                *wl = *wl * cg + dl * wg * bm;
-                *wr = *wr * cg + dr * wg * bm;
-            }
-        } else {
-            // Keep bypass smoothers synced
-            for _ in 0..block.len() {
-                let _ = self.bypass_mute_gain.next_sample(a_bmute);
-            }
-        }
 
         self.meter.feed(block);
         self.clipping =

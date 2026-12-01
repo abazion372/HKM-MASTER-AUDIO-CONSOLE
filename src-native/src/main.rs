@@ -771,6 +771,41 @@ impl eframe::App for HkmNativeConsoleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
 
+        // Interactive UI Zoom hotkeys (`Ctrl` + `+`/`=`/`-`/`0`)
+        if !ctx.wants_keyboard_input() {
+            let mut zoom_delta = 0.0_f32;
+            let mut reset_zoom = false;
+            ctx.input(|i| {
+                if i.modifiers.command {
+                    if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                        zoom_delta += 0.10;
+                    }
+                    if i.key_pressed(egui::Key::Minus) {
+                        zoom_delta -= 0.10;
+                    }
+                    if i.key_pressed(egui::Key::Num0) {
+                        reset_zoom = true;
+                    }
+                }
+            });
+            if reset_zoom {
+                self.state.ui_zoom = 1.0;
+                let _ = self.state.save_to_disk();
+                self.set_toast("UI Zoom: 100%");
+            } else if zoom_delta.abs() > 1e-4 {
+                self.state.ui_zoom = ((self.state.ui_zoom + zoom_delta) * 20.0).round() / 20.0;
+                self.state.ui_zoom = self.state.ui_zoom.clamp(0.85, 1.50);
+                let _ = self.state.save_to_disk();
+                self.set_toast(format!("UI Zoom: {:.0}%", self.state.ui_zoom * 100.0));
+            }
+        }
+        let active_zoom = if self.state.ui_zoom.is_finite() {
+            self.state.ui_zoom.clamp(0.85, 1.50)
+        } else {
+            1.0
+        };
+        ctx.set_zoom_factor(active_zoom);
+
         self.drain_control_events();
 
         // Poll async room sweep result & auto-restore Exclusive mode if we paused it
@@ -886,6 +921,25 @@ impl eframe::App for HkmNativeConsoleApp {
                         }
                         ui.separator();
                         ui.checkbox(&mut self.show_control_room, "Show Control Room Desk");
+                        ui.separator();
+                        ui.menu_button("UI Zoom / Scale", |ui| {
+                            for (pct, z) in [
+                                ("85% Compact", 0.85_f32),
+                                ("100% Default", 1.00),
+                                ("115% Large", 1.15),
+                                ("125% Broadcast", 1.25),
+                                ("140% Comfort", 1.40),
+                                ("150% Max", 1.50),
+                            ] {
+                                let selected = (self.state.ui_zoom - z).abs() < 0.02;
+                                if ui.selectable_label(selected, pct).clicked() {
+                                    self.state.ui_zoom = z;
+                                    let _ = self.state.save_to_disk();
+                                    self.set_toast(format!("UI Zoom: {:.0}%", z * 100.0));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                     });
                     ui.menu_button(RichText::new("Tools").size(10.5).color(TEXT_SECONDARY), |ui| {
                         if ui.button("Broadcast Meter Bridge & Loudness").clicked() {
@@ -981,6 +1035,25 @@ impl eframe::App for HkmNativeConsoleApp {
 
                         if calrec_tactile_button(ui, "CTRL", self.show_control_room, CALREC_BLUE, false).clicked() {
                             self.show_control_room = !self.show_control_room;
+                        }
+
+                        // Compact UI Zoom Stepper (- | 100% | +)
+                        if calrec_tactile_button(ui, "+", false, CALREC_TEAL, false).clicked() {
+                            self.state.ui_zoom = (self.state.ui_zoom + 0.10).clamp(0.85, 1.50);
+                            let _ = self.state.save_to_disk();
+                            self.set_toast(format!("UI Zoom: {:.0}%", self.state.ui_zoom * 100.0));
+                        }
+                        let zoom_lbl = format!("{:.0}%", self.state.ui_zoom * 100.0);
+                        let zoom_custom = (self.state.ui_zoom - 1.0).abs() > 0.02;
+                        if calrec_tactile_button(ui, &zoom_lbl, zoom_custom, CALREC_TEAL, false).clicked() {
+                            self.state.ui_zoom = 1.0;
+                            let _ = self.state.save_to_disk();
+                            self.set_toast("UI Zoom: 100%");
+                        }
+                        if calrec_tactile_button(ui, "-", false, CALREC_TEAL, false).clicked() {
+                            self.state.ui_zoom = (self.state.ui_zoom - 0.10).clamp(0.85, 1.50);
+                            let _ = self.state.save_to_disk();
+                            self.set_toast(format!("UI Zoom: {:.0}%", self.state.ui_zoom * 100.0));
                         }
 
                         // Auto-Update Pill
@@ -1129,7 +1202,7 @@ impl eframe::App for HkmNativeConsoleApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("SHIFT: FINE  |  DBL-CLICK: UNITY  |  WHEEL: TRIM")
+                            RichText::new("CTRL +/-: ZOOM  |  SHIFT: FINE  |  DBL-CLICK: UNITY  |  WHEEL: TRIM")
                                 .monospace()
                                 .size(8.0)
                                 .color(TEXT_MUTED),
@@ -1173,12 +1246,21 @@ impl eframe::App for HkmNativeConsoleApp {
                         .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ctx, |ui| {
-                    self.render_control_room_sidebar(ui);
+                    if self.state.ui_zoom > 1.02 || ui.available_height() < 560.0 {
+                        egui::ScrollArea::vertical()
+                            .id_salt("hkm_ctrl_room_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.render_control_room_sidebar(ui);
+                            });
+                    } else {
+                        self.render_control_room_sidebar(ui);
+                    }
                 });
         }
 
         // -------------------------------------------------------------------
-        // 5. CENTER FIXED-VIEWPORT WORKSPACE (ZERO SCROLLING!)
+        // 5. CENTER WORKSPACE (Fixed-Viewport at 100%, Smooth Scroll When Zoomed)
         // -------------------------------------------------------------------
         egui::CentralPanel::default()
             .frame(
@@ -1187,143 +1269,171 @@ impl eframe::App for HkmNativeConsoleApp {
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ctx, |ui| {
-                if let Some(err) = self.last_error.clone() {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(230, 57, 70, 28))
-                        .stroke(Stroke::new(1.0_f32, CALREC_CRIMSON))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("AUDIO NOTICE: {err}")).monospace().size(9.5).color(CALREC_CRIMSON));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if calrec_tactile_button(ui, "DISMISS", false, CALREC_CRIMSON, false).clicked() {
-                                        self.last_error = None;
-                                    }
-                                });
-                            });
-                        });
-                    ui.add_space(5.0);
-                }
-
                 let mut rescan = false;
                 let mut save_now = false;
                 let mut trigger_sweep = false;
                 let mut navigate_to: Option<ConsoleTab> = None;
                 let mut toast_out: Option<String> = None;
 
-                let changed = match self.tab {
-                    ConsoleTab::Overview => {
-                        let a = render_overview_dashboard(
+                let avail_size = ui.available_size();
+                let need_scroll = self.state.ui_zoom > 1.02
+                    || avail_size.x < 980.0
+                    || avail_size.y < 560.0;
+
+                let mut changed = false;
+                let mut render_body = |ui: &mut egui::Ui| {
+                    if let Some(err) = self.last_error.clone() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(230, 57, 70, 28))
+                            .stroke(Stroke::new(1.0_f32, CALREC_CRIMSON))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("AUDIO NOTICE: {err}"))
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(CALREC_CRIMSON),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if calrec_tactile_button(ui, "DISMISS", false, CALREC_CRIMSON, false).clicked() {
+                                            self.last_error = None;
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(5.0);
+                    }
+
+                    changed = match self.tab {
+                        ConsoleTab::Overview => {
+                            let a = render_overview_dashboard(
+                                ui,
+                                &mut self.state,
+                                self.sel.locked,
+                                &self.meters,
+                                &self.telemetry,
+                                &self.diag,
+                                &self.hist,
+                                self.ram_mb,
+                                self.running,
+                                &self.render_mode,
+                                self.sample_rate,
+                            );
+                            if a.save_now {
+                                save_now = true;
+                            }
+                            if a.reset_unity {
+                                self.state.reset_clean_unity();
+                                toast_out = Some("Reset to clean unity gain".into());
+                            }
+                            if let Some(ch_i) = a.open_channel {
+                                self.sel.selected_channel = ch_i;
+                                self.sel.inputs_subtab = 1;
+                                navigate_to = Some(ConsoleTab::Inputs);
+                            }
+                            if a.open_calibration {
+                                self.sel.routing_subtab = 2;
+                                navigate_to = Some(ConsoleTab::Routing);
+                            }
+                            if let Some(t) = a.navigate_to {
+                                navigate_to = Some(t);
+                            }
+                            a.changed || a.reset_unity
+                        }
+                        ConsoleTab::Meters => render_meters_dashboard(
                             ui,
                             &mut self.state,
-                            self.sel.locked,
                             &self.meters,
                             &self.telemetry,
-                            &self.diag,
                             &self.hist,
+                            self.running,
+                        ),
+                        ConsoleTab::Inputs => render_workspace_inputs(
+                            ui,
+                            &mut self.state,
+                            &mut self.sel,
+                            &self.meters,
+                            self.running,
+                            self.sample_rate,
+                        ),
+                        ConsoleTab::Dsp => render_workspace_dsp(
+                            ui,
+                            &mut self.state,
+                            &mut self.sel,
+                            &self.meters,
+                            &self.telemetry,
+                            &self.spectrum,
+                            self.running,
+                        ),
+                        ConsoleTab::OutputEq => render_workspace_output_eq(
+                            ui,
+                            &mut self.state,
+                            &mut self.sel,
+                            &self.spectrum,
+                            self.sample_rate,
+                        ),
+                        ConsoleTab::Crossover => render_workspace_crossover(
+                            ui,
+                            &mut self.state,
+                            &mut self.sel,
+                            &self.spectrum,
+                            self.sample_rate,
+                        ),
+                        ConsoleTab::Outputs => render_workspace_outputs(
+                            ui,
+                            &mut self.state,
+                            &mut self.sel,
+                            &self.meters,
+                            self.running,
+                            &mut navigate_to,
+                        ),
+                        ConsoleTab::Routing => render_workspace_routing(
+                            ui,
+                            &mut self.state,
+                            &mut self.sel,
+                            &mut self.cal,
+                            &self.devices,
+                            &self.meters,
+                            &self.diag,
                             self.ram_mb,
                             self.running,
                             &self.render_mode,
                             self.sample_rate,
-                        );
-                        if a.save_now {
-                            save_now = true;
-                        }
-                        if a.reset_unity {
-                            self.state.reset_clean_unity();
-                            toast_out = Some("Reset to clean unity gain".into());
-                        }
-                        if let Some(ch_i) = a.open_channel {
-                            self.sel.selected_channel = ch_i;
-                            self.sel.inputs_subtab = 1;
-                            navigate_to = Some(ConsoleTab::Inputs);
-                        }
-                        if a.open_calibration {
-                            self.sel.routing_subtab = 2;
-                            navigate_to = Some(ConsoleTab::Routing);
-                        }
-                        if let Some(t) = a.navigate_to {
-                            navigate_to = Some(t);
-                        }
-                        a.changed || a.reset_unity
-                    }
-                    ConsoleTab::Meters => render_meters_dashboard(
-                        ui,
-                        &mut self.state,
-                        &self.meters,
-                        &self.telemetry,
-                        &self.hist,
-                        self.running,
-                    ),
-                    ConsoleTab::Inputs => render_workspace_inputs(
-                        ui,
-                        &mut self.state,
-                        &mut self.sel,
-                        &self.meters,
-                        self.running,
-                        self.sample_rate,
-                    ),
-                    ConsoleTab::Dsp => render_workspace_dsp(
-                        ui,
-                        &mut self.state,
-                        &mut self.sel,
-                        &self.meters,
-                        &self.telemetry,
-                        &self.spectrum,
-                        self.running,
-                    ),
-                    ConsoleTab::OutputEq => render_workspace_output_eq(
-                        ui,
-                        &mut self.state,
-                        &mut self.sel,
-                        &self.spectrum,
-                        self.sample_rate,
-                    ),
-                    ConsoleTab::Crossover => render_workspace_crossover(
-                        ui,
-                        &mut self.state,
-                        &mut self.sel,
-                        &self.spectrum,
-                        self.sample_rate,
-                    ),
-                    ConsoleTab::Outputs => render_workspace_outputs(
-                        ui,
-                        &mut self.state,
-                        &mut self.sel,
-                        &self.meters,
-                        self.running,
-                        &mut navigate_to,
-                    ),
-                    ConsoleTab::Routing => render_workspace_routing(
-                        ui,
-                        &mut self.state,
-                        &mut self.sel,
-                        &mut self.cal,
-                        &self.devices,
-                        &self.meters,
-                        &self.diag,
-                        self.ram_mb,
-                        self.running,
-                        &self.render_mode,
-                        self.sample_rate,
-                        &mut rescan,
-                        &mut save_now,
-                        &mut trigger_sweep,
-                        &mut navigate_to,
-                        &mut toast_out,
-                    ),
-                    ConsoleTab::Shows => render_shows_dashboard(
-                        ui,
-                        &mut self.state,
-                        self.sel.locked,
-                        &mut self.sel.new_memory_name,
-                        &mut self.sel.recall_scope,
-                        &mut self.sel.undo_memory,
-                        &mut save_now,
-                        &mut toast_out,
-                    ),
+                            &mut rescan,
+                            &mut save_now,
+                            &mut trigger_sweep,
+                            &mut navigate_to,
+                            &mut toast_out,
+                        ),
+                        ConsoleTab::Shows => render_shows_dashboard(
+                            ui,
+                            &mut self.state,
+                            self.sel.locked,
+                            &mut self.sel.new_memory_name,
+                            &mut self.sel.recall_scope,
+                            &mut self.sel.undo_memory,
+                            &mut save_now,
+                            &mut toast_out,
+                        ),
+                    };
                 };
+
+                if need_scroll {
+                    egui::ScrollArea::both()
+                        .id_salt("hkm_center_zoom_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let min_w = avail_size.x.max(980.0);
+                            let min_h = avail_size.y.max(580.0);
+                            ui.allocate_ui(Vec2::new(min_w, min_h), |ui| {
+                                render_body(ui);
+                            });
+                        });
+                } else {
+                    render_body(ui);
+                }
 
                 if let Some(target) = navigate_to {
                     self.tab = target;

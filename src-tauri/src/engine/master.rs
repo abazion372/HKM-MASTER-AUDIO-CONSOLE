@@ -438,7 +438,8 @@ impl MasterChain {
         } else {
             80.0
         };
-        self.limiter.configure(!dsp.bypassed, ceil, rel);
+        // Creative DSP bypass NEVER turns off protective peak limiting!
+        self.limiter.configure(l.enabled, ceil, rel);
     }
 
     /// Process one <=128-frame chunk: bus in -> master out.
@@ -523,7 +524,11 @@ impl MasterChain {
             }
             let n = bus.len().min(out.len());
             self.master_delay.warm_passthrough(&out[..n]);
-            self.limiter.warm_bypass_block(&out[..n]);
+            if !defer_limiter_to_zone {
+                self.limiter.process_block(&mut out[..n]);
+            } else {
+                self.limiter.warm_bypass_block(&out[..n]);
+            }
             self.post_meter.feed(&out[..n]);
             for s in out[..n].iter() {
                 self.post_l_meter.push_sample(s.0);

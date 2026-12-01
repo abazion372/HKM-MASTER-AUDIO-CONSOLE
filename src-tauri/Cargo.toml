@@ -68,5 +68,5 @@ lto = true
 # Real-time DSP (sinc resampling, FFT convolution, biquad banks) needs
 # throughput, not small binaries.
 opt-level = 3
-panic = "abort"
+panic = "unwind"
 strip = true
