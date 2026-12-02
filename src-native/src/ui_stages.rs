@@ -3000,10 +3000,13 @@ pub fn render_workspace_routing(
                 });
 
                 console_panel(ui, right_w, total_h, Some(ACCENT_BLUE), |ui| {
-                    let has_multichannel_hw = devices
-                        .iter()
-                        .any(|d| d.direction == "render" && d.channels > 2)
-                        || state.zones.iter().any(|z| z.hw_channels > 2);
+                    let has_multichannel_hw = devices.iter().any(|d| {
+                        d.direction == "render"
+                            && d.channels > 2
+                            && !crate::engine::graph::is_virtual_cable_label(&d.label)
+                    }) || state.zones.iter().any(|z| {
+                        z.hw_channels > 2 && !crate::engine::graph::is_virtual_cable_label(&z.name)
+                    });
                     let pb_per = 6usize;
                     let pb_banks = state.zones.len().div_ceil(pb_per).max(1);
                     if sel.patchbay_zone_bank >= pb_banks {
@@ -3577,7 +3580,7 @@ pub fn render_workspace_routing(
                         ("Optional Linear-Phase FIR", format!("{max_fir_ms:.2} ms"), ACCENT_BLUE_BRIGHT),
                         ("TOTAL DSP DELAY", format!("{total_dsp:.2} ms"), if total_dsp == 0.0 { ACCENT_EMERALD } else { ACCENT_AMBER }),
                         ("Active Driver Mode", format!("{} @ {} Hz", render_mode.to_uppercase(), sample_rate), TEXT_PRIMARY),
-                        ("WASAPI Capture / Aux Rings", "16 ms primary | 20 ms ±0.25 ms lock".into(), ACCENT_TEAL),
+                        ("WASAPI Capture / Aux Rings", "40 ms primary | 30 ms ±0.25 ms lock".into(), ACCENT_TEAL),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).size(10.0).color(TEXT_SECONDARY));

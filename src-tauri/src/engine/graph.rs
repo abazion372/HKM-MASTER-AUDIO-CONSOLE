@@ -52,12 +52,14 @@ pub struct RoutingCtx {
     pub endpoint_labels: HashMap<String, String>,
 }
 
-/// Virtual-cable heuristic (same regex family the web router used).
+/// Virtual-cable heuristic (protects VB-Cable / VoiceMeeter from isolation mutes & aux loops).
 pub fn is_virtual_cable_label(label: &str) -> bool {
     let l = label.to_ascii_lowercase();
     l.contains("vb-audio")
         || l.contains("vbaudio")
         || l.contains("cable in")
+        || l.contains("cable input")
+        || l.contains("cable out")
         || l.contains("virtual cable")
         || l.contains("voicemeeter")
 }

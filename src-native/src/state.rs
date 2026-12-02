@@ -1479,8 +1479,9 @@ impl ConsoleState {
             let is_primary = dev.id == self.output_endpoint_id;
             let hw_ch = dev.channels.max(2);
             let hw_sr = dev.sample_rate.max(44_100);
+            let is_vcab = crate::engine::graph::is_virtual_cable_label(&dev.label);
 
-            if hw_ch > 2 && self.multichannel_discrete_mode {
+            if !is_vcab && hw_ch > 2 && self.multichannel_discrete_mode {
                 let count = (hw_ch as usize).min(16);
                 for ch_idx in 0..count {
                     let prefix = format!("ch-{}-", ch_idx + 1);
@@ -1516,7 +1517,7 @@ impl ConsoleState {
                         ));
                     }
                 }
-            } else if hw_ch > 2 {
+            } else if !is_vcab && hw_ch > 2 {
                 let pair_count = (hw_ch as usize).min(16).div_ceil(2);
                 for p_idx in 0..pair_count {
                     let c0 = p_idx * 2;

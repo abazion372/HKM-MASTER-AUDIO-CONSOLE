@@ -439,15 +439,21 @@ impl NativeEngine {
                         let l = labels.get(&ep).cloned().unwrap_or_else(|| ep.clone());
                         (Some(ep), l)
                     };
-                    if let Ok(mut sink) = io::start_sink(ep_arg, lbl, self.plane.clone()) {
-                        let worker = sink.take_worker();
-                        if running
-                            .primary
-                            .send_hot_cmd(io::PrimaryHotCmd::SetStreamSink(Some(worker)))
-                        {
-                            running.stream_sink = Some(sink);
-                        } else {
-                            sink.stop();
+                    match io::start_sink(ep_arg, lbl, self.plane.clone()) {
+                        Ok(mut sink) => {
+                            let worker = sink.take_worker();
+                            if running
+                                .primary
+                                .send_hot_cmd(io::PrimaryHotCmd::SetStreamSink(Some(worker)))
+                            {
+                                running.stream_sink = Some(sink);
+                            } else {
+                                sink.stop();
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[hkm-audio] hot stream sink unavailable: {err}");
+                            warnings.push(format!("Stream output unavailable: {err}"));
                         }
                     }
                 }
@@ -922,10 +928,22 @@ impl NativeEngine {
                     .find(|d| d.id == stream_ep && d.direction == "render")
                 {
                     let label = dev.label.clone();
-                    stream_sink = io::start_sink(Some(dev.id.clone()), label, self.plane.clone()).ok();
+                    match io::start_sink(Some(dev.id.clone()), label, self.plane.clone()) {
+                        Ok(s) => stream_sink = Some(s),
+                        Err(err) => {
+                            eprintln!("[hkm-audio] stream sink '{stream_ep}' unavailable: {err}");
+                            capture_warnings.push(format!("Stream output unavailable: {err}"));
+                        }
+                    }
                 }
             } else if stream_ep == "default" && primary_endpoint.is_some() {
-                stream_sink = io::start_sink(None, "Stream (default output)".into(), self.plane.clone()).ok();
+                match io::start_sink(None, "Stream (default output)".into(), self.plane.clone()) {
+                    Ok(s) => stream_sink = Some(s),
+                    Err(err) => {
+                        eprintln!("[hkm-audio] default stream sink unavailable: {err}");
+                        capture_warnings.push(format!("Stream output unavailable: {err}"));
+                    }
+                }
             }
         }
 

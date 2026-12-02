@@ -384,6 +384,7 @@ struct IsolationWatcher {
 pub struct SourceIsolation {
     enabled: AtomicBool,
     muted_system_sounds: AtomicBool,
+    healed_virtual_cables: AtomicBool,
     muted_pids: Mutex<HashSet<u32>>,
     watcher: Mutex<Option<IsolationWatcher>>,
 }
@@ -401,6 +402,7 @@ impl SourceIsolation {
 
     pub fn set_enabled(&self, enable: bool) -> u32 {
         if enable {
+            self.healed_virtual_cables.store(false, Ordering::Release);
             let count = isolate_other_sessions(self, None);
             self.enabled.store(true, Ordering::Relaxed);
             self.spawn_watcher();
@@ -467,51 +469,87 @@ impl SourceIsolation {
     }
 }
 
-/// Ensures HKM's own Windows Volume Mixer session is never left muted.
-/// Must be called from an MTA worker thread (never the GUI STA thread!).
+#[cfg(windows)]
+fn virtual_cable_endpoint_ids() -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let _ = wasapi::initialize_mta();
+    let Ok(enumerator) = wasapi::DeviceEnumerator::new() else {
+        return ids;
+    };
+    let Ok(col) = enumerator.get_device_collection(wasapi::Direction::Render) else {
+        return ids;
+    };
+    let count = col.get_nbr_devices().unwrap_or(0);
+    for idx in 0..count {
+        let Ok(dev) = col.get_device_at_index(idx) else {
+            continue;
+        };
+        if let (Ok(id), Ok(label)) = (dev.get_id(), dev.get_friendlyname()) {
+            if crate::engine::graph::is_virtual_cable_label(&label) {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
+#[cfg(windows)]
+fn device_id_string(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    unsafe {
+        let Ok(pwstr) = device.GetId() else {
+            return None;
+        };
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        s
+    }
+}
+
+/// Ensures HKM's own Windows Volume Mixer session is never left muted across all
+/// active render endpoints, AND self-heals any virtual cable sessions (`CABLE Input`)
+/// left muted by earlier aggressive isolation passes.
 pub fn ensure_self_sessions_unmuted() {
     #[cfg(windows)]
     {
         use windows::core::Interface;
         use windows::Win32::Media::Audio::{
-            eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-            ISimpleAudioVolume, MMDeviceEnumerator,
+            IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume,
         };
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
-        };
+        use windows::Win32::System::Com::CLSCTX_ALL;
 
+        let Some(enumerator) = create_mta_enumerator() else {
+            return;
+        };
+        let vcab_ids = virtual_cable_endpoint_ids();
         let self_pid = std::process::id();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            else {
-                return;
-            };
-            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-                return;
-            };
-            let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
-                return;
-            };
-            let Ok(list) = mgr.GetSessionEnumerator() else {
-                return;
-            };
-            let count = list.GetCount().unwrap_or(0);
-            for i in 0..count {
-                let Ok(ctrl) = list.GetSession(i) else {
+            for device in active_render_devices(&enumerator) {
+                let is_vcab = device_id_string(&device)
+                    .map(|id| vcab_ids.contains(&id))
+                    .unwrap_or(false);
+                let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
                     continue;
                 };
-                let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                let Ok(list) = mgr.GetSessionEnumerator() else {
                     continue;
                 };
-                if ctrl2.GetProcessId().unwrap_or(0) != self_pid {
-                    continue;
-                }
-                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
-                    if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
-                        let _ = vol.SetMute(false, std::ptr::null());
+                let count = list.GetCount().unwrap_or(0);
+                for i in 0..count {
+                    let Ok(ctrl) = list.GetSession(i) else {
+                        continue;
+                    };
+                    let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                        continue;
+                    };
+                    let pid = ctrl2.GetProcessId().unwrap_or(0);
+                    if !is_vcab && pid != self_pid {
+                        continue;
+                    }
+                    if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                        if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                            let _ = vol.SetMute(false, std::ptr::null());
+                        }
                     }
                 }
             }
@@ -575,10 +613,15 @@ fn isolate_other_sessions(
         },
     };
 
+    let vcab_ids = virtual_cable_endpoint_ids();
+    let heal_vcab = !iso.healed_virtual_cables.swap(true, Ordering::AcqRel);
     let mut muted_count = 0u32;
     let self_pid = std::process::id();
     unsafe {
         for device in active_render_devices(enumerator) {
+            let is_vcab = device_id_string(&device)
+                .map(|id| vcab_ids.contains(&id))
+                .unwrap_or(false);
             let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(
                 windows::Win32::System::Com::CLSCTX_ALL,
                 None,
@@ -600,6 +643,14 @@ fn isolate_other_sessions(
                 let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
                     continue;
                 };
+                if is_vcab {
+                    // Virtual cables (`CABLE Input`, VoiceMeeter) act as app inputs into HKM.
+                    // NEVER mute apps feeding them, and self-heal once on activation!
+                    if heal_vcab && vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                        let _ = vol.SetMute(false, std::ptr::null());
+                    }
+                    continue;
+                }
                 if pid == self_pid {
                     // Guarantee HKM's own playback session is NEVER muted!
                     if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {

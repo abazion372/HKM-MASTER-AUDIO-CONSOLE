@@ -642,24 +642,36 @@ fn open_capture_shared(endpoint_id: Option<&str>, _loopback: bool) -> Result<Ope
             .get_default_device(wasapi::Direction::Capture)
             .map_err(|e| format!("default capture device unavailable: {e}"))?,
     };
-    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
-    let mix = client.get_mixformat().map_err(|e| e.to_string())?;
-    let mode = wasapi::StreamMode::EventsShared {
-        autoconvert: false,
-        buffer_duration_hns: 800_000, // 80 ms capture cushion (0 ms added latency, bursts/DPC immune)
-    };
-    client
-        .initialize_client(&mix, wasapi::Direction::Capture, mode, None)
-        .map_err(|e| format!("capture init failed: {e}"))?;
-    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-    let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
-    Ok(OpenStream {
-        client,
-        format: waveformat_to_device(&mix),
-        buffer_frames,
-        event,
-        mode: "shared",
-    })
+    let mut last_err = String::new();
+    for &buf_hns in &[800_000i64, 500_000, 200_000, 0] {
+        let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+            continue;
+        };
+        let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) else {
+            continue;
+        };
+        let mode = wasapi::StreamMode::EventsShared {
+            autoconvert: false,
+            buffer_duration_hns: buf_hns,
+        };
+        match client.initialize_client(&mix, wasapi::Direction::Capture, mode, None) {
+            Ok(()) => {
+                let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                return Ok(OpenStream {
+                    client,
+                    format: waveformat_to_device(&mix),
+                    buffer_frames,
+                    event,
+                    mode: "shared",
+                });
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(format!("capture init failed: {last_err}"))
 }
 
 #[cfg(windows)]
@@ -678,35 +690,37 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
 
     let mut last_err = String::new();
     for (store, valid, st, rate, dev_sample, align) in attempts {
-        let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, include_tree)
-        {
-            Ok(c) => c,
-            Err(e) => return Err(format!("process loopback activation failed: {e}")),
-        };
-        let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, 2, None);
-        let mode = wasapi::StreamMode::EventsShared {
-            autoconvert: false,
-            buffer_duration_hns: 800_000, // 80 ms loopback cushion
-        };
-        match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
-            Ok(()) => {
-                let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-                let buffer_frames = client.get_buffer_size().unwrap_or(960);
-                return Ok(OpenStream {
-                    client,
-                    format: DeviceFormat {
-                        sample: dev_sample,
-                        channels: 2,
-                        sample_rate: rate,
-                        block_align: align,
-                    },
-                    buffer_frames,
-                    event,
-                    mode: "process-loopback",
-                });
-            }
-            Err(e) => {
-                last_err = e.to_string();
+        for &buf_hns in &[800_000i64, 200_000] {
+            let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, include_tree)
+            {
+                Ok(c) => c,
+                Err(e) => return Err(format!("process loopback activation failed: {e}")),
+            };
+            let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, 2, None);
+            let mode = wasapi::StreamMode::EventsShared {
+                autoconvert: false,
+                buffer_duration_hns: buf_hns,
+            };
+            match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
+                Ok(()) => {
+                    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                    let buffer_frames = client.get_buffer_size().unwrap_or(960);
+                    return Ok(OpenStream {
+                        client,
+                        format: DeviceFormat {
+                            sample: dev_sample,
+                            channels: 2,
+                            sample_rate: rate,
+                            block_align: align,
+                        },
+                        buffer_frames,
+                        event,
+                        mode: "process-loopback",
+                    });
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
             }
         }
     }
@@ -740,36 +754,54 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
             .get_default_device(wasapi::Direction::Render)
             .map_err(|e| format!("default render device unavailable: {e}"))?,
     };
-    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
-    // Request WASAPI RAW stream mode (bypasses glitch-prone Realtek/Dolby/Nahimic/Waves OEM APOs!)
-    let _ = client.set_properties(
-        wasapi::AudioClientProperties::new()
-            .set_category(wasapi::StreamCategory::Media)
-            .set_option(wasapi::StreamOption::Raw),
-    );
-    let mix = client.get_mixformat().map_err(|e| e.to_string())?;
-    client
-        .initialize_client(
-            &mix,
-            wasapi::Direction::Render,
-            wasapi::StreamMode::EventsShared {
-                autoconvert: false,
-                // 60 ms shared DMA buffer absorbs Windows AC/DC power-transition DPC
-                // spikes and heavy background app bursts cleanly without interfering!
-                buffer_duration_hns: 600_000,
-            },
-            None,
-        )
-        .map_err(|e| format!("shared render init failed: {e}"))?;
-    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-    let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
-    Ok(OpenStream {
-        client,
-        format: waveformat_to_device(&mix),
-        buffer_frames,
-        event,
-        mode: "shared",
-    })
+    let label = device.get_friendlyname().unwrap_or_default();
+    let low_lbl = label.to_ascii_lowercase();
+    let allow_raw = !super::graph::is_virtual_cable_label(&label)
+        && !low_lbl.contains("bluetooth")
+        && !low_lbl.contains("hands-free");
+    let attempts: &[(bool, i64)] = if allow_raw {
+        &[(true, 600_000), (false, 600_000), (false, 200_000), (false, 0)]
+    } else {
+        &[(false, 400_000), (false, 200_000), (false, 0)]
+    };
+
+    let mut last_err = String::new();
+    for &(try_raw, buf_hns) in attempts {
+        let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+            continue;
+        };
+        if try_raw {
+            let _ = client.set_properties(
+                wasapi::AudioClientProperties::new()
+                    .set_category(wasapi::StreamCategory::Media)
+                    .set_option(wasapi::StreamOption::Raw),
+            );
+        }
+        let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) else {
+            continue;
+        };
+        let mode = wasapi::StreamMode::EventsShared {
+            autoconvert: false,
+            buffer_duration_hns: buf_hns,
+        };
+        match client.initialize_client(&mix, wasapi::Direction::Render, mode, None) {
+            Ok(()) => {
+                let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                return Ok(OpenStream {
+                    client,
+                    format: waveformat_to_device(&mix),
+                    buffer_frames,
+                    event,
+                    mode: "shared",
+                });
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    Err(format!("shared render init failed: {last_err}"))
 }
 
 #[cfg(windows)]

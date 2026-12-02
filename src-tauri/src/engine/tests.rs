@@ -4305,5 +4305,36 @@ fn audit_shared_40ms_capture_ring_absorbs_30ms_os_stall_zero_underruns() {
     );
 }
 
+#[test]
+fn audit_virtual_cable_detection_protects_cable_input_and_leaves_speakers_isolated() {
+    use super::graph::is_virtual_cable_label;
+
+    for vcab in [
+        "CABLE Input (VB-Audio Virtual Cable)",
+        "CABLE In 16ch (VB-Audio Virtual Cable)",
+        "CABLE Output (VB-Audio Virtual Cable)",
+        "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+        "Hi-Fi Cable Input (VB-Audio Virtual Cable)",
+    ] {
+        assert!(
+            is_virtual_cable_label(vcab),
+            "Expected '{vcab}' to be recognized as virtual cable (must NEVER be isolation-muted or split as 5.1!)"
+        );
+    }
+
+    for spk in [
+        "Surface Omnisonic Speakers (Surface High Definition Audio)",
+        "Headphones (GL-009)",
+        "Sound Blaster AE-5 Plus 5.1",
+        "Speakers (Realtek(R) Audio)",
+    ] {
+        assert!(
+            !is_virtual_cable_label(spk),
+            "Physical speaker '{spk}' misclassified as virtual cable!"
+        );
+    }
+}
+
+
 
 

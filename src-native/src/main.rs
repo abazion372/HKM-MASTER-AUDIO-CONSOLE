@@ -998,7 +998,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             self.show_update_modal = true;
                             ui.close_menu();
                         }
-                        if ui.button("About HKM Audio System v2.0").clicked() {
+                        if ui.button(format!("About HKM Audio System v{CURRENT_VERSION}")).clicked() {
                             self.show_about_modal = true;
                             ui.close_menu();
                         }
