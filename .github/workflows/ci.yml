@@ -60,10 +60,16 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('src-native/Cargo.lock', 'src-tauri/Cargo.toml') }}
 
       - name: Clippy (all targets, deny warnings)
-        run: cargo clippy --manifest-path src-native/Cargo.toml --all-targets -- -D warnings
+        run: |
+          cargo clippy --manifest-path src-obs-plugin/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path src-native/Cargo.toml --all-targets -- -D warnings
 
       - name: DSP & Console Unit Tests (dev)
-        run: cargo test --manifest-path src-native/Cargo.toml -- --test-threads=1
+        run: |
+          cargo test --manifest-path src-obs-plugin/Cargo.toml
+          cargo test --manifest-path src-native/Cargo.toml -- --test-threads=1
 
       - name: DSP & Console Unit Tests (release)
-        run: cargo test --release --manifest-path src-native/Cargo.toml -- --test-threads=1
+        run: |
+          cargo test --release --manifest-path src-obs-plugin/Cargo.toml
+          cargo test --release --manifest-path src-native/Cargo.toml -- --test-threads=1

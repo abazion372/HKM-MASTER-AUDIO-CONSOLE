@@ -1,12 +1,14 @@
-//! Studio Lossless WAV Recorder (Zero-Drop Real-Time Ring + Background Writer).
+//! Studio Lossless Recorder (FLAC & WAV — Zero-Drop Real-Time Ring + Background Writer).
 //!
 //! Architecture:
 //! - Audio thread interacts ONLY with `RecorderTap` (wait-free `rtrb::Producer<(f32, f32)>`
 //!   + atomics): zero locks, zero disk I/O, zero allocations on the DSP callback thread.
-//! - Dedicated background writer thread (`hkm-wav-writer`) drains the 6-second lock-free
-//!   ring into a buffered RIFF/WAVE file, applies TPDF dither for 16-bit/24-bit integer
-//!   masters, flushes & updates RIFF/data chunk sizes every ~2 seconds for crash safety,
-//!   and writes exact final chunk sizes cleanly on stop or Drop.
+//! - Dedicated background writer thread (`hkm-rec-writer`) drains the 6-second lock-free
+//!   ring into either:
+//!     * Pure-Rust streaming **FLAC** (`flac_codec::encode::FlacSampleWriter`, 24-bit or 16-bit
+//!       with TPDF dither — bit-exact lossless, typically 45–55% smaller than WAV), or
+//!     * Broadcast **RIFF/WAVE** (`Wav24Bit`, `Wav32Float`, `Wav16Bit`), patching header chunk
+//!       sizes every ~2 seconds for crash safety and finalizing on stop or Drop.
 
 use super::dsp::TpdfDither;
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,8 @@ pub enum RecordFormat {
     Wav24Bit,
     Wav32Float,
     Wav16Bit,
+    Flac24Bit,
+    Flac16Bit,
 }
 
 impl RecordFormat {
@@ -31,21 +35,35 @@ impl RecordFormat {
             RecordFormat::Wav24Bit => "24-bit PCM WAV",
             RecordFormat::Wav32Float => "32-bit Float WAV",
             RecordFormat::Wav16Bit => "16-bit CD WAV",
+            RecordFormat::Flac24Bit => "24-bit Lossless FLAC (~50% lighter)",
+            RecordFormat::Flac16Bit => "16-bit Lossless FLAC (~50% lighter)",
         }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            RecordFormat::Flac24Bit | RecordFormat::Flac16Bit => "flac",
+            RecordFormat::Wav24Bit | RecordFormat::Wav32Float | RecordFormat::Wav16Bit => "wav",
+        }
+    }
+
+    pub fn is_flac(self) -> bool {
+        matches!(self, RecordFormat::Flac24Bit | RecordFormat::Flac16Bit)
     }
 
     pub fn format_tag(self) -> u16 {
         match self {
             RecordFormat::Wav32Float => 3, // IEEE_FLOAT
             RecordFormat::Wav24Bit | RecordFormat::Wav16Bit => 1, // PCM
+            RecordFormat::Flac24Bit | RecordFormat::Flac16Bit => 0,
         }
     }
 
     pub fn bits_per_sample(self) -> u16 {
         match self {
-            RecordFormat::Wav24Bit => 24,
+            RecordFormat::Wav24Bit | RecordFormat::Flac24Bit => 24,
             RecordFormat::Wav32Float => 32,
-            RecordFormat::Wav16Bit => 16,
+            RecordFormat::Wav16Bit | RecordFormat::Flac16Bit => 16,
         }
     }
 }
@@ -189,27 +207,22 @@ impl AudioRecorder {
             .map_err(|e| format!("Cannot create recording folder '{}': {e}", target_dir.display()))?;
 
         let base_name = timestamped_wav_stem();
-        let mut file_path = target_dir.join(format!("{base_name}.wav"));
+        let ext = format.extension();
+        let mut file_path = target_dir.join(format!("{base_name}.{ext}"));
         for suffix in 1..100u32 {
             if !file_path.exists() {
                 break;
             }
-            file_path = target_dir.join(format!("{base_name}_{suffix}.wav"));
+            file_path = target_dir.join(format!("{base_name}_{suffix}.{ext}"));
         }
-        let mut writer = BufWriter::with_capacity(
-            64 * 1024,
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&file_path)
-                .map_err(|e| format!("Cannot create WAV file '{}': {e}", file_path.display()))?,
-        );
-        write_wav_header(&mut writer, sr, format, 0)
-            .map_err(|e| format!("Failed writing WAV header: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed flushing initial WAV header: {e}"))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&file_path)
+            .map_err(|e| format!("Cannot create recording file '{}': {e}", file_path.display()))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
         let ring_frames = (sr as usize * 6).max(288_000);
         let (prod, mut cons) = rtrb::RingBuffer::<(f32, f32)>::new(ring_frames);
@@ -217,98 +230,187 @@ impl AudioRecorder {
         let shared_w = shared.clone();
         let path_w = file_path.clone();
 
-        let join = std::thread::Builder::new()
-            .name("hkm-wav-writer".into())
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || {
-                let mut dither = TpdfDither::new(true);
-                let mut raw_buf: Vec<u8> = Vec::with_capacity(16_384);
-                let mut data_bytes: u64 = 0;
-                let mut frames_total: u64 = 0;
-                let mut last_header_flush = Instant::now();
+        let join = if format.is_flac() {
+            shared.bytes_written.store(0, Ordering::Relaxed);
+            let cw = CountingWriter::new(writer, shared.clone());
+            let opts = flac_codec::encode::Options::fast().seektable_seconds(10);
+            let mut flac = flac_codec::encode::FlacSampleWriter::new(
+                cw,
+                opts,
+                sr,
+                u32::from(format.bits_per_sample()),
+                2,
+                None,
+            )
+            .map_err(|e| format!("Failed initializing FLAC encoder: {e}"))?;
 
-                loop {
-                    let stopping = shared_w.stop.load(Ordering::Acquire);
-                    let avail = cons.slots();
-                    if avail == 0 {
-                        if stopping {
-                            break;
+            std::thread::Builder::new()
+                .name("hkm-rec-writer".into())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let mut dither = TpdfDither::new(true);
+                    let mut pcm_i32: Vec<i32> = Vec::with_capacity(8192);
+                    let mut frames_total: u64 = 0;
+                    let bits = format.bits_per_sample();
+
+                    loop {
+                        let stopping = shared_w.stop.load(Ordering::Acquire);
+                        let avail = cons.slots();
+                        if avail == 0 {
+                            if stopping {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+
+                        let batch = avail.min(4096);
+                        pcm_i32.clear();
+                        for _ in 0..batch {
+                            let Ok((l, r)) = cons.pop() else {
+                                break;
+                            };
+                            for v in [l, r] {
+                                let sample = if bits == 24 {
+                                    let q = dither.quantize(v, 24);
+                                    ((q as f64) * 8_388_607.0).round() as i32
+                                } else {
+                                    let q = dither.quantize(v, 16);
+                                    ((q as f64) * 32_767.0).round() as i32
+                                };
+                                let clamped = if bits == 24 {
+                                    sample.clamp(-8_388_608, 8_388_607)
+                                } else {
+                                    sample.clamp(-32_768, 32_767)
+                                };
+                                pcm_i32.push(clamped);
+                            }
+                            frames_total += 1;
+                        }
+
+                        if !pcm_i32.is_empty() {
+                            if let Err(e) = flac.write(&pcm_i32) {
+                                if let Ok(mut g) = shared_w.last_error.lock() {
+                                    *g = Some(format!("FLAC encode failed: {e}"));
+                                }
+                                break;
+                            }
+                            shared_w.frames_written.store(frames_total, Ordering::Relaxed);
+                        }
+                    }
+
+                    if let Err(e) = flac.finalize() {
+                        if let Ok(mut g) = shared_w.last_error.lock() {
+                            *g = Some(format!("FLAC finalize failed: {e}"));
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed spawning FLAC writer thread: {e}"))?
+        } else {
+            write_wav_header(&mut writer, sr, format, 0)
+                .map_err(|e| format!("Failed writing WAV header: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Failed flushing initial WAV header: {e}"))?;
+
+            std::thread::Builder::new()
+                .name("hkm-rec-writer".into())
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || {
+                    let mut dither = TpdfDither::new(true);
+                    let mut raw_buf: Vec<u8> = Vec::with_capacity(16_384);
+                    let mut data_bytes: u64 = 0;
+                    let mut frames_total: u64 = 0;
+                    let mut last_header_flush = Instant::now();
+
+                    loop {
+                        let stopping = shared_w.stop.load(Ordering::Acquire);
+                        let avail = cons.slots();
+                        if avail == 0 {
+                            if stopping {
+                                break;
+                            }
+                            if last_header_flush.elapsed() >= Duration::from_secs(2) {
+                                if let Err(e) =
+                                    flush_and_patch_header(&mut writer, &path_w, sr, format, data_bytes)
+                                {
+                                    if let Ok(mut g) = shared_w.last_error.lock() {
+                                        *g = Some(e);
+                                    }
+                                }
+                                last_header_flush = Instant::now();
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+
+                        let batch = avail.min(4096);
+                        raw_buf.clear();
+                        for _ in 0..batch {
+                            let Ok((l, r)) = cons.pop() else {
+                                break;
+                            };
+                            match format {
+                                RecordFormat::Wav32Float => {
+                                    let sl = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
+                                    let sr_v = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
+                                    raw_buf.extend_from_slice(&sl.to_le_bytes());
+                                    raw_buf.extend_from_slice(&sr_v.to_le_bytes());
+                                }
+                                RecordFormat::Wav24Bit => {
+                                    for v in [l, r] {
+                                        let q = dither.quantize(v, 24);
+                                        let n = ((q as f64) * 8_388_607.0).round() as i32;
+                                        let i24 = n.clamp(-8_388_608, 8_388_607);
+                                        raw_buf.extend_from_slice(&i24.to_le_bytes()[..3]);
+                                    }
+                                }
+                                RecordFormat::Wav16Bit => {
+                                    for v in [l, r] {
+                                        let q = dither.quantize(v, 16);
+                                        let n = ((q as f64) * 32_767.0).round() as i32;
+                                        let i16_v = n.clamp(-32_768, 32_767) as i16;
+                                        raw_buf.extend_from_slice(&i16_v.to_le_bytes());
+                                    }
+                                }
+                                RecordFormat::Flac24Bit | RecordFormat::Flac16Bit => {}
+                            }
+                            frames_total += 1;
+                        }
+                        if !raw_buf.is_empty() {
+                            if let Err(e) = writer.write_all(&raw_buf) {
+                                if let Ok(mut g) = shared_w.last_error.lock() {
+                                    *g = Some(format!("WAV write failed: {e}"));
+                                }
+                                break;
+                            }
+                            data_bytes += raw_buf.len() as u64;
+                            shared_w.frames_written.store(frames_total, Ordering::Relaxed);
+                            shared_w
+                                .bytes_written
+                                .store(44 + data_bytes, Ordering::Relaxed);
                         }
                         if last_header_flush.elapsed() >= Duration::from_secs(2) {
-                            if let Err(e) = flush_and_patch_header(&mut writer, &path_w, sr, format, data_bytes) {
+                            if let Err(e) =
+                                flush_and_patch_header(&mut writer, &path_w, sr, format, data_bytes)
+                            {
                                 if let Ok(mut g) = shared_w.last_error.lock() {
                                     *g = Some(e);
                                 }
                             }
                             last_header_flush = Instant::now();
                         }
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
                     }
 
-                    let batch = avail.min(4096);
-                    raw_buf.clear();
-                    for _ in 0..batch {
-                        let Ok((l, r)) = cons.pop() else {
-                            break;
-                        };
-                        match format {
-                            RecordFormat::Wav32Float => {
-                                let sl = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
-                                let sr_v = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
-                                raw_buf.extend_from_slice(&sl.to_le_bytes());
-                                raw_buf.extend_from_slice(&sr_v.to_le_bytes());
-                            }
-                            RecordFormat::Wav24Bit => {
-                                for v in [l, r] {
-                                    let q = dither.quantize(v, 24);
-                                    let n = ((q as f64) * 8_388_607.0).round() as i32;
-                                    let i24 = n.clamp(-8_388_608, 8_388_607);
-                                    raw_buf.extend_from_slice(&i24.to_le_bytes()[..3]);
-                                }
-                            }
-                            RecordFormat::Wav16Bit => {
-                                for v in [l, r] {
-                                    let q = dither.quantize(v, 16);
-                                    let n = ((q as f64) * 32_767.0).round() as i32;
-                                    let i16_v = n.clamp(-32_768, 32_767) as i16;
-                                    raw_buf.extend_from_slice(&i16_v.to_le_bytes());
-                                }
-                            }
+                    // Finalize exact RIFF & data chunk sizes on stop
+                    if let Err(e) = flush_and_patch_header(&mut writer, &path_w, sr, format, data_bytes) {
+                        if let Ok(mut g) = shared_w.last_error.lock() {
+                            *g = Some(e);
                         }
-                        frames_total += 1;
                     }
-                    if !raw_buf.is_empty() {
-                        if let Err(e) = writer.write_all(&raw_buf) {
-                            if let Ok(mut g) = shared_w.last_error.lock() {
-                                *g = Some(format!("WAV write failed: {e}"));
-                            }
-                            break;
-                        }
-                        data_bytes += raw_buf.len() as u64;
-                        shared_w.frames_written.store(frames_total, Ordering::Relaxed);
-                        shared_w
-                            .bytes_written
-                            .store(44 + data_bytes, Ordering::Relaxed);
-                    }
-                    if last_header_flush.elapsed() >= Duration::from_secs(2) {
-                        if let Err(e) = flush_and_patch_header(&mut writer, &path_w, sr, format, data_bytes) {
-                            if let Ok(mut g) = shared_w.last_error.lock() {
-                                *g = Some(e);
-                            }
-                        }
-                        last_header_flush = Instant::now();
-                    }
-                }
-
-                // Finalize exact RIFF & data chunk sizes on stop
-                if let Err(e) = flush_and_patch_header(&mut writer, &path_w, sr, format, data_bytes) {
-                    if let Ok(mut g) = shared_w.last_error.lock() {
-                        *g = Some(e);
-                    }
-                }
-            })
-            .map_err(|e| format!("Failed spawning WAV writer thread: {e}"))?;
+                })
+                .map_err(|e| format!("Failed spawning WAV writer thread: {e}"))?
+        };
 
         let tap = RecorderTap {
             source,
@@ -371,6 +473,56 @@ impl AudioRecorder {
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
         self.stop_inner();
+    }
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    pos: u64,
+    max_len: u64,
+    shared: Arc<SharedRecState>,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W, shared: Arc<SharedRecState>) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            max_len: 0,
+            shared,
+        }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        if self.pos > self.max_len {
+            self.max_len = self.pos;
+            self.shared
+                .bytes_written
+                .store(self.max_len, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for CountingWriter<W> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let p = self.inner.seek(pos)?;
+        self.pos = p;
+        if self.pos > self.max_len {
+            self.max_len = self.pos;
+            self.shared
+                .bytes_written
+                .store(self.max_len, Ordering::Relaxed);
+        }
+        Ok(p)
     }
 }
 

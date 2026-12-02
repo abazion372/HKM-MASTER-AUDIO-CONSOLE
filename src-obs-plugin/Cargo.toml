@@ -1,0 +1,27 @@
+[package]
+name = "hkm-audio-source"
+version = "2.1.3"
+description = "Native OBS Studio audio source plugin for HKM Audio System (Direct Lock-Free Shared Memory Bridge)"
+authors = ["HKM Audio Systems"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "hkm_audio_source"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

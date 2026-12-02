@@ -201,6 +201,7 @@ mod win64_asio {
         feed_bufs: Vec<Vec<(f32, f32)>>,
         sinks: Vec<SinkWorker>,
         stream_sink: Option<SinkWorker>,
+        obs_shm: Option<super::super::obs_shm::ObsShmProducer>,
         config_generation: Arc<AtomicU64>,
         last_config_gen: u64,
         last_cfg: Option<Arc<EngineConfig>>,
@@ -447,6 +448,11 @@ mod win64_asio {
                         break;
                     }
                 }
+            }
+        }
+        if dsp_ok && !st.out.stream.is_empty() {
+            if let Some(shm) = st.obs_shm.as_ref() {
+                shm.push_block(&st.out.stream);
             }
         }
 
@@ -754,6 +760,7 @@ mod win64_asio {
                             .collect(),
                         sinks,
                         stream_sink,
+                        obs_shm: super::super::obs_shm::ObsShmProducer::open_default(sr_u32),
                         config_generation,
                         last_config_gen: u64::MAX,
                         last_cfg: None,

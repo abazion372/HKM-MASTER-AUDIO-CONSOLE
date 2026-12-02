@@ -1536,6 +1536,8 @@ pub fn start_primary(
                 };
 
                 let init_channels = initial_stream.format.channels.max(1);
+                let init_sr = initial_stream.format.sample_rate.max(8000);
+                let obs_shm = super::obs_shm::ObsShmProducer::open_default(init_sr);
                 let mut stream_opt = Some(initial_stream);
                 let mut backoff_ms = 150u64;
                 let mut max_chunk_frames = 4096usize;
@@ -1646,6 +1648,9 @@ pub fn start_primary(
                     let rate = stream.format.sample_rate.max(8000);
                     let channels = stream.format.channels.max(1);
                     plane.target_engine_rate.store(rate, Ordering::Relaxed);
+                    if let Some(shm) = obs_shm.as_ref() {
+                        shm.set_sample_rate(rate);
+                    }
                     routing_ctx.primary_channels = channels;
                     let is_exclusive = stream.mode == "exclusive";
                     let exclusive_frames = (stream.buffer_frames as usize).max(1);
@@ -1989,7 +1994,7 @@ pub fn start_primary(
                                 }
                             }
 
-                            // Step 6: Push stream/OBS bus
+                            // Step 6: Push stream/OBS bus (WASAPI optional sink + Lock-Free OBS Shared Memory Bridge)
                             if let Some(ss) = stream_sink.as_mut() {
                                 if let Some(prod) = ss.producer.as_mut() {
                                     for s in out.stream.iter() {
@@ -1997,6 +2002,11 @@ pub fn start_primary(
                                             break;
                                         }
                                     }
+                                }
+                            }
+                            if dsp_ok && !out.stream.is_empty() {
+                                if let Some(shm) = obs_shm.as_ref() {
+                                    shm.push_block(&out.stream);
                                 }
                             }
 

@@ -25,6 +25,7 @@ const PKG_PATH = join(ROOT, 'package.json');
 const TAURI_CONF_PATH = join(ROOT, 'src-tauri', 'tauri.conf.json');
 const CARGO_TOML_PATH = join(ROOT, 'src-tauri', 'Cargo.toml');
 const NATIVE_CARGO_TOML_PATH = join(ROOT, 'src-native', 'Cargo.toml');
+const OBS_CARGO_TOML_PATH = join(ROOT, 'src-obs-plugin', 'Cargo.toml');
 const NATIVE_NSI_PATH = join(ROOT, 'src-native', 'installer', 'hkm-v2-setup.nsi');
 const MENU_BAR_PATH = join(ROOT, 'src', 'hkm', 'components', 'AppMenuBar.tsx');
 
@@ -84,6 +85,14 @@ function main() {
   );
   writeFileSync(NATIVE_CARGO_TOML_PATH, nativeCargoUpdated, 'utf8');
 
+  // 4b. src-obs-plugin/Cargo.toml
+  const obsCargoRaw = readFileSync(OBS_CARGO_TOML_PATH, 'utf8');
+  const obsCargoUpdated = obsCargoRaw.replace(
+    /(\[package\][\s\S]*?\nversion\s*=\s*)"[^"]+"/,
+    `$1"${nextVersion}"`
+  );
+  writeFileSync(OBS_CARGO_TOML_PATH, obsCargoUpdated, 'utf8');
+
   // 5. src-native/installer/hkm-v2-setup.nsi
   const nsiRaw = readFileSync(NATIVE_NSI_PATH, 'utf8');
   const nsiUpdated = nsiRaw.replace(
@@ -105,6 +114,7 @@ function main() {
   console.log('  - src-tauri/tauri.conf.json');
   console.log('  - src-tauri/Cargo.toml');
   console.log('  - src-native/Cargo.toml');
+  console.log('  - src-obs-plugin/Cargo.toml');
   console.log('  - src-native/installer/hkm-v2-setup.nsi');
   console.log('  - src/hkm/components/AppMenuBar.tsx');
 

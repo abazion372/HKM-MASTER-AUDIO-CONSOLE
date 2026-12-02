@@ -26,6 +26,7 @@ pub mod fx;
 pub mod graph;
 pub mod io;
 pub mod master;
+pub mod obs_shm;
 pub mod params;
 pub mod rail;
 pub mod recorder;
@@ -1274,6 +1275,10 @@ impl NativeEngine {
             .as_ref()
             .map(|r| r.status())
             .unwrap_or_default()
+    }
+
+    pub fn obs_bridge_status(&self) -> obs_shm::ObsBridgeStatus {
+        obs_shm::query_bridge_status()
     }
 }
 

@@ -46,11 +46,15 @@ jobs:
 
       - name: Verify Rust DSP & Native UI checks
         run: |
+          cargo clippy --manifest-path src-obs-plugin/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path src-obs-plugin/Cargo.toml
           cargo clippy --manifest-path src-native/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path src-native/Cargo.toml -- --test-threads=1
 
-      - name: Build Pure Native x64 Release Binary
-        run: cargo build --manifest-path src-native/Cargo.toml --release
+      - name: Build Native OBS Plugin & Pure Native x64 Release Binary
+        run: |
+          cargo build --manifest-path src-obs-plugin/Cargo.toml --release
+          cargo build --manifest-path src-native/Cargo.toml --release
 
       - name: Compile NSIS Installer & Sign for Auto-Updater
         shell: pwsh

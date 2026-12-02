@@ -4335,6 +4335,91 @@ fn audit_virtual_cable_detection_protects_cable_input_and_leaves_speakers_isolat
     }
 }
 
+#[test]
+fn audit_flac_24bit_and_16bit_lossless_roundtrip_and_size_savings() {
+    use super::recorder::{AudioRecorder, RecordFormat, RecordSource};
+    use flac_codec::decode::FlacSampleReader;
+
+    let dir = std::env::temp_dir().join(format!("hkm_flac_audit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let frames_total = 48_000usize;
+    let blk: Vec<(f32, f32)> = (0..256)
+        .map(|i| {
+            let s = 0.28 * (i as f32 * 0.045).sin();
+            (s, -0.75 * s)
+        })
+        .collect();
+
+    for (fmt, bytes_per_sample) in [
+        (RecordFormat::Flac24Bit, 3usize),
+        (RecordFormat::Flac16Bit, 2usize),
+    ] {
+        let (rec, mut tap) =
+            AudioRecorder::start(&dir, fmt, RecordSource::StreamBus, 48_000).unwrap();
+        let blocks = frames_total / blk.len();
+        for _ in 0..blocks {
+            tap.push_block(&blk);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(tap);
+        let status = rec.stop();
+        assert_eq!(status.dropped_frames, 0, "Dropped frames in {fmt:?}");
+        assert!(status.last_error.is_none(), "FLAC error: {:?}", status.last_error);
+        assert!(status.file_path.ends_with(".flac"), "Expected .flac extension: {}", status.file_path);
+
+        let file_bytes = std::fs::metadata(&status.file_path).expect("FLAC file exists").len();
+        let raw_pcm_bytes = (blocks * blk.len() * 2 * bytes_per_sample) as u64;
+        assert!(
+            file_bytes > 100 && file_bytes < (raw_pcm_bytes * 85) / 100,
+            "Expected lossless FLAC ({file_bytes} B) to be much lighter than uncompressed PCM ({raw_pcm_bytes} B)"
+        );
+
+        let mut reader = FlacSampleReader::open(&status.file_path).expect("Valid FLAC stream");
+        let mut decoded: Vec<i32> = Vec::new();
+        reader.read_to_end(&mut decoded).expect("Decode FLAC samples cleanly");
+        assert_eq!(
+            decoded.len(),
+            blocks * blk.len() * 2,
+            "Decoded stereo sample count mismatch for {fmt:?}"
+        );
+        let peak = decoded.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 1_000, "Decoded FLAC waveform unexpectedly silent ({peak})");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn audit_obs_shm_bridge_roundtrip_and_heartbeat() {
+    use super::obs_shm::{query_bridge_status_named, ObsShmProducer, ObsShmReader};
+
+    let name = format!("Local\\HKM_Engine_Bridge_Test_{}", std::process::id());
+    let prod = ObsShmProducer::open_named(&name, 48_000).expect("Open test SHM producer");
+    let mut reader = ObsShmReader::open_named(&name).expect("Open test SHM reader");
+
+    let block: Vec<(f32, f32)> = (0..512)
+        .map(|i| (0.25 * (i as f32 * 0.02).sin(), -0.25 * (i as f32 * 0.02).cos()))
+        .collect();
+    prod.push_block(&block);
+
+    let mut pcm_out = Vec::new();
+    let (frames, sr) = reader.poll_frames(&mut pcm_out);
+    assert_eq!(sr, 48_000);
+    assert_eq!(frames, 512);
+    assert_eq!(pcm_out.len(), 1024);
+    assert!((pcm_out[20] - block[10].0).abs() < 1e-6);
+    assert!((pcm_out[21] - block[10].1).abs() < 1e-6);
+
+    let st = query_bridge_status_named(&name);
+    assert!(st.active);
+    assert_eq!(st.sample_rate, 48_000);
+    assert!(st.obs_connected);
+    assert!(st.reader_count >= 1);
+}
+
+
 
 
 

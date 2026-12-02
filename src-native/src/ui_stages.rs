@@ -17,8 +17,10 @@ use crate::engine::params::{
     AfsFilterKind, AfsFilterMode, AfsFilterSpec, CallbackStats, EngineDeviceInfo,
     OutputCrossoverSlope,
 };
+use crate::engine::obs_shm::ObsBridgeStatus;
 use crate::engine::recorder::{RecordFormat, RecordSource, RecorderStatus};
 use crate::engine::FastMeters;
+use crate::obs_plugin::ObsPluginStatus;
 use crate::obs_ws::{ObsClient, ObsStatusSnapshot};
 use crate::state::{
     ClarityModel, ConsoleState, ConsoleTab, EqBandModel, RecallScope, ShowMemory, ZoneModel,
@@ -2884,6 +2886,9 @@ pub struct BroadcastUiCtx<'a> {
     pub rec_status: &'a RecorderStatus,
     pub obs_status: &'a ObsStatusSnapshot,
     pub obs_client: &'a ObsClient,
+    pub obs_bridge: &'a ObsBridgeStatus,
+    pub obs_plugin: &'a ObsPluginStatus,
+    pub install_obs_plugin: &'a mut bool,
     pub start_rec: &'a mut bool,
     pub toggle_pause_rec: &'a mut bool,
     pub stop_rec: &'a mut bool,
@@ -3650,12 +3655,54 @@ pub fn render_workspace_routing(
                             .size(8.0)
                             .color(ACCENT_EMERALD),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("NATIVE OBS DIRECT PLUGIN").monospace().size(8.5).color(TEXT_MUTED));
+                    let (bridge_txt, bridge_col) = if broadcast.obs_bridge.obs_connected {
+                        (
+                            format!("● OBS DIRECT LINKED ({} Hz)", broadcast.obs_bridge.sample_rate),
+                            ACCENT_EMERALD,
+                        )
+                    } else if broadcast.obs_plugin.plugin_installed {
+                        (
+                            "● READY: Add 'HKM Audio Console' in OBS".to_string(),
+                            ACCENT_TEAL,
+                        )
+                    } else if broadcast.obs_plugin.bundled_dll_found {
+                        (
+                            "Plugin not installed — click below to add to OBS".to_string(),
+                            ACCENT_AMBER,
+                        )
+                    } else {
+                        (
+                            "Build src-obs-plugin to enable Native OBS Source".to_string(),
+                            TEXT_MUTED,
+                        )
+                    };
+                    ui.label(RichText::new(bridge_txt).monospace().size(8.5).color(bridge_col));
+                    let inst_lbl = if broadcast.obs_plugin.needs_update {
+                        "UPDATE NATIVE OBS PLUGIN"
+                    } else if broadcast.obs_plugin.plugin_installed {
+                        "REINSTALL NATIVE OBS PLUGIN"
+                    } else {
+                        "INSTALL NATIVE OBS PLUGIN"
+                    };
+                    if console_tactile_button(
+                        ui,
+                        inst_lbl,
+                        broadcast.obs_plugin.plugin_installed && !broadcast.obs_plugin.needs_update,
+                        if broadcast.obs_plugin.needs_update { ACCENT_AMBER } else { ACCENT_TEAL },
+                        !broadcast.obs_plugin.bundled_dll_found,
+                    )
+                    .clicked()
+                    {
+                        *broadcast.install_obs_plugin = true;
+                    }
 
-                    ui.label(RichText::new("VIRTUAL CABLE / STREAM SINK").monospace().size(8.5).color(TEXT_MUTED));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("OPTIONAL VIRTUAL CABLE SINK").monospace().size(8.5).color(TEXT_MUTED));
                     let cur_ep = state.stream_endpoint_id.as_deref().unwrap_or("");
                     let ep_lbl = if cur_ep.is_empty() {
-                        "Internal Bus (No Virtual Cable)".to_string()
+                        "Direct OBS Plugin Only".to_string()
                     } else {
                         renders
                             .iter()
@@ -3663,11 +3710,17 @@ pub fn render_workspace_routing(
                             .map(|d| short_name(&d.label, 24))
                             .unwrap_or_else(|| "Selected Output".into())
                     };
+                    let loopback_risk = !cur_ep.is_empty()
+                        && renders
+                            .iter()
+                            .find(|d| d.id == cur_ep)
+                            .map(|d| state.is_virtual_cable_in_use_as_input(&d.label, devices))
+                            .unwrap_or(false);
                     egui::ComboBox::from_id_salt("obs_stream_ep_cb")
                         .selected_text(RichText::new(ep_lbl).monospace().size(9.0))
                         .width(iw)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(state.stream_endpoint_id.is_none(), "Internal Bus (WAV/Meter Only)").clicked() {
+                            if ui.selectable_label(state.stream_endpoint_id.is_none(), "Direct OBS Plugin Only (No Cable)").clicked() {
                                 state.stream_endpoint_id = None;
                                 changed = true;
                             }
@@ -3676,53 +3729,60 @@ pub fn render_workspace_routing(
                                     continue;
                                 }
                                 let is_sel = state.stream_endpoint_id.as_deref() == Some(dev.id.as_str());
-                                if ui.selectable_label(is_sel, &dev.label).clicked() {
+                                let in_use_in = state.is_virtual_cable_in_use_as_input(&dev.label, devices);
+                                let opt_lbl = if in_use_in {
+                                    format!("{} [LOOPBACK RISK]", dev.label)
+                                } else {
+                                    dev.label.clone()
+                                };
+                                if ui.selectable_label(is_sel, opt_lbl).clicked() {
                                     state.stream_endpoint_id = Some(dev.id.clone());
                                     state.stream_enabled = true;
                                     changed = true;
                                 }
                             }
                         });
-                    ui.add_space(4.0);
-                    if console_tactile_button(ui, "AUTO-DETECT VIRTUAL CABLE", false, ACCENT_TEAL, locked).clicked() {
+                    if loopback_risk {
+                        ui.label(
+                            RichText::new("WARN: Cable also assigned as HKM Input — use Direct OBS Plugin or a 2nd cable!")
+                                .size(8.0)
+                                .color(ACCENT_AMBER),
+                        );
+                    }
+                    ui.add_space(3.0);
+                    if console_tactile_button(ui, "AUTO-DETECT SPARE CABLE", false, ACCENT_TEAL, locked).clicked() {
                         if let Some(lbl) = state.auto_select_obs_virtual_cable(devices) {
                             changed = true;
                             *toast_out = Some(format!("Broadcast stream routed to {lbl}"));
                         } else {
-                            *toast_out = Some("No VB-Cable/VoiceMeeter detected (install VB-Cable for dedicated OBS capture)".into());
+                            *toast_out = Some("No spare Virtual Cable found — use Direct OBS Plugin above (zero loopback)".into());
                         }
                     }
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if console_encoder(ui, "STREAM TRIM", &mut state.stream_gain_db, -36.0, 12.0, 0.0, "dB", ACCENT_TEAL, 32.0, locked) {
+                        if console_encoder(ui, "STREAM TRIM", &mut state.stream_gain_db, -36.0, 12.0, 0.0, "dB", ACCENT_TEAL, 30.0, locked) {
                             changed = true;
                         }
-                        if console_encoder(ui, "CEILING", &mut state.stream_limiter_ceiling_db, -12.0, -0.1, -1.0, "dB", ACCENT_CRIMSON, 32.0, locked) {
+                        if console_encoder(ui, "CEILING", &mut state.stream_limiter_ceiling_db, -12.0, -0.1, -1.0, "dB", ACCENT_CRIMSON, 30.0, locked) {
                             changed = true;
                         }
                     });
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.label(RichText::new("BROADCAST OUTPUT LEVEL").monospace().size(8.5).color(TEXT_MUTED));
                     console_horizontal_led_meter(ui, meters.stream_rms_db, meters.stream_peak_db, iw, 7.0, 16);
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     console_gr_bar(ui, "STREAM LIM GR", meters.stream_gr_db, iw);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Feeds OBS via VB-Cable / VoiceMeeter pre-PA-rails so room mute or dim never mutes livestream.")
-                            .size(8.5)
-                            .color(TEXT_MUTED),
-                    );
                 });
 
-                // Column 2: Studio Lossless WAV Recorder
+                // Column 2: Studio Lossless Recorder (FLAC + WAV)
                 console_panel(ui, col_w, total_h, Some(ACCENT_CRIMSON), |ui| {
                     let rec = broadcast.rec_status;
                     let iw = ui.available_width();
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("STUDIO WAV RECORDER")
+                            RichText::new("STUDIO LOSSLESS RECORDER")
                                 .monospace()
                                 .size(10.0)
                                 .strong()
@@ -3764,7 +3824,13 @@ pub fn render_workspace_routing(
                             .selected_text(RichText::new(state.record_format.label()).monospace().size(9.0))
                             .width(iw)
                             .show_ui(ui, |ui| {
-                                for f in [RecordFormat::Wav24Bit, RecordFormat::Wav32Float, RecordFormat::Wav16Bit] {
+                                for f in [
+                                    RecordFormat::Flac24Bit,
+                                    RecordFormat::Flac16Bit,
+                                    RecordFormat::Wav24Bit,
+                                    RecordFormat::Wav32Float,
+                                    RecordFormat::Wav16Bit,
+                                ] {
                                     ui.selectable_value(&mut state.record_format, f, f.label());
                                 }
                             });
@@ -3781,9 +3847,14 @@ pub fn render_workspace_routing(
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if !rec.active {
+                            let start_lbl = if state.record_format.is_flac() {
+                                "● START RECORDING FLAC"
+                            } else {
+                                "● START RECORDING WAV"
+                            };
                             if console_tactile_button_sized(
                                 ui,
-                                "● START RECORDING WAV",
+                                start_lbl,
                                 true,
                                 ACCENT_CRIMSON,
                                 locked || !running,
@@ -3835,7 +3906,7 @@ pub fn render_workspace_routing(
                     });
 
                     ui.add_space(5.0);
-                    ui.checkbox(&mut state.link_rec_with_obs, "Sync WAV REC with OBS Record");
+                    ui.checkbox(&mut state.link_rec_with_obs, "Sync REC with OBS Record");
                 });
 
                 // Column 3: Native OBS WebSocket v5 Remote Control

@@ -12,6 +12,7 @@
 #[path = "../../src-tauri/src/engine/mod.rs"]
 pub mod engine;
 
+mod obs_plugin;
 mod obs_ws;
 mod state;
 mod theme;
@@ -217,6 +218,8 @@ struct HkmNativeConsoleApp {
     ctrl_busy: bool,
     updater: AutoUpdater,
     obs_client: obs_ws::ObsClient,
+    obs_plugin_status: obs_plugin::ObsPluginStatus,
+    obs_plugin_checked_at: Instant,
     show_update_modal: bool,
     show_about_modal: bool,
     show_control_room: bool,
@@ -255,6 +258,7 @@ impl HkmNativeConsoleApp {
         let updater = AutoUpdater::new();
         updater.check_async();
         let obs_client = obs_ws::ObsClient::new();
+        let obs_plugin_status = obs_plugin::inspect_status();
         let state = ConsoleState::load_from_disk();
         let ram_mb = win_rt::current_process_ram_mb();
         HkmNativeConsoleApp {
@@ -263,6 +267,8 @@ impl HkmNativeConsoleApp {
             ctrl_busy: true,
             updater,
             obs_client,
+            obs_plugin_status,
+            obs_plugin_checked_at: Instant::now(),
             show_update_modal: false,
             show_about_modal: false,
             show_control_room: true,
@@ -1350,10 +1356,16 @@ impl eframe::App for HkmNativeConsoleApp {
                 let mut toggle_pause_rec = false;
                 let mut stop_rec = false;
                 let mut open_rec_folder = false;
+                let mut install_obs_plugin = false;
                 let mut navigate_to: Option<ConsoleTab> = None;
                 let mut toast_out: Option<String> = None;
                 let rec_status_snap = self.engine.recorder_status();
                 let obs_status_snap = self.obs_client.snapshot();
+                let obs_bridge_snap = self.engine.obs_bridge_status();
+                if self.obs_plugin_checked_at.elapsed() >= Duration::from_secs(3) {
+                    self.obs_plugin_status = obs_plugin::inspect_status();
+                    self.obs_plugin_checked_at = Instant::now();
+                }
 
                 let avail_size = ui.available_size();
                 let need_scroll = self.state.ui_zoom > 1.02
@@ -1489,6 +1501,9 @@ impl eframe::App for HkmNativeConsoleApp {
                                 rec_status: &rec_status_snap,
                                 obs_status: &obs_status_snap,
                                 obs_client: &self.obs_client,
+                                obs_bridge: &obs_bridge_snap,
+                                obs_plugin: &self.obs_plugin_status,
+                                install_obs_plugin: &mut install_obs_plugin,
                                 start_rec: &mut start_rec,
                                 toggle_pause_rec: &mut toggle_pause_rec,
                                 stop_rec: &mut stop_rec,
@@ -1570,11 +1585,25 @@ impl eframe::App for HkmNativeConsoleApp {
                             if self.state.link_rec_with_obs && obs_status_snap.connected {
                                 self.obs_client.set_recording(false);
                             }
+                            let fmt_tag = if st.format.is_flac() { "FLAC" } else { "WAV" };
                             self.set_toast(format!(
-                                "Saved WAV ({:.2} MB, {} drops): {}",
+                                "Saved {fmt_tag} ({:.2} MB, {} drops): {}",
                                 st.bytes_written as f64 / (1024.0 * 1024.0),
                                 st.dropped_frames,
                                 st.file_path
+                            ));
+                        }
+                        Err(e) => self.set_toast(e),
+                    }
+                }
+                if install_obs_plugin {
+                    match obs_plugin::install_plugin() {
+                        Ok(dst) => {
+                            self.obs_plugin_status = obs_plugin::inspect_status();
+                            self.obs_plugin_checked_at = Instant::now();
+                            self.set_toast(format!(
+                                "Installed OBS Source Plugin ({}). In OBS click Sources -> '+' -> 'HKM Audio Console (Broadcast Bus)'.",
+                                dst.display()
                             ));
                         }
                         Err(e) => self.set_toast(e),

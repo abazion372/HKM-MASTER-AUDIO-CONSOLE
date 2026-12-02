@@ -12,7 +12,7 @@ Unicode true
 
 !define APP_NAME "HKM Audio System"
 !ifndef APP_VERSION
-  !define APP_VERSION "2.1.2"
+  !define APP_VERSION "2.1.3"
 !endif
 !define APP_PUBLISHER "HKM Audio Systems"
 !define APP_EXE "hkm-audio-system.exe"
@@ -21,6 +21,9 @@ Unicode true
 !endif
 !ifndef SRC_EXE
   !define SRC_EXE "..\target\release\${APP_EXE}"
+!endif
+!ifndef SRC_OBS_DLL
+  !define SRC_OBS_DLL "..\..\src-obs-plugin\target\release\hkm_audio_source.dll"
 !endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
@@ -78,9 +81,23 @@ Section "Install ${APP_NAME} v${APP_VERSION}" SecMain
   RMDir /r "$INSTDIR\next-server"
   RMDir /r "$INSTDIR\binaries"
 
-  ; 3) Lay down the ultra-lean pure native 64-bit binary & official icon
+  ; 3) Lay down the ultra-lean pure native 64-bit binary, official icon & OBS plugin
   File "${SRC_EXE}"
   File "..\..\src-tauri\icons\icon.ico"
+  CreateDirectory "$INSTDIR\obs-plugin"
+  SetOutPath "$INSTDIR\obs-plugin"
+  File "${SRC_OBS_DLL}"
+  SetOutPath "$INSTDIR"
+
+  ; Install native OBS Source Plugin into %ProgramData%\obs-studio\plugins\hkm_audio_source
+  ExpandEnvStrings $2 "%ProgramData%"
+  IfFileExists "$PROGRAMFILES64\obs-studio\*.*" +2 0
+    IfFileExists "$2\obs-studio\*.*" 0 SkipObsAutoInstall
+      CreateDirectory "$2\obs-studio\plugins\hkm_audio_source\bin\64bit"
+      CreateDirectory "$2\obs-studio\plugins\hkm_audio_source\data"
+      ClearErrors
+      CopyFiles /SILENT "$INSTDIR\obs-plugin\hkm_audio_source.dll" "$2\obs-studio\plugins\hkm_audio_source\bin\64bit\hkm_audio_source.dll"
+  SkipObsAutoInstall:
 
   ; 4) Write uninstaller & Windows Add/Remove Programs metadata
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -115,9 +132,13 @@ Section "Uninstall"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\uninstall.exe"
+  RMDir /r "$INSTDIR\obs-plugin"
   RMDir /r "$INSTDIR\next-server"
   RMDir /r "$INSTDIR\binaries"
   RMDir "$INSTDIR"
+
+  ExpandEnvStrings $2 "%ProgramData%"
+  RMDir /r "$2\obs-studio\plugins\hkm_audio_source"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
 SectionEnd

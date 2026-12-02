@@ -1621,9 +1621,57 @@ impl ConsoleState {
         }
     }
 
+    pub fn is_virtual_cable_in_use_as_input(
+        &self,
+        render_label: &str,
+        devices: &[EngineDeviceInfo],
+    ) -> bool {
+        let rl = render_label.to_ascii_lowercase();
+        let is_vcab = rl.contains("cable in")
+            || rl.contains("vb-audio")
+            || rl.contains("vbaudio")
+            || rl.contains("voicemeeter")
+            || rl.contains("virtual audio")
+            || rl.contains("virtual cable");
+        if !is_vcab {
+            return false;
+        }
+        let active_cap_ids: Vec<&str> = self
+            .channels
+            .iter()
+            .map(|c| c.hardware_input_id.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if active_cap_ids.is_empty() {
+            return false;
+        }
+        for dev in devices {
+            if dev.direction != "capture" || !active_cap_ids.contains(&dev.id.as_str()) {
+                continue;
+            }
+            let cl = dev.label.to_ascii_lowercase();
+            // Any VB-Audio standard CABLE Output pairs with CABLE Input / 16ch
+            if (rl.contains("vb-audio") || rl.contains("cable in"))
+                && (cl.contains("vb-audio") || cl.contains("cable out"))
+            {
+                return true;
+            }
+            if rl.contains("voicemeeter") && cl.contains("voicemeeter") {
+                return true;
+            }
+            if rl.contains("virtual audio cable") && cl.contains("virtual audio cable") {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn auto_select_obs_virtual_cable(&mut self, devices: &[EngineDeviceInfo]) -> Option<String> {
         let matched = devices.iter().find(|d| {
             if d.direction != "render" {
+                return false;
+            }
+            if self.is_virtual_cable_in_use_as_input(&d.label, devices) {
                 return false;
             }
             let l = d.label.to_ascii_lowercase();
