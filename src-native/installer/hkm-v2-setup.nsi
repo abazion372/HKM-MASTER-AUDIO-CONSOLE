@@ -14,10 +14,16 @@ Unicode true
 !define APP_VERSION "2.0.0"
 !define APP_PUBLISHER "HKM Audio Systems"
 !define APP_EXE "hkm-audio-system.exe"
+!ifndef OUT_FILE
+  !define OUT_FILE "..\target\release\bundle\HKM Audio System_2.0.0_x64-setup.exe"
+!endif
+!ifndef SRC_EXE
+  !define SRC_EXE "..\target\release\${APP_EXE}"
+!endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
 Name "${APP_NAME} ${APP_VERSION}"
-OutFile "..\target\release\bundle\HKM Audio System_2.0.0_x64-setup.exe"
+OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\${APP_NAME}"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
@@ -71,7 +77,7 @@ Section "Install ${APP_NAME} v${APP_VERSION}" SecMain
   RMDir /r "$INSTDIR\binaries"
 
   ; 3) Lay down the ultra-lean pure native 64-bit binary & official icon
-  File "..\target\release\${APP_EXE}"
+  File "${SRC_EXE}"
   File "..\..\src-tauri\icons\icon.ico"
 
   ; 4) Write uninstaller & Windows Add/Remove Programs metadata

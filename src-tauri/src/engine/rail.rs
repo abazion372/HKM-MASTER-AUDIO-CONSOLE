@@ -5,9 +5,10 @@
 //! Critical audio-quality invariants enforced here:
 //! 1. **`amp_gain` runs STRICTLY BEFORE `TruePeakLimiter`**: boosting zone gain
 //!    (+1 dB to +12 dB) NEVER hard-clips the DAC!
-//! 2. **True Wire Bypass**: when global `dsp_bypassed == true`, smoothly crossfades
-//!    around all 20 EQ bands, crossovers, delay, positive amp gain, and limiter —
-//!    honoring only mute/standby safely!
+//! 2. **Protection-Preserving Creative Bypass**: when global `dsp_bypassed == true`,
+//!    only creative voicing stages (20-band EQ, FIR room voicing) crossfade cleanly while
+//!    protective HPF/LPF, phase alignment, crossovers, time-align delay, mute/standby silence,
+//!    and True-Peak Limiter stay in path.
 //! 3. **Zero-Phase-Shift Crossover Bypass**: disabling HPF or LPF genuinely bypasses
 //!    the filter stages instead of leaving 1000 Hz Allpass phase shifters in path!
 
@@ -19,14 +20,23 @@ const GAIN_TAU: f32 = 0.015;
 const BYPASS_TAU: f32 = 0.012;
 const BUTTERWORTH_Q_DB: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// Heap-boxed per-rail 3-Way LR24 Crossover & Super Bass (strictly isolated to one OutputRail).
+/// Heap-boxed per-rail 3-Way LR24 Crossover & 3-Mode Deep SuperBass (strictly isolated to one OutputRail).
 struct RailThreeWayCrossover {
     active: bool,
+    was_bypassed: bool,
     sub_lp1: SmoothBiquad,
     sub_lp2: SmoothBiquad,
     sub_ap: SmoothBiquad,
     sub_hpf: SmoothBiquad,
+    sub_hpf2: SmoothBiquad,
     super_bass: SmoothBiquad,
+    sb_mode: u8,
+    sb_enabled: bool,
+    sb_boost_lin: Smoother,
+    sb_prev_l: f64,
+    sb_prev_r: f64,
+    sb_dc_l: f64,
+    sb_dc_r: f64,
     sub_gain: Smoother,
     sub_delay: DelayLine,
     mid_hp1: SmoothBiquad,
@@ -50,13 +60,24 @@ impl RailThreeWayCrossover {
         let mk = |kind, f, q, g, q_db| SmoothBiquad::new(kind, fs, f, q, g, q_db);
         let mut sub_hpf = mk(BiquadKind::Highpass, 28.0, BUTTERWORTH_Q_DB, 0.0, false);
         sub_hpf.snap_bypassed(true);
+        let mut sub_hpf2 = mk(BiquadKind::Highpass, 28.0, BUTTERWORTH_Q_DB, 0.0, false);
+        sub_hpf2.snap_bypassed(true);
         RailThreeWayCrossover {
             active: false,
+            was_bypassed: true,
             sub_lp1: mk(BiquadKind::Lowpass, 85.0, BUTTERWORTH_Q_DB, 0.0, false),
             sub_lp2: mk(BiquadKind::Lowpass, 85.0, BUTTERWORTH_Q_DB, 0.0, false),
             sub_ap: mk(BiquadKind::Allpass, 2500.0, BUTTERWORTH_Q_DB, 0.0, false),
             sub_hpf,
-            super_bass: mk(BiquadKind::Peaking, 63.0, 2.5, 0.0, false),
+            sub_hpf2,
+            super_bass: mk(BiquadKind::Peaking, 62.0, 2.1, 0.0, false),
+            sb_mode: 0,
+            sb_enabled: false,
+            sb_boost_lin: Smoother::new(0.0, GAIN_TAU),
+            sb_prev_l: 0.0,
+            sb_prev_r: 0.0,
+            sb_dc_l: 0.0,
+            sb_dc_r: 0.0,
             sub_gain: Smoother::new(0.0, GAIN_TAU),
             sub_delay: DelayLine::new(fs, 0.2),
             mid_hp1: mk(BiquadKind::Highpass, 85.0, BUTTERWORTH_Q_DB, 0.0, false),
@@ -81,7 +102,12 @@ impl RailThreeWayCrossover {
         self.sub_lp2.reset_and_snap();
         self.sub_ap.reset_and_snap();
         self.sub_hpf.reset_and_snap();
+        self.sub_hpf2.reset_and_snap();
         self.super_bass.reset_and_snap();
+        self.sb_prev_l = 0.0;
+        self.sb_prev_r = 0.0;
+        self.sb_dc_l = 0.0;
+        self.sb_dc_r = 0.0;
         self.sub_delay.reset();
         self.mid_hp1.reset_and_snap();
         self.mid_hp2.reset_and_snap();
@@ -111,22 +137,35 @@ impl RailThreeWayCrossover {
         self.high_hp2.set(mid_to_high, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
 
         let sb = x.super_bass.unwrap_or_default();
-        let (sb_f, sb_q) = match sb.mode {
-            0 => (63.0f32, 2.5f32),
-            1 => (40.0, 1.8),
-            _ => (45.0, 1.8),
+        self.sb_mode = sb.mode.min(2);
+        self.sb_enabled = sb.enabled;
+        let (sb_kind, sb_f, sb_q, sb_gain_scale) = match self.sb_mode {
+            0 => (BiquadKind::Peaking, 62.0f32, 2.1f32, 1.0f32),
+            1 => (BiquadKind::Lowshelf, 46.0f32, 0.85f32, 0.85f32),
+            _ => (BiquadKind::Peaking, 40.0f32, 1.35f32, 1.0f32),
         };
         let sb_gain = if sb.enabled {
-            sb.boost_db.clamp(-12.0, 12.0) as f32
+            (sb.boost_db.clamp(-12.0, 12.0) as f32) * sb_gain_scale
         } else {
             0.0
         };
+        self.super_bass.set_kind(sb_kind, false);
         self.super_bass.set(sb_f, sb_q, sb_gain, GAIN_TAU);
+        let harm_amt = if sb.enabled && self.sb_mode == 1 && sb.boost_db > 0.2 {
+            (sb.boost_db.clamp(0.0, 12.0) / 12.0) as f32
+        } else {
+            0.0
+        };
+        self.sb_boost_lin.set_target(harm_amt);
+
+        // 24 dB/oct LR24 infrasonic protection protects drivers when boosting sub-bass!
         let infra_on = sb.enabled && sb.sub_infrasound_hpf_hz > 15.0;
         self.sub_hpf.set_bypassed(!infra_on);
+        self.sub_hpf2.set_bypassed(!infra_on);
         if infra_on {
-            let infra = sb.sub_infrasound_hpf_hz.clamp(15.0, 80.0) as f32;
+            let infra = sb.sub_infrasound_hpf_hz.clamp(16.0, 80.0) as f32;
             self.sub_hpf.set(infra, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
+            self.sub_hpf2.set(infra, BUTTERWORTH_Q_DB, 0.0, GAIN_TAU);
         }
 
         let any_solo = x.sub.solo || x.mid.solo || x.high.solo;
@@ -162,12 +201,37 @@ impl RailThreeWayCrossover {
             .max(self.high_delay.max_active_delay_sec())
     }
 
+    #[inline]
+    fn bass_subharmonic_shape(x: f64) -> f64 {
+        // Gentle even+odd psychoacoustic bass warmth without harsh odd-order buzz
+        let t = (x * 1.15).tanh();
+        t + 0.14 * (x * x) / (1.0 + x * x)
+    }
+
+    #[inline]
+    fn soft_sub_cushion(x: f32) -> f32 {
+        let ax = x.abs();
+        if ax <= 0.80 {
+            x
+        } else {
+            let headroom = 0.18_f32;
+            let over = (ax - 0.80) / headroom;
+            (0.80 + headroom * over.tanh()).copysign(x)
+        }
+    }
+
     fn process(&mut self, block: &mut [(f32, f32)], fs: f64) {
         let run = self.active
             || !self.bypass_gain.is_settled()
             || self.bypass_gain.value_f64() < 0.999;
         if !run {
+            self.was_bypassed = true;
             return;
+        }
+        // Flush stale filter integrators cleanly when waking from bypassed sleep!
+        if self.was_bypassed && self.active {
+            self.was_bypassed = false;
+            self.reset();
         }
         self.sub_buf.clear();
         self.sub_buf.extend_from_slice(block);
@@ -175,7 +239,34 @@ impl RailThreeWayCrossover {
         self.sub_lp2.process_block(&mut self.sub_buf);
         self.sub_ap.process_block(&mut self.sub_buf);
         self.sub_hpf.process_block(&mut self.sub_buf);
+        self.sub_hpf2.process_block(&mut self.sub_buf);
         self.super_bass.process_block(&mut self.sub_buf);
+
+        let a_harm = self.sb_boost_lin.sample_alpha(fs);
+        if self.sb_enabled || !self.sb_boost_lin.is_settled() {
+            let dc_c = (-1.0 / (0.018 * fs.max(8000.0))).exp();
+            for (sl, sr) in self.sub_buf.iter_mut() {
+                let harm = self.sb_boost_lin.next_sample(a_harm);
+                if harm > 1e-4 {
+                    let xl = *sl as f64;
+                    let xr = *sr as f64;
+                    let mid_l = 0.5 * (self.sb_prev_l + xl);
+                    let mid_r = 0.5 * (self.sb_prev_r + xr);
+                    self.sb_prev_l = xl;
+                    self.sb_prev_r = xr;
+                    let gen_l = 0.5 * (Self::bass_subharmonic_shape(mid_l) + Self::bass_subharmonic_shape(xl)) - xl;
+                    let gen_r = 0.5 * (Self::bass_subharmonic_shape(mid_r) + Self::bass_subharmonic_shape(xr)) - xr;
+                    self.sb_dc_l = dc_c * self.sb_dc_l + (1.0 - dc_c) * gen_l;
+                    self.sb_dc_r = dc_c * self.sb_dc_r + (1.0 - dc_c) * gen_r;
+                    let warm = 0.24 * harm;
+                    *sl = Self::soft_sub_cushion((xl + (gen_l - self.sb_dc_l) * warm) as f32);
+                    *sr = Self::soft_sub_cushion((xr + (gen_r - self.sb_dc_r) * warm) as f32);
+                } else {
+                    *sl = Self::soft_sub_cushion(*sl);
+                    *sr = Self::soft_sub_cushion(*sr);
+                }
+            }
+        }
         self.sub_delay.process_block(&mut self.sub_buf);
 
         self.mid_buf.clear();

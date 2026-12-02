@@ -1,7 +1,7 @@
-//! Calrec Audio Ltd Broadcast Workspaces (`ui_stages.rs`) for HKM Audio System v2.0.
+//! HKM Studio & Broadcast Workspaces (`ui_stages.rs`) for HKM Audio System v2.0.
 //!
 //! Fixed-viewport broadcast engineering screens (`ZERO ScrollArea`):
-//! 1. `Inputs`: Fader Bank (Argo strips), Path Processing (EQ/Dyn order swap + A/B + color/VCA), VCA Masters, 12-Pedal Inserts
+//! 1. `Inputs`: Fader Bank (console channel strips), Path Processing (EQ/Dyn order swap + A/B + color/VCA), VCA Masters, 12-Pedal Inserts
 //! 2. `DSP`: Clarity Kitchen, Bus Dynamics & Delay (live Transfer Curve + GR), 31-Band GEQ, Broadcast Protection
 //! 3. `OutputEq`: Interactive 20-Band Parametric EQ with drag nodes & A/B Compare
 //! 4. `Crossover`: 6-48 dB/oct HPF/LPF & All-Pass Phase, 3-Way LR24, Linear-Phase FIR
@@ -68,8 +68,13 @@ pub struct UiSelection {
     pub inputs_subtab: usize,
     pub dsp_subtab: usize,
     pub xover_subtab: usize,
+    pub xover_show_all_outputs: bool,
     pub outputs_subtab: usize,
     pub routing_subtab: usize,
+    pub vca_ch_bank: usize,
+    pub matrix_ch_bank: usize,
+    pub matrix_zone_bank: usize,
+    pub patchbay_zone_bank: usize,
     pub fir_taps_choice: usize,
     pub fir_import_path: String,
     pub fir_status: Option<String>,
@@ -96,8 +101,13 @@ impl Default for UiSelection {
             inputs_subtab: 0,
             dsp_subtab: 0,
             xover_subtab: 0,
+            xover_show_all_outputs: true,
             outputs_subtab: 0,
             routing_subtab: 0,
+            vca_ch_bank: 0,
+            matrix_ch_bank: 0,
+            matrix_zone_bank: 0,
+            patchbay_zone_bank: 0,
             fir_taps_choice: 1025,
             fir_import_path: String::new(),
             fir_status: None,
@@ -115,18 +125,18 @@ impl Default for UiSelection {
 }
 
 const PEDAL_SPEC: [(&str, &str, Color32); 12] = [
-    ("noiseGate", "Noise Gate", CALREC_EMERALD),
-    ("wah", "Auto-Wah", CALREC_AMBER),
-    ("octaver", "Octaver", CALREC_BLUE_BRIGHT),
-    ("compressor", "Studio Comp", CALREC_TEAL),
-    ("overdrive", "Tube Drive", CALREC_AMBER),
-    ("distortion", "Distortion", CALREC_CRIMSON),
-    ("phaser", "Phaser", CALREC_BLUE),
-    ("chorus", "Stereo Chorus", CALREC_TEAL),
-    ("flanger", "Jet Flanger", CALREC_BLUE_BRIGHT),
-    ("tremolo", "Tremolo", CALREC_EMERALD),
-    ("delay", "Tape Delay", CALREC_YELLOW),
-    ("reverb", "FDN Reverb", CALREC_BLUE),
+    ("noiseGate", "Noise Gate", ACCENT_EMERALD),
+    ("wah", "Auto-Wah", ACCENT_AMBER),
+    ("octaver", "Octaver", ACCENT_BLUE_BRIGHT),
+    ("compressor", "Studio Comp", ACCENT_TEAL),
+    ("overdrive", "Tube Drive", ACCENT_AMBER),
+    ("distortion", "Distortion", ACCENT_CRIMSON),
+    ("phaser", "Phaser", ACCENT_BLUE),
+    ("chorus", "Stereo Chorus", ACCENT_TEAL),
+    ("flanger", "Jet Flanger", ACCENT_BLUE_BRIGHT),
+    ("tremolo", "Tremolo", ACCENT_EMERALD),
+    ("delay", "Tape Delay", ACCENT_YELLOW),
+    ("reverb", "FDN Reverb", ACCENT_BLUE),
 ];
 
 fn short_name(s: &str, max_chars: usize) -> String {
@@ -159,7 +169,7 @@ fn render_workspace_header(
             });
             if let Some((active, labels)) = sub_tab {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    calrec_sub_tabs(ui, active, labels);
+                    console_sub_tabs(ui, active, labels);
                 });
             }
         },
@@ -176,21 +186,40 @@ fn render_rail_selector_row(ui: &mut Ui, state: &ConsoleState, selected_zone: &m
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        ui.label(RichText::new("PATH:").monospace().size(9.0).strong().color(TEXT_MUTED));
-        for (i, z) in state.zones.iter().enumerate() {
+        ui.label(RichText::new("OUTPUT:").monospace().size(9.0).strong().color(TEXT_MUTED));
+        let per_page = 5usize;
+        let page = *selected_zone / per_page;
+        let start = page * per_page;
+        let end = (start + per_page).min(state.zones.len());
+        if state.zones.len() > per_page
+            && console_tactile_button(ui, "<", false, ACCENT_BLUE, false).clicked()
+        {
+            *selected_zone = if page == 0 { state.zones.len() - 1 } else { (page - 1) * per_page };
+        }
+        for (i, z) in state.zones.iter().enumerate().take(end).skip(start) {
             let active = *selected_zone == i;
             let is_pri = z.hardware_output_id == state.output_endpoint_id;
             let routed = is_pri || z.routed_enabled;
             let col = if active {
-                CALREC_BLUE_BRIGHT
+                ACCENT_BLUE_BRIGHT
             } else {
                 path_role_color(&z.role, is_pri, routed)
             };
-            let dot = if routed { "● " } else { "○ " };
-            let lbl = format!("{dot}{}", short_name(&z.name, 18));
-            if calrec_tactile_button(ui, &lbl, active, col, false).clicked() {
+            let dot = if routed { "●" } else { "○" };
+            let ch_tag = if z.output_channel_pair.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", z.output_channel_pair.replace("channels-", "ch"))
+            };
+            let band = z.passband_summary();
+            let lbl = format!("{dot} {}{ch_tag} [{band}]", short_name(&z.name, 14));
+            if console_tactile_button(ui, &lbl, active, col, false).clicked() {
                 *selected_zone = i;
             }
+        }
+        if state.zones.len() > per_page && console_tactile_button(ui, ">", false, ACCENT_BLUE, false).clicked() {
+            let next = end;
+            *selected_zone = if next < state.zones.len() { next } else { 0 };
         }
     });
 }
@@ -233,13 +262,62 @@ fn compute_xover_mag_phase(z: &ZoneModel, sample_rate: f64) -> MagPhaseCurves {
 
     let hpf_stages = z.resolved_hpf_slope().stages();
     let lpf_stages = z.resolved_lpf_slope().stages();
+    let three_way_active = z.three_way_enabled || z.super_bass_enabled;
+    let bw_q = std::f64::consts::FRAC_1_SQRT_2;
+    let mul = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
+        (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+    };
+    let db_lin = |db: f64| 10.0_f64.powf(db / 20.0);
 
     for i in 0..n {
         let hz = (f_min + (f_max - f_min) * (i as f64 / (n - 1) as f64)).exp();
         let (mut re, mut im) = (1.0_f64, 0.0_f64);
-        let mul = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
-            (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
-        };
+
+        if three_way_active {
+            let f1 = z.three_way_sub_mid_hz.clamp(40.0, 400.0);
+            let f2 = z.three_way_mid_high_hz.clamp(f1 + 200.0, 16_000.0);
+            let sub_lp = eval_biquad_complex(BiquadKind::Lowpass, sample_rate, f1, bw_q, 0.0, hz);
+            let mut sub_c = mul(sub_lp, sub_lp);
+            let sub_ap = eval_biquad_complex(BiquadKind::Allpass, sample_rate, f2, bw_q, 0.0, hz);
+            sub_c = mul(sub_c, sub_ap);
+            if z.super_bass_enabled {
+                if z.super_bass_hpf_hz > 15.0 {
+                    let infra = eval_biquad_complex(BiquadKind::Highpass, sample_rate, z.super_bass_hpf_hz, bw_q, 0.0, hz);
+                    sub_c = mul(sub_c, mul(infra, infra));
+                }
+                let (sb_kind, sb_f, sb_q, sb_g) = match z.super_bass_mode {
+                    0 => (BiquadKind::Peaking, 62.0, 2.1, z.super_bass_boost_db),
+                    1 => (BiquadKind::Lowshelf, 46.0, 0.85, z.super_bass_boost_db * 0.85),
+                    _ => (BiquadKind::Peaking, 40.0, 1.35, z.super_bass_boost_db),
+                };
+                let sb_c = eval_biquad_complex(sb_kind, sample_rate, sb_f, sb_q, sb_g, hz);
+                sub_c = mul(sub_c, sb_c);
+            }
+            let mid_hp = eval_biquad_complex(BiquadKind::Highpass, sample_rate, f1, bw_q, 0.0, hz);
+            let mid_lp = eval_biquad_complex(BiquadKind::Lowpass, sample_rate, f2, bw_q, 0.0, hz);
+            let mid_c = mul(mul(mid_hp, mid_hp), mul(mid_lp, mid_lp));
+            let hi_hp = eval_biquad_complex(BiquadKind::Highpass, sample_rate, f2, bw_q, 0.0, hz);
+            let hi_c = mul(mul(mid_hp, mid_hp), mul(hi_hp, hi_hp));
+
+            let any_solo = z.three_way_sub_solo || z.three_way_mid_solo || z.three_way_high_solo;
+            let gs = if z.three_way_sub_mute || (any_solo && !z.three_way_sub_solo) {
+                0.0
+            } else {
+                db_lin(z.three_way_sub_gain_db)
+            };
+            let gm = if z.three_way_mid_mute || (any_solo && !z.three_way_mid_solo) {
+                0.0
+            } else {
+                db_lin(z.three_way_mid_gain_db)
+            };
+            let gh = if z.three_way_high_mute || (any_solo && !z.three_way_high_solo) {
+                0.0
+            } else {
+                db_lin(z.three_way_high_gain_db)
+            };
+            re = sub_c.0 * gs + mid_c.0 * gm + hi_c.0 * gh;
+            im = sub_c.1 * gs + mid_c.1 * gm + hi_c.1 * gh;
+        }
 
         if z.xover_enabled && z.hpf_enabled {
             for st in hpf_stages {
@@ -278,7 +356,7 @@ fn compute_xover_mag_phase(z: &ZoneModel, sample_rate: f64) -> MagPhaseCurves {
             re = -re;
             im = -im;
         }
-        let mag_db = (20.0 * (re * re + im * im).sqrt().max(1e-6).log10()).clamp(-24.0, 6.0);
+        let mag_db = (20.0 * (re * re + im * im).sqrt().max(1e-6).log10()).clamp(-24.0, 12.0);
         let deg = im.atan2(re).to_degrees();
         mag_pts.push((hz as f32, mag_db as f32));
         phase_pts.push((hz as f32, deg as f32));
@@ -301,7 +379,7 @@ pub fn render_workspace_inputs(
     render_workspace_header(
         ui,
         "INPUTS & FADER BANK",
-        "Calrec Argo channel strips, VCA master control groups, path EQ/Dynamics & 12-pedal inserts",
+        "Modular broadcast channel strips, VCA master control groups, path EQ/Dynamics & 12-pedal inserts",
         Some((
             &mut sel.inputs_subtab,
             &["Fader Bank", "Path Processing", "VCA Masters", "12-Pedal Inserts"],
@@ -314,7 +392,7 @@ pub fn render_workspace_inputs(
     let locked = sel.locked;
 
     if state.channels.is_empty() {
-        calrec_panel(ui, total_w, total_h, Some(CALREC_TEAL), |ui| {
+        console_panel(ui, total_w, total_h, Some(ACCENT_TEAL), |ui| {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new(
@@ -333,7 +411,7 @@ pub fn render_workspace_inputs(
     }
 
     match sel.inputs_subtab {
-        // Sub-tab 0: Calrec Argo Vertical Channel Strips (up to 4 per bank)
+        // Sub-tab 0: Broadcast Vertical Channel Strips (up to 4 per bank)
         0 => {
             let per_bank = 4usize;
             let total_banks = state.channels.len().div_ceil(per_bank).max(1);
@@ -347,7 +425,7 @@ pub fn render_workspace_inputs(
                     for b in 0..total_banks {
                         let s = b * per_bank + 1;
                         let e = ((b + 1) * per_bank).min(state.channels.len());
-                        if calrec_tactile_button(ui, &format!("IN {s}-{e}"), sel.input_bank == b, CALREC_BLUE, false).clicked() {
+                        if console_tactile_button(ui, &format!("IN {s}-{e}"), sel.input_bank == b, ACCENT_BLUE, false).clicked() {
                             sel.input_bank = b;
                         }
                     }
@@ -368,9 +446,9 @@ pub fn render_workspace_inputs(
                 ui.spacing_mut().item_spacing.x = gap;
                 for (i, ch) in state.channels.iter_mut().enumerate().take(end).skip(start) {
                     let is_sel = sel.selected_channel == i;
-                    let strip_col = calrec_strip_color(&ch.color_tag);
+                    let strip_col = strip_palette_color(&ch.color_tag);
 
-                    calrec_panel(ui, col_w, card_h, Some(if is_sel { CALREC_BLUE_BRIGHT } else { strip_col }), |ui| {
+                    console_panel(ui, col_w, card_h, Some(if is_sel { ACCENT_BLUE_BRIGHT } else { strip_col }), |ui| {
                         let iw = ui.available_width();
                         let kind_sub = if ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID {
                             "LOOPBACK CAPTURE"
@@ -380,14 +458,14 @@ pub fn render_workspace_inputs(
                         let eq_on = ch.eq_low_db.abs() > 0.1 || ch.eq_mid_db.abs() > 0.1 || ch.eq_high_db.abs() > 0.1 || ch.hpf_hz > 25.0;
                         let vca_lbl = ch.vca_group.map(|g| format!("V{}", g + 1));
                         let mut badges: Vec<(&str, bool, Color32)> = vec![
-                            ("EQ", eq_on, CALREC_BLUE_BRIGHT),
-                            ("DYN", ch.comp_enabled, CALREC_AMBER),
-                            ("FX", ch.fx_enabled, CALREC_TEAL),
+                            ("EQ", eq_on, ACCENT_BLUE_BRIGHT),
+                            ("DYN", ch.comp_enabled, ACCENT_AMBER),
+                            ("FX", ch.fx_enabled, ACCENT_TEAL),
                         ];
                         if let Some(ref vl) = vca_lbl {
-                            badges.insert(0, (vl.as_str(), true, CALREC_EMERALD));
+                            badges.insert(0, (vl.as_str(), true, ACCENT_EMERALD));
                         }
-                        if calrec_strip_oled(
+                        if console_strip_oled(
                             ui,
                             iw,
                             &format!("IN {:02}", i + 1),
@@ -405,14 +483,16 @@ pub fn render_workspace_inputs(
                         ui.add_space(5.0);
 
                         // TRIM & PAN LED-Ring Encoders
+                        let is_loopback = ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID;
+                        let (trim_min, trim_max, trim_def) = if is_loopback { (-24.0, 24.0, 0.0) } else { (0.0, 60.0, 24.0) };
                         ui.horizontal(|ui| {
                             let pad = ((iw - 134.0) * 0.5).max(0.0);
                             ui.add_space(pad);
-                            if calrec_encoder(ui, "TRIM", &mut ch.gain_db, -24.0, 36.0, 0.0, "dB", CALREC_TEAL, 34.0, locked) {
+                            if console_encoder(ui, "TRIM", &mut ch.gain_db, trim_min, trim_max, trim_def, "dB", ACCENT_TEAL, 34.0, locked) {
                                 changed = true;
                             }
                             ui.add_space(6.0);
-                            if calrec_encoder(ui, "PAN", &mut ch.pan, -1.0, 1.0, 0.0, "", CALREC_BLUE_BRIGHT, 34.0, locked) {
+                            if console_encoder(ui, "PAN", &mut ch.pan, -1.0, 1.0, 0.0, "", ACCENT_BLUE_BRIGHT, 34.0, locked) {
                                 changed = true;
                             }
                         });
@@ -438,11 +518,11 @@ pub fn render_workspace_inputs(
                         ui.horizontal(|ui| {
                             let pad = ((iw - 76.0) * 0.5).max(0.0);
                             ui.add_space(pad);
-                            if calrec_fader(ui, &mut ch.fader_db, -48.0, 12.0, 0.0, 46.0, fader_h, strip_col, true, locked) {
+                            if console_fader(ui, &mut ch.fader_db, -48.0, 12.0, 0.0, 46.0, fader_h, strip_col, true, locked) {
                                 changed = true;
                             }
                             ui.add_space(8.0);
-                            calrec_strip_meter_with_gr(ui, fader_h, ch_rms, ch_pk, ch_gr);
+                            console_strip_meter_with_gr(ui, fader_h, ch_rms, ch_pk, ch_gr);
                         });
 
                         ui.allocate_ui_with_layout(Vec2::new(iw, 16.0), Layout::top_down(Align::Center), |ui| {
@@ -459,15 +539,15 @@ pub fn render_workspace_inputs(
                         let btn_w = ((iw - 8.0) / 3.0).max(40.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if calrec_tactile_button_sized(ui, "CUT", ch.mute, CALREC_CRIMSON, locked, Vec2::new(btn_w, 22.0)).clicked() {
+                            if console_tactile_button_sized(ui, "CUT", ch.mute, ACCENT_CRIMSON, locked, Vec2::new(btn_w, 22.0)).clicked() {
                                 ch.mute = !ch.mute;
                                 changed = true;
                             }
-                            if calrec_tactile_button_sized(ui, "PFL", ch.solo, CALREC_AMBER, locked, Vec2::new(btn_w, 22.0)).clicked() {
+                            if console_tactile_button_sized(ui, "PFL", ch.solo, ACCENT_AMBER, locked, Vec2::new(btn_w, 22.0)).clicked() {
                                 ch.solo = !ch.solo;
                                 changed = true;
                             }
-                            if calrec_tactile_button_sized(ui, "FX", ch.fx_enabled, CALREC_TEAL, locked, Vec2::new(btn_w, 22.0)).clicked() {
+                            if console_tactile_button_sized(ui, "FX", ch.fx_enabled, ACCENT_TEAL, locked, Vec2::new(btn_w, 22.0)).clicked() {
                                 ch.fx_enabled = !ch.fx_enabled;
                                 changed = true;
                             }
@@ -475,15 +555,15 @@ pub fn render_workspace_inputs(
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if calrec_tactile_button_sized(ui, "PAD", ch.pad_db, CALREC_AMBER, locked, Vec2::new(btn_w, 22.0)).clicked() {
+                            if console_tactile_button_sized(ui, "PAD", ch.pad_db, ACCENT_AMBER, locked, Vec2::new(btn_w, 22.0)).clicked() {
                                 ch.pad_db = !ch.pad_db;
                                 changed = true;
                             }
-                            if calrec_tactile_button_sized(ui, "Ø180", ch.polarity_inverted, CALREC_CRIMSON, locked, Vec2::new(btn_w, 22.0)).clicked() {
+                            if console_tactile_button_sized(ui, "Ø180", ch.polarity_inverted, ACCENT_CRIMSON, locked, Vec2::new(btn_w, 22.0)).clicked() {
                                 ch.polarity_inverted = !ch.polarity_inverted;
                                 changed = true;
                             }
-                            if calrec_tactile_button_sized(ui, "ACCESS", is_sel, CALREC_BLUE, false, Vec2::new(btn_w, 22.0)).clicked() {
+                            if console_tactile_button_sized(ui, "ACCESS", is_sel, ACCENT_BLUE, false, Vec2::new(btn_w, 22.0)).clicked() {
                                 sel.selected_channel = i;
                                 sel.inputs_subtab = 1;
                             }
@@ -499,50 +579,69 @@ pub fn render_workspace_inputs(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(RichText::new("ACCESS:").monospace().size(9.0).color(TEXT_MUTED));
                 for (i, c) in state.channels.iter().enumerate() {
-                    let col = calrec_strip_color(&c.color_tag);
+                    let col = strip_palette_color(&c.color_tag);
                     let lbl = format!("IN{} · {}", i + 1, short_name(&c.name, 14));
-                    if calrec_tactile_button(ui, &lbl, sel.selected_channel == i, if sel.selected_channel == i { CALREC_BLUE_BRIGHT } else { col }, false).clicked() {
+                    if console_tactile_button(ui, &lbl, sel.selected_channel == i, if sel.selected_channel == i { ACCENT_BLUE_BRIGHT } else { col }, false).clicked() {
                         sel.selected_channel = i;
                     }
                 }
             });
             ui.add_space(5.0);
 
-            // Second toolbar: User Path Color + VCA Assign + DSP Order Swap + Channel EQ A/B
+            // Second toolbar: User Path Color + VCA Assign + DSP Order Swap
             let ch_idx = sel.selected_channel;
             let ch = &mut state.channels[ch_idx];
+            let is_loopback = ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(RichText::new("COLOR:").monospace().size(8.5).color(TEXT_MUTED));
-                for &(tag, short, col) in &CALREC_STRIP_COLORS {
-                    if calrec_tactile_button(ui, short, ch.color_tag == tag, col, locked).clicked() {
+                for &(tag, short, col) in &STRIP_PALETTE_COLORS {
+                    if console_tactile_button(ui, short, ch.color_tag == tag, col, locked).clicked() {
                         ch.color_tag = tag.into();
                         changed = true;
                     }
                 }
                 ui.add_space(6.0);
                 ui.label(RichText::new("VCA:").monospace().size(8.5).color(TEXT_MUTED));
-                if calrec_tactile_button(ui, "OFF", ch.vca_group.is_none(), TEXT_SECONDARY, locked).clicked() {
+                if console_tactile_button(ui, "OFF", ch.vca_group.is_none(), TEXT_SECONDARY, locked).clicked() {
                     ch.vca_group = None;
                     changed = true;
                 }
                 for vg in 0..4u8 {
-                    if calrec_tactile_button(ui, &format!("V{}", vg + 1), ch.vca_group == Some(vg), CALREC_EMERALD, locked).clicked() {
+                    if console_tactile_button(ui, &format!("V{}", vg + 1), ch.vca_group == Some(vg), ACCENT_EMERALD, locked).clicked() {
                         ch.vca_group = Some(vg);
                         changed = true;
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ord_lbl = if ch.dyn_pre_eq { "ORDER: DYN -> EQ" } else { "ORDER: EQ -> DYN" };
-                    if calrec_tactile_button(ui, ord_lbl, ch.dyn_pre_eq, CALREC_AMBER, locked).clicked() {
+                    if console_tactile_button(ui, ord_lbl, ch.dyn_pre_eq, ACCENT_AMBER, locked).clicked() {
                         ch.dyn_pre_eq = !ch.dyn_pre_eq;
                         changed = true;
                     }
                 });
             });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("1-CLICK PRESET:").monospace().size(8.5).color(ACCENT_TEAL));
+                for &(lbl, id) in &[
+                    ("VOCAL", "vocal"),
+                    ("SPCH", "speech"),
+                    ("BASS", "kick-bass"),
+                    ("ACST", "acoustic"),
+                    ("MEDIA", "media"),
+                    ("FLAT", "flat"),
+                ] {
+                    if console_tactile_button(ui, lbl, false, ACCENT_BLUE, locked).clicked() {
+                        ch.apply_strip_preset(id, is_loopback);
+                        changed = true;
+                    }
+                }
+            });
             ui.add_space(6.0);
 
-            let card_h = (total_h - 62.0).max(280.0);
+            let card_h = (total_h - 86.0).max(260.0);
             let gap = 8.0_f32;
             let col_w = ((total_w - gap * 2.0) / 3.0).max(195.0);
             let ch_rms = if running && !ch.mute {
@@ -560,35 +659,40 @@ pub fn render_workspace_inputs(
                 ui.spacing_mut().item_spacing.x = gap;
 
                 // Panel 1: Input Stage & Preamp
-                calrec_panel(ui, col_w, card_h, Some(CALREC_TEAL), |ui| {
-                    ui.label(RichText::new("INPUT STAGE & PREAMP").monospace().size(10.5).strong().color(CALREC_TEAL));
+                console_panel(ui, col_w, card_h, Some(ACCENT_TEAL), |ui| {
+                    ui.label(RichText::new("INPUT STAGE & PREAMP").monospace().size(10.5).strong().color(ACCENT_TEAL));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "PREAMP", &mut ch.gain_db, -24.0, 36.0, 0.0, "dB", CALREC_TEAL, 44.0, locked) {
+                        let (trim_min, trim_max, trim_unity) = if is_loopback {
+                            (-24.0, 24.0, 0.0)
+                        } else {
+                            (0.0, 60.0, 24.0)
+                        };
+                        if console_encoder(ui, "PREAMP", &mut ch.gain_db, trim_min, trim_max, trim_unity, "dB", ACCENT_TEAL, 44.0, locked) {
                             changed = true;
                         }
                         ui.add_space(6.0);
-                        if calrec_encoder(ui, "HPF CUT", &mut ch.hpf_hz, 20.0, 300.0, 20.0, "Hz", CALREC_AMBER, 44.0, locked) {
+                        if console_encoder(ui, "HPF CUT", &mut ch.hpf_hz, 20.0, 300.0, 20.0, "Hz", ACCENT_AMBER, 44.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "FADER", &mut ch.fader_db, -48.0, 12.0, 0.0, "dB", CALREC_BLUE_BRIGHT, 44.0, locked) {
+                        if console_encoder(ui, "FADER", &mut ch.fader_db, -48.0, 12.0, 0.0, "dB", ACCENT_BLUE_BRIGHT, 44.0, locked) {
                             changed = true;
                         }
                         ui.add_space(6.0);
-                        if calrec_encoder(ui, "PAN", &mut ch.pan, -1.0, 1.0, 0.0, "", CALREC_EMERALD, 44.0, locked) {
+                        if console_encoder(ui, "PAN", &mut ch.pan, -1.0, 1.0, 0.0, "", ACCENT_EMERALD, 44.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if calrec_tactile_button(ui, "-20dB PAD", ch.pad_db, CALREC_AMBER, locked).clicked() {
+                        if console_tactile_button(ui, "-20dB PAD", ch.pad_db, ACCENT_AMBER, locked).clicked() {
                             ch.pad_db = !ch.pad_db;
                             changed = true;
                         }
-                        if calrec_tactile_button(ui, "POLARITY 180", ch.polarity_inverted, CALREC_CRIMSON, locked).clicked() {
+                        if console_tactile_button(ui, "POLARITY 180", ch.polarity_inverted, ACCENT_CRIMSON, locked).clicked() {
                             ch.polarity_inverted = !ch.polarity_inverted;
                             changed = true;
                         }
@@ -596,19 +700,19 @@ pub fn render_workspace_inputs(
                 });
 
                 // Panel 2: Channel 3-Band EQ + Mini Plot + A/B Compare
-                calrec_panel(ui, col_w, card_h, Some(CALREC_BLUE), |ui| {
+                console_panel(ui, col_w, card_h, Some(ACCENT_BLUE), |ui| {
                     let iw = ui.available_width();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("3-BAND CHANNEL EQ").monospace().size(10.5).strong().color(CALREC_BLUE_BRIGHT));
+                        ui.label(RichText::new("3-BAND CHANNEL EQ").monospace().size(10.5).strong().color(ACCENT_BLUE_BRIGHT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_tactile_button(ui, "FLAT", false, CALREC_AMBER, locked).clicked() {
+                            if console_tactile_button(ui, "FLAT", false, ACCENT_AMBER, locked).clicked() {
                                 ch.eq_low_db = 0.0;
                                 ch.eq_mid_db = 0.0;
                                 ch.eq_high_db = 0.0;
                                 changed = true;
                             }
                             let ab_lbl = if sel.ch_eq_ab_is_b { "EQ: B" } else { "EQ: A" };
-                            if calrec_tactile_button(ui, ab_lbl, sel.ch_eq_ab_is_b, CALREC_BLUE_BRIGHT, locked).clicked() {
+                            if console_tactile_button(ui, ab_lbl, sel.ch_eq_ab_is_b, ACCENT_BLUE_BRIGHT, locked).clicked() {
                                 let cur = (ch.eq_low_db, ch.eq_mid_db, ch.eq_mid_freq_hz, ch.eq_high_db);
                                 let prev = sel
                                     .ch_eq_ab_store
@@ -625,7 +729,7 @@ pub fn render_workspace_inputs(
                     });
                     ui.add_space(4.0);
                     let plot_h = (card_h - 208.0).clamp(64.0, 108.0);
-                    calrec_channel_eq_mini_plot(
+                    console_channel_eq_mini_plot(
                         ui,
                         iw,
                         plot_h,
@@ -638,33 +742,33 @@ pub fn render_workspace_inputs(
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "LOW 100", &mut ch.eq_low_db, -15.0, 15.0, 0.0, "dB", CALREC_EMERALD, 36.0, locked) {
+                        if console_encoder(ui, "LOW 100", &mut ch.eq_low_db, -15.0, 15.0, 0.0, "dB", ACCENT_EMERALD, 36.0, locked) {
                             changed = true;
                         }
                         ui.add_space(6.0);
-                        if calrec_encoder(ui, "HIGH 8k", &mut ch.eq_high_db, -15.0, 15.0, 0.0, "dB", CALREC_TEAL, 36.0, locked) {
+                        if console_encoder(ui, "HIGH 8k", &mut ch.eq_high_db, -15.0, 15.0, 0.0, "dB", ACCENT_TEAL, 36.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "MID GAIN", &mut ch.eq_mid_db, -15.0, 15.0, 0.0, "dB", CALREC_BLUE_BRIGHT, 36.0, locked) {
+                        if console_encoder(ui, "MID GAIN", &mut ch.eq_mid_db, -15.0, 15.0, 0.0, "dB", ACCENT_BLUE_BRIGHT, 36.0, locked) {
                             changed = true;
                         }
                         ui.add_space(6.0);
-                        if calrec_encoder(ui, "MID FREQ", &mut ch.eq_mid_freq_hz, 200.0, 5000.0, 1200.0, "Hz", CALREC_AMBER, 36.0, locked) {
+                        if console_encoder(ui, "MID FREQ", &mut ch.eq_mid_freq_hz, 200.0, 5000.0, 1200.0, "Hz", ACCENT_AMBER, 36.0, locked) {
                             changed = true;
                         }
                     });
                 });
 
                 // Panel 3: Channel Dynamics (Live Transfer Curve + GR Bar + Encoders)
-                calrec_panel(ui, col_w, card_h, Some(CALREC_AMBER), |ui| {
+                console_panel(ui, col_w, card_h, Some(ACCENT_AMBER), |ui| {
                     let iw = ui.available_width();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("CHANNEL DYNAMICS").monospace().size(10.5).strong().color(CALREC_AMBER));
+                        ui.label(RichText::new("CHANNEL DYNAMICS").monospace().size(10.5).strong().color(ACCENT_AMBER));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut ch.comp_enabled, CALREC_AMBER, locked) {
+                            if console_led_switch(ui, &mut ch.comp_enabled, ACCENT_AMBER, locked) {
                                 changed = true;
                             }
                             ui.label(RichText::new("DYN IN").monospace().size(8.5).color(TEXT_MUTED));
@@ -672,7 +776,7 @@ pub fn render_workspace_inputs(
                     });
                     ui.add_space(4.0);
                     let curve_h = (card_h - 166.0).clamp(86.0, 140.0);
-                    calrec_dynamics_curve(
+                    console_dynamics_curve(
                         ui,
                         iw,
                         curve_h,
@@ -690,14 +794,14 @@ pub fn render_workspace_inputs(
                         "VCA COMP TRANSFER",
                     );
                     ui.add_space(4.0);
-                    calrec_gr_bar(ui, "COMP GR", ch_gr, iw);
+                    console_gr_bar(ui, "COMP GR", ch_gr, iw);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "THRESH", &mut ch.comp_threshold_db, -48.0, 0.0, -18.0, "dB", CALREC_AMBER, 42.0, locked) {
+                        if console_encoder(ui, "THRESH", &mut ch.comp_threshold_db, -48.0, 0.0, -18.0, "dB", ACCENT_AMBER, 42.0, locked) {
                             changed = true;
                         }
                         ui.add_space(8.0);
-                        if calrec_encoder(ui, "RATIO", &mut ch.comp_ratio, 1.0, 12.0, 3.0, ":1", CALREC_CRIMSON, 42.0, locked) {
+                        if console_encoder(ui, "RATIO", &mut ch.comp_ratio, 1.0, 12.0, 3.0, ":1", ACCENT_CRIMSON, 42.0, locked) {
                             changed = true;
                         }
                     });
@@ -705,7 +809,7 @@ pub fn render_workspace_inputs(
             });
         }
 
-        // Sub-tab 2: Calrec VCA Master Control Groups (VCA 1..4)
+        // Sub-tab 2: Console VCA Master Control Groups (VCA 1..4)
         2 => {
             state.ensure_vca_defaults();
             let gap = 8.0_f32;
@@ -719,10 +823,10 @@ pub fn render_workspace_inputs(
                 for vi in 0..4 {
                     let members = state.channels.iter().filter(|c| c.vca_group == Some(vi as u8)).count();
                     let v = &mut state.vca_groups[vi];
-                    let vcol = calrec_strip_color(&v.color_tag);
-                    calrec_panel(ui, col_w, vca_h, Some(vcol), |ui| {
+                    let vcol = strip_palette_color(&v.color_tag);
+                    console_panel(ui, col_w, vca_h, Some(vcol), |ui| {
                         let iw = ui.available_width();
-                        calrec_strip_oled(
+                        console_strip_oled(
                             ui,
                             iw,
                             &format!("VCA {}", vi + 1),
@@ -736,7 +840,7 @@ pub fn render_workspace_inputs(
                         ui.horizontal(|ui| {
                             let pad = ((iw - 52.0) * 0.5).max(0.0);
                             ui.add_space(pad);
-                            if calrec_fader(ui, &mut v.fader_db, -48.0, 12.0, 0.0, 52.0, fader_h, vcol, true, locked) {
+                            if console_fader(ui, &mut v.fader_db, -48.0, 12.0, 0.0, 52.0, fader_h, vcol, true, locked) {
                                 changed = true;
                             }
                         });
@@ -750,11 +854,11 @@ pub fn render_workspace_inputs(
                             );
                         });
                         ui.add_space(3.0);
-                        if calrec_tactile_button_sized(
+                        if console_tactile_button_sized(
                             ui,
                             if v.mute { "VCA CUT ON" } else { "VCA CUT" },
                             v.mute,
-                            CALREC_CRIMSON,
+                            ACCENT_CRIMSON,
                             locked,
                             Vec2::new(iw, 23.0),
                         )
@@ -768,21 +872,41 @@ pub fn render_workspace_inputs(
             });
 
             ui.add_space(gap);
-            calrec_panel(ui, total_w, bot_strip_h, Some(CALREC_BLUE), |ui| {
-                ui.label(RichText::new("CHANNEL TO VCA ASSIGNMENT MATRIX").monospace().size(9.5).strong().color(CALREC_BLUE_BRIGHT));
+            console_panel(ui, total_w, bot_strip_h, Some(ACCENT_BLUE), |ui| {
+                let per_vca_page = 4usize;
+                let total_vca_pages = state.channels.len().div_ceil(per_vca_page).max(1);
+                if sel.vca_ch_bank >= total_vca_pages {
+                    sel.vca_ch_bank = 0;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("CHANNEL TO VCA ASSIGNMENT MATRIX").monospace().size(9.5).strong().color(ACCENT_BLUE_BRIGHT));
+                    if total_vca_pages > 1 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            for p in (0..total_vca_pages).rev() {
+                                let s = p * per_vca_page + 1;
+                                let e = ((p + 1) * per_vca_page).min(state.channels.len());
+                                if console_tactile_button(ui, &format!("IN {s}-{e}"), sel.vca_ch_bank == p, ACCENT_BLUE, false).clicked() {
+                                    sel.vca_ch_bank = p;
+                                }
+                            }
+                        });
+                    }
+                });
                 ui.add_space(4.0);
+                let c_start = sel.vca_ch_bank * per_vca_page;
+                let c_end = (c_start + per_vca_page).min(state.channels.len());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    for (ci, ch) in state.channels.iter_mut().enumerate().take(4) {
+                    for (ci, ch) in state.channels.iter_mut().enumerate().take(c_end).skip(c_start) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             ui.label(RichText::new(format!("IN{}:", ci + 1)).monospace().size(9.0).color(TEXT_SECONDARY));
-                            if calrec_tactile_button(ui, "-", ch.vca_group.is_none(), TEXT_MUTED, locked).clicked() {
+                            if console_tactile_button(ui, "-", ch.vca_group.is_none(), TEXT_MUTED, locked).clicked() {
                                 ch.vca_group = None;
                                 changed = true;
                             }
                             for vg in 0..4u8 {
-                                if calrec_tactile_button(ui, &format!("{}", vg + 1), ch.vca_group == Some(vg), CALREC_EMERALD, locked).clicked() {
+                                if console_tactile_button(ui, &format!("{}", vg + 1), ch.vca_group == Some(vg), ACCENT_EMERALD, locked).clicked() {
                                     ch.vca_group = Some(vg);
                                     changed = true;
                                 }
@@ -799,7 +923,7 @@ pub fn render_workspace_inputs(
                 ui.label(RichText::new("PATH:").monospace().size(9.0).color(TEXT_MUTED));
                 for (i, c) in state.channels.iter().enumerate() {
                     let lbl = format!("IN {} · {}", i + 1, short_name(&c.name, 16));
-                    if calrec_tactile_button(ui, &lbl, sel.selected_channel == i, CALREC_BLUE, false).clicked() {
+                    if console_tactile_button(ui, &lbl, sel.selected_channel == i, ACCENT_BLUE, false).clicked() {
                         sel.selected_channel = i;
                     }
                 }
@@ -815,12 +939,12 @@ pub fn render_workspace_inputs(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
-                calrec_panel(ui, left_w, card_h, Some(CALREC_TEAL), |ui| {
+                console_panel(ui, left_w, card_h, Some(ACCENT_TEAL), |ui| {
                     let iw = ui.available_width();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("12-PEDAL INSERT BAY (ZERO-FFT)").monospace().size(10.5).strong().color(CALREC_TEAL));
+                        ui.label(RichText::new("12-PEDAL INSERT BAY (ZERO-FFT)").monospace().size(10.5).strong().color(ACCENT_TEAL));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut ch.fx_enabled, CALREC_TEAL, locked) {
+                            if console_led_switch(ui, &mut ch.fx_enabled, ACCENT_TEAL, locked) {
                                 changed = true;
                             }
                             ui.label(RichText::new("INSERTS").monospace().size(9.0).color(TEXT_MUTED));
@@ -835,7 +959,7 @@ pub fn render_workspace_inputs(
                                 let (id, label, color) = PEDAL_SPEC[row * 3 + col];
                                 let engaged = ch.fx_slots.get(id).map(|s| s.engaged).unwrap_or(false);
                                 let is_sel = sel.selected_pedal == id;
-                                let resp = calrec_pedal_tile(ui, label, engaged, is_sel, color, tile_w);
+                                let resp = console_pedal_tile(ui, label, engaged, is_sel, color, tile_w);
                                 if resp.clicked() {
                                     sel.selected_pedal = id.to_string();
                                 }
@@ -853,17 +977,17 @@ pub fn render_workspace_inputs(
                     ui.label(RichText::new("Click to inspect parameters · Double-click to engage/bypass").size(9.0).color(TEXT_MUTED));
                 });
 
-                calrec_panel(ui, right_w, card_h, Some(CALREC_BLUE), |ui| {
+                console_panel(ui, right_w, card_h, Some(ACCENT_BLUE), |ui| {
                     let (_, pname, pcol) = PEDAL_SPEC
                         .iter()
                         .find(|(id, _, _)| *id == sel.selected_pedal)
                         .copied()
-                        .unwrap_or(("reverb", "FDN Reverb", CALREC_BLUE));
+                        .unwrap_or(("reverb", "FDN Reverb", ACCENT_BLUE));
                     if let Some(slot) = ch.fx_slots.get_mut(&sel.selected_pedal) {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(pname.to_uppercase()).monospace().size(11.5).strong().color(pcol));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if calrec_led_switch(ui, &mut slot.engaged, pcol, locked) {
+                                if console_led_switch(ui, &mut slot.engaged, pcol, locked) {
                                     if slot.engaged {
                                         ch.fx_enabled = true;
                                     }
@@ -894,7 +1018,7 @@ pub fn render_workspace_inputs(
                                             "type" | "mode" | "waveform" | "subdivision" => (0.0, 3.0, ""),
                                             _ => (0.0, 1.0, ""),
                                         };
-                                        if calrec_encoder(ui, &k.to_uppercase(), val, mn, mx, *val, unit, pcol, 38.0, locked) {
+                                        if console_encoder(ui, &k.to_uppercase(), val, mn, mx, *val, unit, pcol, 38.0, locked) {
                                             changed = true;
                                         }
                                     }
@@ -943,35 +1067,37 @@ pub fn render_workspace_dsp(
         // Sub-tab 0: Clarity Kitchen + Live RTA
         0 => {
             let plot_h = (total_h * 0.42).clamp(130.0, 225.0);
-            calrec_rta_plot(
+            console_rta_plot(
                 ui,
                 plot_h,
                 &spectrum.frequencies,
                 &spectrum.post_db,
-                CALREC_TEAL,
+                ACCENT_TEAL,
                 "MASTER BUS POST-DSP RTA SPECTRUM (20 Hz - 20 kHz)",
             );
             ui.add_space(8.0);
 
             let card_h = (total_h - plot_h - 8.0).max(195.0);
-            calrec_panel(ui, total_w, card_h, Some(CALREC_BLUE), |ui| {
+            console_panel(ui, total_w, card_h, Some(ACCENT_BLUE), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("CLARITY KITCHEN").monospace().size(10.5).strong().color(CALREC_BLUE_BRIGHT));
+                    ui.label(RichText::new("CLARITY KITCHEN").monospace().size(10.5).strong().color(ACCENT_BLUE_BRIGHT));
                     ui.add_space(6.0);
                     for (id, lbl) in [
                         ("studio-clarity", "STUDIO"),
+                        ("live-pa", "LIVE PA"),
+                        ("club-bass", "CLUB BASS"),
                         ("pc-speaker-pro", "PC SPK"),
                         ("broadcast-voice", "VOICE"),
                         ("live-worship", "WORSHIP"),
                         ("reference-pure", "PURE OFF"),
                     ] {
-                        if calrec_tactile_button(ui, lbl, state.clarity.profile == id, CALREC_TEAL, locked).clicked() {
+                        if console_tactile_button(ui, lbl, state.clarity.profile == id, ACCENT_TEAL, locked).clicked() {
                             state.clarity = ClarityModel::preset(id);
                             changed = true;
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if calrec_led_switch(ui, &mut state.clarity.enabled, CALREC_BLUE, locked) {
+                        if console_led_switch(ui, &mut state.clarity.enabled, ACCENT_BLUE, locked) {
                             changed = true;
                         }
                         ui.label(RichText::new("IN").monospace().size(9.0).color(TEXT_MUTED));
@@ -982,33 +1108,33 @@ pub fn render_workspace_dsp(
                 let knob_sz = ((total_w - 200.0) / 6.0).clamp(38.0, 56.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if calrec_encoder(ui, "DE-MUD", &mut state.clarity.de_mud_pct, 0.0, 100.0, 45.0, "%", CALREC_AMBER, knob_sz, locked) {
+                    if console_encoder(ui, "DE-MUD", &mut state.clarity.de_mud_pct, 0.0, 100.0, 45.0, "%", ACCENT_AMBER, knob_sz, locked) {
                         changed = true;
                     }
-                    if calrec_encoder(ui, "FOCUS", &mut state.clarity.focus_pct, 0.0, 100.0, 38.0, "%", CALREC_TEAL, knob_sz, locked) {
+                    if console_encoder(ui, "FOCUS", &mut state.clarity.focus_pct, 0.0, 100.0, 38.0, "%", ACCENT_TEAL, knob_sz, locked) {
                         changed = true;
                     }
-                    if calrec_encoder(ui, "AIR SILK", &mut state.clarity.air_silk_pct, 0.0, 100.0, 35.0, "%", CALREC_BLUE_BRIGHT, knob_sz, locked) {
+                    if console_encoder(ui, "AIR SILK", &mut state.clarity.air_silk_pct, 0.0, 100.0, 35.0, "%", ACCENT_BLUE_BRIGHT, knob_sz, locked) {
                         changed = true;
                     }
-                    if calrec_encoder(ui, "DEEP BASS", &mut state.clarity.deep_bass_pct, 0.0, 100.0, 30.0, "%", CALREC_EMERALD, knob_sz, locked) {
+                    if console_encoder(ui, "DEEP BASS", &mut state.clarity.deep_bass_pct, 0.0, 100.0, 30.0, "%", ACCENT_EMERALD, knob_sz, locked) {
                         changed = true;
                     }
-                    if calrec_encoder(ui, "GLUE", &mut state.clarity.glue_pct, 0.0, 100.0, 35.0, "%", CALREC_BLUE, knob_sz, locked) {
+                    if console_encoder(ui, "GLUE", &mut state.clarity.glue_pct, 0.0, 100.0, 35.0, "%", ACCENT_BLUE, knob_sz, locked) {
                         changed = true;
                     }
-                    if calrec_encoder(ui, "SPACE", &mut state.clarity.space_pct, 0.0, 100.0, 35.0, "%", CALREC_YELLOW, knob_sz, locked) {
+                    if console_encoder(ui, "SPACE", &mut state.clarity.space_pct, 0.0, 100.0, 35.0, "%", ACCENT_YELLOW, knob_sz, locked) {
                         changed = true;
                     }
                 });
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if calrec_tactile_button(ui, "SMALL SPEAKER GUARD", state.clarity.small_speaker_guard, CALREC_EMERALD, locked).clicked() {
+                    if console_tactile_button(ui, "SMALL SPEAKER GUARD", state.clarity.small_speaker_guard, ACCENT_EMERALD, locked).clicked() {
                         state.clarity.small_speaker_guard = !state.clarity.small_speaker_guard;
                         changed = true;
                     }
-                    if calrec_tactile_button(ui, "AUTO LOUDNESS MATCH", state.clarity.auto_loudness_match, CALREC_TEAL, locked).clicked() {
+                    if console_tactile_button(ui, "AUTO LOUDNESS MATCH", state.clarity.auto_loudness_match, ACCENT_TEAL, locked).clicked() {
                         state.clarity.auto_loudness_match = !state.clarity.auto_loudness_match;
                         changed = true;
                     }
@@ -1020,7 +1146,7 @@ pub fn render_workspace_dsp(
                             ))
                             .monospace()
                             .size(9.5)
-                            .color(CALREC_TEAL),
+                            .color(ACCENT_TEAL),
                         );
                     });
                 });
@@ -1041,7 +1167,7 @@ pub fn render_workspace_dsp(
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                calrec_dynamics_curve(
+                console_dynamics_curve(
                     ui,
                     curve_w,
                     top_h,
@@ -1059,13 +1185,13 @@ pub fn render_workspace_dsp(
                     "MASTER BUS DYNAMICS TRANSFER CURVE",
                 );
 
-                calrec_panel(ui, gr_w, top_h, Some(CALREC_AMBER), |ui| {
+                console_panel(ui, gr_w, top_h, Some(ACCENT_AMBER), |ui| {
                     let iw = ui.available_width();
-                    ui.label(RichText::new("MASTER GAIN REDUCTION & LOUDNESS").monospace().size(9.5).strong().color(CALREC_AMBER));
+                    ui.label(RichText::new("MASTER GAIN REDUCTION & LOUDNESS").monospace().size(9.5).strong().color(ACCENT_AMBER));
                     ui.add_space(4.0);
-                    calrec_gr_bar(ui, "BUS COMP", comp_gr, iw);
+                    console_gr_bar(ui, "BUS COMP", comp_gr, iw);
                     ui.add_space(3.0);
-                    calrec_gr_bar(ui, "LIMITER", lim_gr, iw);
+                    console_gr_bar(ui, "LIMITER", lim_gr, iw);
                     ui.add_space(4.0);
                     let mw = ((iw - 6.0) * 0.5).max(80.0);
                     let lufs_s = if running && telemetry.short_term_lufs > -85.0 {
@@ -1080,8 +1206,8 @@ pub fn render_workspace_dsp(
                     };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        calrec_metric_well(ui, "LUFS-S", &lufs_s, "LU", CALREC_YELLOW, mw, 32.0);
-                        calrec_metric_well(ui, "TRUE PEAK", &tp_s, "dBTP", CALREC_TEAL, mw, 32.0);
+                        console_metric_well(ui, "LUFS-S", &lufs_s, "LU", ACCENT_YELLOW, mw, 32.0);
+                        console_metric_well(ui, "TRUE PEAK", &tp_s, "dBTP", ACCENT_TEAL, mw, 32.0);
                     });
                 });
             });
@@ -1093,35 +1219,35 @@ pub fn render_workspace_dsp(
                 ui.spacing_mut().item_spacing.x = gap;
 
                 // Card 1: Noise Gate & Hum Conditioning
-                calrec_panel(ui, col_w, bot_h, Some(CALREC_EMERALD), |ui| {
+                console_panel(ui, col_w, bot_h, Some(ACCENT_EMERALD), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("NOISE GATE").monospace().size(10.0).strong().color(CALREC_EMERALD));
+                        ui.label(RichText::new("NOISE GATE").monospace().size(10.0).strong().color(ACCENT_EMERALD));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut state.gate_enabled, CALREC_EMERALD, locked) {
+                            if console_led_switch(ui, &mut state.gate_enabled, ACCENT_EMERALD, locked) {
                                 changed = true;
                             }
                         });
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "THRESH", &mut state.gate_threshold_db, -80.0, -10.0, -50.0, "dB", CALREC_EMERALD, 34.0, locked) {
+                        if console_encoder(ui, "THRESH", &mut state.gate_threshold_db, -80.0, -10.0, -50.0, "dB", ACCENT_EMERALD, 34.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "RANGE", &mut state.gate_range_db, -60.0, 0.0, -30.0, "dB", CALREC_TEAL, 34.0, locked) {
+                        if console_encoder(ui, "RANGE", &mut state.gate_range_db, -60.0, 0.0, -30.0, "dB", ACCENT_TEAL, 34.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(10.0);
                     ui.label(RichText::new("HUM & DC CONDITIONING").monospace().size(8.5).color(TEXT_MUTED));
                     ui.add_space(4.0);
-                    if calrec_tactile_button(ui, "DC BLOCKER", state.dc_blocker_enabled, CALREC_TEAL, locked).clicked() {
+                    if console_tactile_button(ui, "DC BLOCKER", state.dc_blocker_enabled, ACCENT_TEAL, locked).clicked() {
                         state.dc_blocker_enabled = !state.dc_blocker_enabled;
                         changed = true;
                     }
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         for (k, lbl) in [("off", "OFF"), ("50hz", "50Hz"), ("60hz", "60Hz")] {
-                            if calrec_tactile_button(ui, lbl, state.mains_hum_notch == k, CALREC_AMBER, locked).clicked() {
+                            if console_tactile_button(ui, lbl, state.mains_hum_notch == k, ACCENT_AMBER, locked).clicked() {
                                 state.mains_hum_notch = k.into();
                                 changed = true;
                             }
@@ -1130,32 +1256,32 @@ pub fn render_workspace_dsp(
                 });
 
                 // Card 2: De-Esser & Stereo Width
-                calrec_panel(ui, col_w, bot_h, Some(CALREC_TEAL), |ui| {
+                console_panel(ui, col_w, bot_h, Some(ACCENT_TEAL), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("DE-ESSER").monospace().size(10.0).strong().color(CALREC_TEAL));
+                        ui.label(RichText::new("DE-ESSER").monospace().size(10.0).strong().color(ACCENT_TEAL));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut state.de_esser_enabled, CALREC_TEAL, locked) {
+                            if console_led_switch(ui, &mut state.de_esser_enabled, ACCENT_TEAL, locked) {
                                 changed = true;
                             }
                         });
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "FREQ", &mut state.de_esser_hz, 3000.0, 10000.0, 6500.0, "Hz", CALREC_TEAL, 34.0, locked) {
+                        if console_encoder(ui, "FREQ", &mut state.de_esser_hz, 3000.0, 10000.0, 6500.0, "Hz", ACCENT_TEAL, 34.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "THRESH", &mut state.de_esser_threshold_db, -45.0, 0.0, -22.0, "dB", CALREC_BLUE_BRIGHT, 34.0, locked) {
+                        if console_encoder(ui, "THRESH", &mut state.de_esser_threshold_db, -45.0, 0.0, -22.0, "dB", ACCENT_BLUE_BRIGHT, 34.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "WIDTH", &mut state.stereo_width, 0.0, 2.0, 1.0, "x", CALREC_BLUE, 34.0, locked) {
+                        if console_encoder(ui, "WIDTH", &mut state.stereo_width, 0.0, 2.0, 1.0, "x", ACCENT_BLUE, 34.0, locked) {
                             changed = true;
                         }
                         ui.vertical(|ui| {
                             ui.add_space(16.0);
-                            if calrec_tactile_button(ui, "Ø180", state.polarity_inverted, CALREC_CRIMSON, locked).clicked() {
+                            if console_tactile_button(ui, "Ø180", state.polarity_inverted, ACCENT_CRIMSON, locked).clicked() {
                                 state.polarity_inverted = !state.polarity_inverted;
                                 changed = true;
                             }
@@ -1163,70 +1289,83 @@ pub fn render_workspace_dsp(
                     });
                 });
 
-                // Card 3: Bus Compressor
-                calrec_panel(ui, col_w, bot_h, Some(CALREC_AMBER), |ui| {
+                // Card 3: Bus Compressor (+ Release + Quick Dynamics Presets)
+                console_panel(ui, col_w, bot_h, Some(ACCENT_AMBER), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("BUS COMP").monospace().size(10.0).strong().color(CALREC_AMBER));
+                        ui.label(RichText::new("BUS COMP").monospace().size(10.0).strong().color(ACCENT_AMBER));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut state.comp_enabled, CALREC_AMBER, locked) {
+                            if console_led_switch(ui, &mut state.comp_enabled, ACCENT_AMBER, locked) {
                                 changed = true;
                             }
                         });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "THRESH", &mut state.comp_threshold_db, -48.0, 0.0, -18.0, "dB", CALREC_AMBER, 34.0, locked) {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (did, dlbl) in [("glue", "GLUE"), ("broadcast", "BCST"), ("concert", "CONC"), ("club", "CLUB"), ("off", "OFF")] {
+                            if console_tactile_button(ui, dlbl, false, ACCENT_AMBER, locked).clicked() {
+                                state.apply_dynamics_preset(did);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if console_encoder(ui, "THRESH", &mut state.comp_threshold_db, -48.0, 0.0, -18.0, "dB", ACCENT_AMBER, 30.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "RATIO", &mut state.comp_ratio, 1.0, 12.0, 2.5, ":1", CALREC_CRIMSON, 34.0, locked) {
+                        if console_encoder(ui, "RATIO", &mut state.comp_ratio, 1.0, 12.0, 2.5, ":1", ACCENT_CRIMSON, 30.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "ATTACK", &mut state.comp_attack_ms, 0.5, 100.0, 12.0, "ms", ACCENT_TEAL, 30.0, locked) {
                             changed = true;
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "ATTACK", &mut state.comp_attack_ms, 0.5, 100.0, 12.0, "ms", CALREC_TEAL, 34.0, locked) {
+                        if console_encoder(ui, "RELEASE", &mut state.comp_release_ms, 20.0, 1000.0, 140.0, "ms", ACCENT_BLUE_BRIGHT, 32.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "MAKEUP", &mut state.comp_makeup_db, 0.0, 18.0, 0.0, "dB", CALREC_EMERALD, 34.0, locked) {
+                        if console_encoder(ui, "MAKEUP", &mut state.comp_makeup_db, 0.0, 18.0, 0.0, "dB", ACCENT_EMERALD, 32.0, locked) {
                             changed = true;
                         }
                     });
                 });
 
                 // Card 4: True-Peak Limiter & Master Delay
-                calrec_panel(ui, col_w, bot_h, Some(CALREC_CRIMSON), |ui| {
+                console_panel(ui, col_w, bot_h, Some(ACCENT_CRIMSON), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("LIMITER").monospace().size(10.0).strong().color(CALREC_CRIMSON));
+                        ui.label(RichText::new("LIMITER").monospace().size(10.0).strong().color(ACCENT_CRIMSON));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut state.limiter_enabled, CALREC_CRIMSON, locked) {
+                            if console_led_switch(ui, &mut state.limiter_enabled, ACCENT_CRIMSON, locked) {
                                 changed = true;
                             }
                         });
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "CEILING", &mut state.limiter_ceiling_db, -12.0, -0.1, -1.0, "dB", CALREC_CRIMSON, 34.0, locked) {
+                        if console_encoder(ui, "CEILING", &mut state.limiter_ceiling_db, -12.0, -0.1, -1.0, "dB", ACCENT_CRIMSON, 34.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "RELEASE", &mut state.limiter_release_ms, 20.0, 400.0, 80.0, "ms", CALREC_AMBER, 34.0, locked) {
+                        if console_encoder(ui, "RELEASE", &mut state.limiter_release_ms, 20.0, 400.0, 80.0, "ms", ACCENT_AMBER, 34.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "DELAY", &mut state.master_delay_ms, 0.0, 2000.0, 0.0, "ms", CALREC_BLUE_BRIGHT, 34.0, locked) {
+                        if console_encoder(ui, "DELAY", &mut state.master_delay_ms, 0.0, 2000.0, 0.0, "ms", ACCENT_BLUE_BRIGHT, 34.0, locked) {
                             changed = true;
                         }
                         ui.vertical(|ui| {
                             ui.add_space(10.0);
-                            if calrec_led_switch(ui, &mut state.zero_latency_mode, CALREC_EMERALD, locked) {
+                            if console_led_switch(ui, &mut state.zero_latency_mode, ACCENT_EMERALD, locked) {
                                 changed = true;
                             }
                             ui.label(
                                 RichText::new(if state.zero_latency_mode { "0.0ms" } else { "5ms LA" })
                                     .monospace()
                                     .size(8.5)
-                                    .color(if state.zero_latency_mode { CALREC_EMERALD } else { CALREC_AMBER }),
+                                    .color(if state.zero_latency_mode { ACCENT_EMERALD } else { ACCENT_AMBER }),
                             );
                         });
                     });
@@ -1236,7 +1375,7 @@ pub fn render_workspace_dsp(
 
         // Sub-tab 2: Full-Width 31-Band Graphic EQ
         2 => {
-            calrec_panel(ui, total_w, total_h, Some(CALREC_TEAL), |ui| {
+            console_panel(ui, total_w, total_h, Some(ACCENT_TEAL), |ui| {
                 let iw = ui.available_width();
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1244,14 +1383,26 @@ pub fn render_workspace_dsp(
                             .monospace()
                             .size(10.5)
                             .strong()
-                            .color(CALREC_TEAL),
+                            .color(ACCENT_TEAL),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if calrec_tactile_button(ui, "FLATTEN ALL", false, CALREC_AMBER, locked).clicked() {
-                            state.geq31_gains.fill(0.0);
+                        if console_tactile_button(ui, "FLATTEN ALL", false, ACCENT_AMBER, locked).clicked() {
+                            state.apply_geq31_preset("flat");
                             changed = true;
                         }
-                        if calrec_led_switch(ui, &mut state.geq31_enabled, CALREC_TEAL, locked) {
+                        for (gid, glbl, gcol) in [
+                            ("warm-acoustic", "WARM", ACCENT_YELLOW),
+                            ("de-mud", "DE-MUD", ACCENT_AMBER),
+                            ("vocal-clarity", "VOCAL", ACCENT_BLUE_BRIGHT),
+                            ("deep-bass", "DEEP BASS", ACCENT_EMERALD),
+                            ("harman-live", "HARMAN", ACCENT_BLUE),
+                        ] {
+                            if console_tactile_button(ui, glbl, false, gcol, locked).clicked() {
+                                state.apply_geq31_preset(gid);
+                                changed = true;
+                            }
+                        }
+                        if console_led_switch(ui, &mut state.geq31_enabled, ACCENT_TEAL, locked) {
                             changed = true;
                         }
                         ui.label(RichText::new("GEQ IN").monospace().size(9.0).color(TEXT_MUTED));
@@ -1278,9 +1429,9 @@ pub fn render_workspace_dsp(
                                     RichText::new(format!("{:+.0}", *g))
                                         .monospace()
                                         .size(7.5)
-                                        .color(if g.abs() > 0.2 { CALREC_BLUE_BRIGHT } else { TEXT_MUTED }),
+                                        .color(if g.abs() > 0.2 { ACCENT_BLUE_BRIGHT } else { TEXT_MUTED }),
                                 );
-                                if calrec_fader(ui, g, -12.0, 12.0, 0.0, slider_w, slider_h, CALREC_TEAL, false, locked) {
+                                if console_fader(ui, g, -12.0, 12.0, 0.0, slider_w, slider_h, ACCENT_TEAL, false, locked) {
                                     changed = true;
                                 }
                                 let lbl = if hz >= 1000.0 {
@@ -1304,37 +1455,37 @@ pub fn render_workspace_dsp(
                 ui.spacing_mut().item_spacing.x = gap;
 
                 // Panel 1: Smart AGC Auto-Leveler
-                calrec_panel(ui, col_w, total_h, Some(CALREC_BLUE), |ui| {
+                console_panel(ui, col_w, total_h, Some(ACCENT_BLUE), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("SMART AGC AUTO-LEVELER").monospace().size(10.5).strong().color(CALREC_BLUE_BRIGHT));
+                        ui.label(RichText::new("SMART AGC AUTO-LEVELER").monospace().size(10.5).strong().color(ACCENT_BLUE_BRIGHT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut state.smart_agc_enabled, CALREC_BLUE, locked) {
+                            if console_led_switch(ui, &mut state.smart_agc_enabled, ACCENT_BLUE, locked) {
                                 changed = true;
                             }
                         });
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "TARGET", &mut state.smart_agc_target_rms_db, -32.0, -6.0, -18.0, "dB", CALREC_BLUE_BRIGHT, 44.0, locked) {
+                        if console_encoder(ui, "TARGET", &mut state.smart_agc_target_rms_db, -32.0, -6.0, -18.0, "dB", ACCENT_BLUE_BRIGHT, 44.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "MAX BOOST", &mut state.smart_agc_max_boost_db, 0.0, 18.0, 6.0, "dB", CALREC_EMERALD, 44.0, locked) {
+                        if console_encoder(ui, "MAX BOOST", &mut state.smart_agc_max_boost_db, 0.0, 18.0, 6.0, "dB", ACCENT_EMERALD, 44.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "MAX CUT", &mut state.smart_agc_max_cut_db, 0.0, 24.0, 12.0, "dB", CALREC_AMBER, 44.0, locked) {
+                        if console_encoder(ui, "MAX CUT", &mut state.smart_agc_max_cut_db, 0.0, 24.0, 12.0, "dB", ACCENT_AMBER, 44.0, locked) {
                             changed = true;
                         }
                         ui.vertical(|ui| {
                             ui.add_space(10.0);
-                            calrec_metric_well(
+                            console_metric_well(
                                 ui,
                                 "LIVE AGC",
                                 &format!("{:+.1}", telemetry.agc_gain_db),
                                 "dB",
-                                CALREC_BLUE_BRIGHT,
+                                ACCENT_BLUE_BRIGHT,
                                 96.0,
                                 40.0,
                             );
@@ -1349,41 +1500,41 @@ pub fn render_workspace_dsp(
                 });
 
                 // Panel 2: Clean Standby Gate & Quality Protection
-                calrec_panel(ui, col_w, total_h, Some(CALREC_EMERALD), |ui| {
+                console_panel(ui, col_w, total_h, Some(ACCENT_EMERALD), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("STANDBY & QUALITY GUARD").monospace().size(10.5).strong().color(CALREC_EMERALD));
+                        ui.label(RichText::new("STANDBY & QUALITY GUARD").monospace().size(10.5).strong().color(ACCENT_EMERALD));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut state.quality_gate_enabled, CALREC_EMERALD, locked) {
+                            if console_led_switch(ui, &mut state.quality_gate_enabled, ACCENT_EMERALD, locked) {
                                 changed = true;
                             }
                         });
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "MIN SCORE", &mut state.quality_gate_min_score, 40.0, 95.0, 80.0, "%", CALREC_EMERALD, 40.0, locked) {
+                        if console_encoder(ui, "MIN SCORE", &mut state.quality_gate_min_score, 40.0, 95.0, 80.0, "%", ACCENT_EMERALD, 40.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "STBY THR", &mut state.standby_gate_threshold_db, -75.0, -30.0, -58.0, "dB", CALREC_TEAL, 40.0, locked) {
+                        if console_encoder(ui, "STBY THR", &mut state.standby_gate_threshold_db, -75.0, -30.0, -58.0, "dB", ACCENT_TEAL, 40.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "HOLD", &mut state.standby_gate_hold_ms, 500.0, 8000.0, 2000.0, "ms", CALREC_BLUE, 40.0, locked) {
+                        if console_encoder(ui, "HOLD", &mut state.standby_gate_hold_ms, 500.0, 8000.0, 2000.0, "ms", ACCENT_BLUE, 40.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if calrec_led_switch(ui, &mut state.standby_gate_enabled, CALREC_TEAL, locked) {
+                        if console_led_switch(ui, &mut state.standby_gate_enabled, ACCENT_TEAL, locked) {
                             changed = true;
                         }
                         ui.label(RichText::new("Adaptive Clean Standby Gate").size(10.0).color(TEXT_PRIMARY));
                     });
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        if calrec_tactile_button(ui, "FBK PROTECT", state.quality_gate_feedback_protect, CALREC_CRIMSON, locked).clicked() {
+                        if console_tactile_button(ui, "FBK PROTECT", state.quality_gate_feedback_protect, ACCENT_CRIMSON, locked).clicked() {
                             state.quality_gate_feedback_protect = !state.quality_gate_feedback_protect;
                             changed = true;
                         }
-                        if calrec_tactile_button(ui, "CLIP PROTECT", state.quality_gate_clip_protect, CALREC_AMBER, locked).clicked() {
+                        if console_tactile_button(ui, "CLIP PROTECT", state.quality_gate_clip_protect, ACCENT_AMBER, locked).clicked() {
                             state.quality_gate_clip_protect = !state.quality_gate_clip_protect;
                             changed = true;
                         }
@@ -1391,11 +1542,11 @@ pub fn render_workspace_dsp(
                 });
 
                 // Panel 3: Broadcast Alignment Test Tone Oscillator
-                calrec_panel(ui, col_w, total_h, Some(CALREC_AMBER), |ui| {
+                console_panel(ui, col_w, total_h, Some(ACCENT_AMBER), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("TEST TONE OSCILLATOR").monospace().size(10.5).strong().color(CALREC_AMBER));
+                        ui.label(RichText::new("TEST TONE OSCILLATOR").monospace().size(10.5).strong().color(ACCENT_AMBER));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut state.test_tone_enabled, CALREC_AMBER, locked) {
+                            if console_led_switch(ui, &mut state.test_tone_enabled, ACCENT_AMBER, locked) {
                                 changed = true;
                             }
                         });
@@ -1405,7 +1556,7 @@ pub fn render_workspace_dsp(
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         for (hz, lbl) in [(100.0, "100"), (440.0, "440"), (1000.0, "1k"), (10000.0, "10k")] {
-                            if calrec_tactile_button(ui, lbl, (state.test_tone_hz - hz).abs() < 1.0, CALREC_AMBER, locked).clicked() {
+                            if console_tactile_button(ui, lbl, (state.test_tone_hz - hz).abs() < 1.0, ACCENT_AMBER, locked).clicked() {
                                 state.test_tone_hz = hz;
                                 changed = true;
                             }
@@ -1416,7 +1567,7 @@ pub fn render_workspace_dsp(
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         for (db, lbl) in [(-20.0, "-20 dBFS"), (-18.0, "-18 dBFS"), (-12.0, "-12 dBFS")] {
-                            if calrec_tactile_button(ui, lbl, (state.test_tone_db - db).abs() < 0.2, CALREC_TEAL, locked).clicked() {
+                            if console_tactile_button(ui, lbl, (state.test_tone_db - db).abs() < 0.2, ACCENT_TEAL, locked).clicked() {
                                 state.test_tone_db = db;
                                 changed = true;
                             }
@@ -1454,7 +1605,7 @@ pub fn render_workspace_output_eq(
     let locked = sel.locked;
 
     if state.zones.is_empty() {
-        calrec_panel(ui, total_w, total_h, Some(CALREC_BLUE), |ui| {
+        console_panel(ui, total_w, total_h, Some(ACCENT_BLUE), |ui| {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("No available speaker outputs detected.").size(11.5).color(TEXT_MUTED));
             });
@@ -1469,17 +1620,17 @@ pub fn render_workspace_output_eq(
         render_rail_selector_row(ui, state, &mut sel.selected_zone);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let z = &mut state.zones[sel.selected_zone];
-            if calrec_tactile_button(ui, "FLATTEN", false, CALREC_AMBER, locked).clicked() {
+            if console_tactile_button(ui, "FLATTEN", false, ACCENT_AMBER, locked).clicked() {
                 for b in &mut z.eq_bands {
                     b.gain_db = 0.0;
                 }
                 changed = true;
             }
-            if calrec_tactile_button(ui, "COPY A>B", false, CALREC_TEAL, locked).clicked() {
+            if console_tactile_button(ui, "COPY A>B", false, ACCENT_TEAL, locked).clicked() {
                 sel.eq_ab_store.insert(z.id.clone(), z.eq_bands.clone());
             }
             let ab_lbl = if sel.eq_ab_is_b { "CURVE B" } else { "CURVE A" };
-            if calrec_tactile_button(ui, ab_lbl, sel.eq_ab_is_b, CALREC_BLUE_BRIGHT, locked).clicked() {
+            if console_tactile_button(ui, ab_lbl, sel.eq_ab_is_b, ACCENT_BLUE_BRIGHT, locked).clicked() {
                 let current = z.eq_bands.clone();
                 if let Some(other) = sel.eq_ab_store.insert(z.id.clone(), current) {
                     if other.len() == z.eq_bands.len() {
@@ -1493,10 +1644,23 @@ pub fn render_workspace_output_eq(
                 sel.eq_ab_is_b = !sel.eq_ab_is_b;
                 changed = true;
             }
-            if calrec_led_switch(ui, &mut z.eq_enabled, CALREC_BLUE, locked) {
+            for (vid, vlbl, vcol) in [
+                ("airy-tops", "AIRY", ACCENT_BLUE_BRIGHT),
+                ("de-mud", "DEMUD", ACCENT_AMBER),
+                ("vocal-presence", "VOCAL", ACCENT_TEAL),
+                ("warm-pa", "WARM", ACCENT_YELLOW),
+                ("deep-sub-lift", "DEEP SUB", ACCENT_EMERALD),
+                ("harman-live", "HARMAN", ACCENT_BLUE),
+            ] {
+                if console_tactile_button(ui, vlbl, false, vcol, locked).clicked() {
+                    z.apply_eq_voicing_preset(vid);
+                    changed = true;
+                }
+            }
+            if console_led_switch(ui, &mut z.eq_enabled, ACCENT_BLUE, locked) {
                 changed = true;
             }
-            ui.label(RichText::new("EQ IN").monospace().size(9.0).color(TEXT_MUTED));
+            ui.label(RichText::new("EQ").monospace().size(9.0).color(TEXT_MUTED));
         });
     });
 
@@ -1510,7 +1674,7 @@ pub fn render_workspace_output_eq(
     let start_idx = if sel.selected_eq_bank == 0 { 0 } else { 10 };
     let end_idx = (start_idx + 10).min(z.eq_bands.len());
 
-    let (plot_changed, clicked_node) = calrec_eq_plot_interactive(
+    let (plot_changed, clicked_node) = console_eq_plot_interactive(
         ui,
         plot_h,
         &spectrum.frequencies,
@@ -1518,7 +1682,7 @@ pub fn render_workspace_output_eq(
         &curve,
         &mut z.eq_bands,
         (start_idx, end_idx),
-        CALREC_BLUE_BRIGHT,
+        ACCENT_BLUE_BRIGHT,
         &format!("{} — 20-BAND PEQ ({} kHz)", z.name.to_uppercase(), sample_rate / 1000),
         locked,
     );
@@ -1541,17 +1705,39 @@ pub fn render_workspace_output_eq(
         ui.spacing_mut().item_spacing.x = gap;
         for (bi, b) in z.eq_bands.iter_mut().enumerate().take(end_idx).skip(start_idx) {
             let border = if b.enabled && b.gain_db.abs() > 0.1 {
-                CALREC_BLUE_BRIGHT
+                ACCENT_BLUE_BRIGHT
             } else {
                 BORDER_HAIRLINE
             };
-            calrec_well(ui, col_w, bank_h, border, |ui| {
+            console_well(ui, col_w, bank_h, border, |ui| {
                 ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    let b_lbl = format!("B{}", bi + 1);
-                    if calrec_tactile_button(ui, &b_lbl, b.enabled, CALREC_TEAL, locked).clicked() {
-                        b.enabled = !b.enabled;
-                        changed = true;
-                    }
+                    let ft_short = match b.filter_type.as_str() {
+                        "lowshelf" => "LS",
+                        "highshelf" => "HS",
+                        "highpass" => "HP",
+                        "lowpass" => "LP",
+                        "notch" => "NT",
+                        _ => "PK",
+                    };
+                    ui.horizontal(|ui| {
+                        let b_lbl = format!("B{}", bi + 1);
+                        if console_tactile_button(ui, &b_lbl, b.enabled, ACCENT_TEAL, locked).clicked() {
+                            b.enabled = !b.enabled;
+                            changed = true;
+                        }
+                        if console_tactile_button(ui, ft_short, false, ACCENT_BLUE_BRIGHT, locked).clicked() {
+                            b.filter_type = match b.filter_type.as_str() {
+                                "peaking" => "lowshelf",
+                                "lowshelf" => "highshelf",
+                                "highshelf" => "highpass",
+                                "highpass" => "lowpass",
+                                "lowpass" => "notch",
+                                _ => "peaking",
+                            }
+                            .into();
+                            changed = true;
+                        }
+                    });
                     ui.add_space(2.0);
                     if ui
                         .add_enabled(
@@ -1566,7 +1752,7 @@ pub fn render_workspace_output_eq(
                         changed = true;
                     }
                     ui.add_space(2.0);
-                    if calrec_fader(ui, &mut b.gain_db, -18.0, 18.0, 0.0, 16.0, fader_h, CALREC_BLUE_BRIGHT, false, locked) {
+                    if console_fader(ui, &mut b.gain_db, -18.0, 18.0, 0.0, 16.0, fader_h, ACCENT_BLUE_BRIGHT, false, locked) {
                         changed = true;
                     }
                     ui.label(
@@ -1610,7 +1796,7 @@ pub fn render_workspace_crossover(
     render_workspace_header(
         ui,
         "CROSSOVER, PHASE & FIR",
-        "Per-speaker 6-48 dB/oct Linkwitz-Riley / Butterworth / Bessel, All-Pass Phase & Partitioned FIR",
+        "Each hardware output (or multi-ch DAC pair) owns an independent frequency band — assign Sub / Mid / Top bands per output",
         Some((
             &mut sel.xover_subtab,
             &["6-48 dB HPF/LPF & Phase", "3-Way LR24 & Super Bass", "Linear-Phase FIR"],
@@ -1623,7 +1809,7 @@ pub fn render_workspace_crossover(
     let locked = sel.locked;
 
     if state.zones.is_empty() {
-        calrec_panel(ui, total_w, total_h, Some(CALREC_TEAL), |ui| {
+        console_panel(ui, total_w, total_h, Some(ACCENT_TEAL), |ui| {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("No available speaker outputs detected.").size(11.5).color(TEXT_MUTED));
             });
@@ -1634,27 +1820,63 @@ pub fn render_workspace_crossover(
         sel.selected_zone = 0;
     }
 
-    render_rail_selector_row(ui, state, &mut sel.selected_zone);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        render_rail_selector_row(ui, state, &mut sel.selected_zone);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if console_tactile_button(ui, "ALL OUTPUTS", sel.xover_show_all_outputs, ACCENT_EMERALD, false).clicked() {
+                sel.xover_show_all_outputs = !sel.xover_show_all_outputs;
+            }
+        });
+    });
     ui.add_space(6.0);
 
     let rem_h = (total_h - 30.0).max(310.0);
-    let plot_h = (rem_h * 0.45).clamp(130.0, 225.0);
-    let bot_h = (rem_h - plot_h - 8.0).max(170.0);
+    let plot_h = (rem_h * 0.43).clamp(125.0, 215.0);
+    let bot_h = (rem_h - plot_h - 8.0).max(175.0);
+
+    type OwnedCurveOverlay = (String, Color32, Vec<(f32, f32)>);
+    let extra_storage: Vec<OwnedCurveOverlay> = if sel.xover_show_all_outputs {
+        state
+            .zones
+            .iter()
+            .enumerate()
+            .filter(|(zi, oz)| {
+                *zi != sel.selected_zone && (oz.hardware_output_id == state.output_endpoint_id || oz.routed_enabled)
+            })
+            .take(5)
+            .map(|(_, oz)| {
+                let is_pri = oz.hardware_output_id == state.output_endpoint_id;
+                let col = path_role_color(&oz.role, is_pri, true);
+                let (m, _) = compute_xover_mag_phase(oz, sample_rate as f64);
+                let lbl = format!("{} [{}]", short_name(&oz.name, 10), oz.passband_summary());
+                (lbl, col, m)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let extra_refs: Vec<XoverCurveOverlay<'_>> = extra_storage
+        .iter()
+        .map(|(l, c, v)| (l.as_str(), *c, v.clone()))
+        .collect();
 
     let z = &mut state.zones[sel.selected_zone];
     let (mag_curve, phase_curve) = compute_xover_mag_phase(z, sample_rate as f64);
-    calrec_xover_mag_phase_graph(
+    console_xover_mag_phase_graph(
         ui,
         plot_h,
         &spectrum.frequencies,
         &spectrum.post_db,
         &mag_curve,
         &phase_curve,
-        CALREC_BLUE_BRIGHT,
-        CALREC_AMBER,
+        &extra_refs,
+        ACCENT_BLUE_BRIGHT,
+        ACCENT_AMBER,
         &format!(
-            "{} — MAGNITUDE & PHASE ({} / {} · {} kHz)",
+            "{} [{}] — MAGNITUDE & PHASE ({} / {} · {} kHz)",
             z.name.to_uppercase(),
+            z.passband_summary(),
             z.resolved_hpf_slope().label(),
             z.resolved_lpf_slope().label(),
             sample_rate / 1000
@@ -1665,27 +1887,47 @@ pub fn render_workspace_crossover(
     match sel.xover_subtab {
         0 => {
             let gap = 8.0_f32;
-            let left_w = ((total_w - gap) * 0.54).max(330.0);
-            let right_w = (total_w - gap - left_w).max(260.0);
+            let left_w = ((total_w - gap) * 0.56).max(330.0);
+            let right_w = (total_w - gap - left_w).max(250.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
-                calrec_panel(ui, left_w, bot_h, Some(CALREC_TEAL), |ui| {
+                console_panel(ui, left_w, bot_h, Some(ACCENT_TEAL), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("HPF & LPF (6-48 dB/oct)").monospace().size(10.0).strong().color(CALREC_TEAL));
+                        ui.label(RichText::new("HPF & LPF (6-48 dB/oct)").monospace().size(10.0).strong().color(ACCENT_TEAL));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut z.xover_enabled, CALREC_TEAL, locked) {
+                            if console_led_switch(ui, &mut z.xover_enabled, ACCENT_TEAL, locked) {
                                 changed = true;
                             }
                             ui.label(RichText::new("ENABLE").monospace().size(8.5).color(TEXT_MUTED));
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new("DRIVER:").monospace().size(8.0).color(TEXT_MUTED));
+                        for &(lbl, id, col) in &[
+                            ("18\" SUB", "sub-18", ACCENT_AMBER),
+                            ("15\" SUB", "sub-15", ACCENT_ORANGE),
+                            ("PA TOPS", "tops-80", ACCENT_BLUE_BRIGHT),
+                            ("FULL PA", "full-pa", ACCENT_TEAL),
+                            ("MID", "mid-band", ACCENT_EMERALD),
+                            ("HF HORN", "hf-horn", ACCENT_BLUE),
+                            ("WEDGE", "wedge", ACCENT_TEAL),
+                            ("FLAT", "flat", TEXT_SECONDARY),
+                        ] {
+                            if console_tactile_button(ui, lbl, false, col, locked).clicked() {
+                                z.apply_xover_driver_preset(id);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                if calrec_tactile_button(ui, "HPF", z.hpf_enabled, CALREC_TEAL, locked).clicked() {
+                                if console_tactile_button(ui, "HPF", z.hpf_enabled, ACCENT_TEAL, locked).clicked() {
                                     z.hpf_enabled = !z.hpf_enabled;
                                     changed = true;
                                 }
@@ -1702,14 +1944,14 @@ pub fn render_workspace_crossover(
                                         }
                                     });
                             });
-                            if calrec_encoder(ui, "HPF FREQ", &mut z.hpf_hz, 20.0, 8000.0, 80.0, "Hz", CALREC_TEAL, 38.0, locked) {
+                            if console_encoder(ui, "HPF FREQ", &mut z.hpf_hz, 20.0, 8000.0, 80.0, "Hz", ACCENT_TEAL, 34.0, locked) {
                                 changed = true;
                             }
                         });
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                if calrec_tactile_button(ui, "LPF", z.lpf_enabled, CALREC_AMBER, locked).clicked() {
+                                if console_tactile_button(ui, "LPF", z.lpf_enabled, ACCENT_AMBER, locked).clicked() {
                                     z.lpf_enabled = !z.lpf_enabled;
                                     changed = true;
                                 }
@@ -1726,18 +1968,18 @@ pub fn render_workspace_crossover(
                                         }
                                     });
                             });
-                            if calrec_encoder(ui, "LPF FREQ", &mut z.lpf_hz, 60.0, 20000.0, 20000.0, "Hz", CALREC_AMBER, 38.0, locked) {
+                            if console_encoder(ui, "LPF FREQ", &mut z.lpf_hz, 60.0, 20000.0, 20000.0, "Hz", ACCENT_AMBER, 34.0, locked) {
                                 changed = true;
                             }
                         });
                     });
                 });
 
-                calrec_panel(ui, right_w, bot_h, Some(CALREC_AMBER), |ui| {
+                console_panel(ui, right_w, bot_h, Some(ACCENT_AMBER), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("ALL-PASS PHASE ALIGNMENT").monospace().size(10.0).strong().color(CALREC_AMBER));
+                        ui.label(RichText::new("ALL-PASS PHASE ALIGNMENT").monospace().size(10.0).strong().color(ACCENT_AMBER));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_tactile_button(ui, "POL 180", z.polarity_inverted, CALREC_CRIMSON, locked).clicked() {
+                            if console_tactile_button(ui, "POL 180", z.polarity_inverted, ACCENT_CRIMSON, locked).clicked() {
                                 z.polarity_inverted = !z.polarity_inverted;
                                 changed = true;
                             }
@@ -1746,12 +1988,12 @@ pub fn render_workspace_crossover(
                     ui.add_space(8.0);
                     for (idx, ap) in z.phase_ap.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
-                            if calrec_led_switch(ui, &mut ap.enabled, CALREC_AMBER, locked) {
+                            if console_led_switch(ui, &mut ap.enabled, ACCENT_AMBER, locked) {
                                 changed = true;
                             }
-                            ui.label(RichText::new(format!("AP{}", idx + 1)).monospace().size(9.0).strong().color(CALREC_AMBER));
+                            ui.label(RichText::new(format!("AP{}", idx + 1)).monospace().size(9.0).strong().color(ACCENT_AMBER));
                             for (ord, lbl) in [(1u8, "1st"), (2u8, "2nd")] {
-                                if calrec_tactile_button(ui, lbl, ap.order == ord, CALREC_BLUE, locked).clicked() {
+                                if console_tactile_button(ui, lbl, ap.order == ord, ACCENT_BLUE, locked).clicked() {
                                     ap.order = ord;
                                     changed = true;
                                 }
@@ -1770,67 +2012,135 @@ pub fn render_workspace_crossover(
         }
 
         1 => {
-            calrec_panel(ui, total_w, bot_h, Some(CALREC_BLUE), |ui| {
+            console_panel(ui, total_w, bot_h, Some(ACCENT_BLUE), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{} — ISOLATED 3-WAY LR24 & SUPER BASS", z.name.to_uppercase()))
+                        RichText::new(format!("{} — ISOLATED 3-WAY LR24 & DEEP SUPERBASS", z.name.to_uppercase()))
                             .monospace()
                             .size(10.5)
                             .strong()
-                            .color(CALREC_BLUE_BRIGHT),
+                            .color(ACCENT_BLUE_BRIGHT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if calrec_led_switch(ui, &mut z.three_way_enabled, CALREC_BLUE, locked) {
+                        if console_led_switch(ui, &mut z.three_way_enabled, ACCENT_BLUE, locked) {
                             changed = true;
                         }
                         ui.label(RichText::new("3-WAY ACTIVE").monospace().size(9.0).color(TEXT_MUTED));
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if calrec_encoder(ui, "SUB/MID", &mut z.three_way_sub_mid_hz, 40.0, 300.0, 85.0, "Hz", CALREC_AMBER, 40.0, locked) {
-                        changed = true;
-                    }
-                    if calrec_encoder(ui, "MID/HI", &mut z.three_way_mid_high_hz, 800.0, 8000.0, 2500.0, "Hz", CALREC_TEAL, 40.0, locked) {
-                        changed = true;
-                    }
-                    if calrec_encoder(ui, "SUB GAIN", &mut z.three_way_sub_gain_db, -18.0, 12.0, 0.0, "dB", CALREC_AMBER, 40.0, locked) {
-                        changed = true;
-                    }
-                    if calrec_encoder(ui, "MID GAIN", &mut z.three_way_mid_gain_db, -18.0, 12.0, 0.0, "dB", CALREC_EMERALD, 40.0, locked) {
-                        changed = true;
-                    }
-                    if calrec_encoder(ui, "HI GAIN", &mut z.three_way_high_gain_db, -18.0, 12.0, 0.0, "dB", CALREC_BLUE_BRIGHT, 40.0, locked) {
-                        changed = true;
-                    }
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            if calrec_led_switch(ui, &mut z.super_bass_enabled, CALREC_AMBER, locked) {
-                                changed = true;
-                            }
-                            ui.label(RichText::new("SUPER BASS").monospace().size(9.5).strong().color(CALREC_AMBER));
-                        });
-                        if calrec_encoder(ui, "BOOST", &mut z.super_bass_boost_db, 0.0, 12.0, 0.0, "dB", CALREC_AMBER, 34.0, locked) {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("DEEP SUPERBASS:").monospace().size(8.5).color(ACCENT_AMBER));
+                    for &(lbl, id, col) in &[
+                        ("EARTHQUAKE", "earthquake", ACCENT_ORANGE),
+                        ("808 PUNCH", "club-808", ACCENT_AMBER),
+                        ("SUBHARMONIC", "subharmonic", ACCENT_EMERALD),
+                        ("WORSHIP SUB", "worship-sub", ACCENT_TEAL),
+                        ("CINEMA LFE", "cinema-lfe", ACCENT_BLUE_BRIGHT),
+                        ("OFF", "off", TEXT_SECONDARY),
+                    ] {
+                        if console_tactile_button(ui, lbl, false, col, locked).clicked() {
+                            z.apply_super_bass_preset(id);
                             changed = true;
                         }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if console_encoder(ui, "SUB/MID", &mut z.three_way_sub_mid_hz, 40.0, 300.0, 85.0, "Hz", ACCENT_AMBER, 34.0, locked) {
+                        changed = true;
+                    }
+                    if console_encoder(ui, "MID/HI", &mut z.three_way_mid_high_hz, 800.0, 8000.0, 2500.0, "Hz", ACCENT_TEAL, 34.0, locked) {
+                        changed = true;
+                    }
+                    ui.vertical(|ui| {
+                        if console_encoder(ui, "SUB GAIN", &mut z.three_way_sub_gain_db, -18.0, 12.0, 0.0, "dB", ACCENT_AMBER, 34.0, locked) {
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            if console_tactile_button(ui, "M", z.three_way_sub_mute, ACCENT_CRIMSON, locked).clicked() {
+                                z.three_way_sub_mute = !z.three_way_sub_mute;
+                                changed = true;
+                            }
+                            if console_tactile_button(ui, "S", z.three_way_sub_solo, ACCENT_YELLOW, locked).clicked() {
+                                z.three_way_sub_solo = !z.three_way_sub_solo;
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        if console_encoder(ui, "MID GAIN", &mut z.three_way_mid_gain_db, -18.0, 12.0, 0.0, "dB", ACCENT_EMERALD, 34.0, locked) {
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            if console_tactile_button(ui, "M", z.three_way_mid_mute, ACCENT_CRIMSON, locked).clicked() {
+                                z.three_way_mid_mute = !z.three_way_mid_mute;
+                                changed = true;
+                            }
+                            if console_tactile_button(ui, "S", z.three_way_mid_solo, ACCENT_YELLOW, locked).clicked() {
+                                z.three_way_mid_solo = !z.three_way_mid_solo;
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        if console_encoder(ui, "HI GAIN", &mut z.three_way_high_gain_db, -18.0, 12.0, 0.0, "dB", ACCENT_BLUE_BRIGHT, 34.0, locked) {
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            if console_tactile_button(ui, "M", z.three_way_high_mute, ACCENT_CRIMSON, locked).clicked() {
+                                z.three_way_high_mute = !z.three_way_high_mute;
+                                changed = true;
+                            }
+                            if console_tactile_button(ui, "S", z.three_way_high_solo, ACCENT_YELLOW, locked).clicked() {
+                                z.three_way_high_solo = !z.three_way_high_solo;
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            if console_led_switch(ui, &mut z.super_bass_enabled, ACCENT_AMBER, locked) {
+                                changed = true;
+                            }
+                            ui.label(RichText::new("SUPER BASS").monospace().size(9.0).strong().color(ACCENT_AMBER));
+                            for &(m, lbl) in &[(0u8, "808"), (1u8, "WARM"), (2u8, "DEEP")] {
+                                if console_tactile_button(ui, lbl, z.super_bass_mode == m, ACCENT_ORANGE, locked).clicked() {
+                                    z.super_bass_mode = m;
+                                    z.super_bass_enabled = true;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if console_encoder(ui, "BOOST", &mut z.super_bass_boost_db, 0.0, 12.0, 0.0, "dB", ACCENT_AMBER, 32.0, locked) {
+                                changed = true;
+                            }
+                            if console_encoder(ui, "PROTECT HPF", &mut z.super_bass_hpf_hz, 18.0, 45.0, 28.0, "Hz", ACCENT_CRIMSON, 32.0, locked) {
+                                changed = true;
+                            }
+                        });
                     });
                 });
             });
         }
 
         _ => {
-            calrec_panel(ui, total_w, bot_h, Some(CALREC_BLUE), |ui| {
+            console_panel(ui, total_w, bot_h, Some(ACCENT_BLUE), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{} — PARTITIONED LINEAR-PHASE FIR", z.name.to_uppercase()))
                             .monospace()
                             .size(10.5)
                             .strong()
-                            .color(CALREC_BLUE_BRIGHT),
+                            .color(ACCENT_BLUE_BRIGHT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if calrec_led_switch(ui, &mut z.fir_enabled, CALREC_BLUE, locked || z.fir_kernel.is_none()) {
+                        if console_led_switch(ui, &mut z.fir_enabled, ACCENT_BLUE, locked || z.fir_kernel.is_none()) {
                             changed = true;
                         }
                         ui.label(RichText::new("FIR ACTIVE").monospace().size(9.0).color(TEXT_MUTED));
@@ -1840,11 +2150,11 @@ pub fn render_workspace_crossover(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("TAPS:").monospace().size(9.0).color(TEXT_MUTED));
                     for t in [513usize, 1025, 2049, 4096] {
-                        if calrec_tactile_button(ui, &format!("{t}"), sel.fir_taps_choice == t, CALREC_TEAL, locked).clicked() {
+                        if console_tactile_button(ui, &format!("{t}"), sel.fir_taps_choice == t, ACCENT_TEAL, locked).clicked() {
                             sel.fir_taps_choice = t;
                         }
                     }
-                    if calrec_tactile_button(ui, "DESIGN LINEAR-PHASE XOVER", true, CALREC_BLUE, locked).clicked() {
+                    if console_tactile_button(ui, "DESIGN LINEAR-PHASE XOVER", true, ACCENT_BLUE, locked).clicked() {
                         let hpf = if z.hpf_enabled { Some(z.hpf_hz) } else { None };
                         let lpf = if z.lpf_enabled { Some(z.lpf_hz) } else { None };
                         z.fir_taps = design_linear_phase_crossover(sample_rate, sel.fir_taps_choice, hpf, lpf);
@@ -1858,7 +2168,7 @@ pub fn render_workspace_crossover(
                         ));
                         changed = true;
                     }
-                    if z.fir_kernel.is_some() && calrec_tactile_button(ui, "CLEAR FIR", false, CALREC_CRIMSON, locked).clicked() {
+                    if z.fir_kernel.is_some() && console_tactile_button(ui, "CLEAR FIR", false, ACCENT_CRIMSON, locked).clicked() {
                         z.fir_taps.clear();
                         z.fir_kernel = None;
                         z.fir_label.clear();
@@ -1875,7 +2185,7 @@ pub fn render_workspace_crossover(
                             .desired_width((total_w - 300.0).max(160.0))
                             .hint_text("Path to rePhase / REW .wav or .txt impulse file..."),
                     );
-                    if calrec_tactile_button(ui, "LOAD IR", false, CALREC_EMERALD, locked).clicked() {
+                    if console_tactile_button(ui, "LOAD IR", false, ACCENT_EMERALD, locked).clicked() {
                         let p = sel.fir_import_path.trim().trim_matches('"');
                         let fname = Path::new(p)
                             .file_name()
@@ -1902,7 +2212,7 @@ pub fn render_workspace_crossover(
                 } else {
                     "No FIR loaded (0.00 ms zero-latency IIR mode active)."
                 });
-                ui.label(RichText::new(status).monospace().size(9.0).color(CALREC_TEAL));
+                ui.label(RichText::new(status).monospace().size(9.0).color(ACCENT_TEAL));
             });
         }
     }
@@ -1938,7 +2248,7 @@ pub fn render_workspace_outputs(
     let locked = sel.locked;
 
     if state.zones.is_empty() {
-        calrec_panel(ui, total_w, total_h, Some(CALREC_EMERALD), |ui| {
+        console_panel(ui, total_w, total_h, Some(ACCENT_EMERALD), |ui| {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("No available speaker outputs detected.").size(11.5).color(TEXT_MUTED));
             });
@@ -1951,21 +2261,45 @@ pub fn render_workspace_outputs(
     if sel.output_bank >= total_banks {
         sel.output_bank = 0;
     }
-    let mut extra_h = 0.0_f32;
-    if total_banks > 1 {
-        ui.horizontal(|ui| {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        if total_banks > 1 {
             ui.label(RichText::new("SPEAKER BANK:").monospace().size(9.0).color(TEXT_MUTED));
             for b in 0..total_banks {
                 let s = b * per_bank + 1;
                 let e = ((b + 1) * per_bank).min(state.zones.len());
-                if calrec_tactile_button(ui, &format!("SPK {s}-{e}"), sel.output_bank == b, CALREC_BLUE, false).clicked() {
+                if console_tactile_button(ui, &format!("SPK {s}-{e}"), sel.output_bank == b, ACCENT_BLUE, false).clicked() {
                     sel.output_bank = b;
                 }
             }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if console_tactile_button(ui, "LIM ALL ON", false, ACCENT_EMERALD, locked).clicked() {
+                for z in &mut state.zones {
+                    z.limiter_enabled = true;
+                }
+                changed = true;
+            }
+            for &(lbl, ceil, col) in &[
+                ("STUDIO -2dB", -2.0_f64, ACCENT_BLUE),
+                ("CLUB -0.5dB", -0.5_f64, ACCENT_AMBER),
+                ("BROADCAST -1dB", -1.0_f64, ACCENT_TEAL),
+                ("SAFE PA -1dB", -1.0_f64, ACCENT_EMERALD),
+            ] {
+                if console_tactile_button(ui, lbl, false, col, locked).clicked() {
+                    for z in &mut state.zones {
+                        z.limiter_enabled = true;
+                        z.limiter_ceiling_db = ceil;
+                    }
+                    changed = true;
+                }
+            }
+            ui.label(RichText::new("PROTECTION:").monospace().size(8.5).color(TEXT_MUTED));
         });
-        ui.add_space(5.0);
-        extra_h = 28.0;
-    }
+    });
+    ui.add_space(5.0);
+    let extra_h = 28.0_f32;
 
     let start = sel.output_bank * per_bank;
     let end = (start + per_bank).min(state.zones.len());
@@ -1994,10 +2328,10 @@ pub fn render_workspace_outputs(
             };
             let z_gr = if running && active_route { rm.limiter_reduction_db } else { 0.0 };
 
-            calrec_panel(ui, col_w, card_h, Some(if z.mute || z.standby { CALREC_CRIMSON } else { role_col }), |ui| {
+            console_panel(ui, col_w, card_h, Some(if z.mute || z.standby { ACCENT_CRIMSON } else { role_col }), |ui| {
                 let iw = ui.available_width();
                 let tag = if is_primary { "MAIN" } else { z.role.as_str() };
-                calrec_strip_oled(
+                console_strip_oled(
                     ui,
                     iw,
                     &tag.to_uppercase(),
@@ -2006,8 +2340,8 @@ pub fn render_workspace_outputs(
                     role_col,
                     is_primary,
                     &[
-                        ("OVL", rm.clipping && running, CALREC_CRIMSON),
-                        ("LIM", z.limiter_enabled, CALREC_EMERALD),
+                        ("OVL", rm.clipping && running, ACCENT_CRIMSON),
+                        ("LIM", z.limiter_enabled, ACCENT_EMERALD),
                     ],
                 );
                 if !is_primary {
@@ -2017,10 +2351,10 @@ pub fn render_workspace_outputs(
                             RichText::new(if z.routed_enabled { "ROUTED" } else { "UNROUTED" })
                                 .monospace()
                                 .size(8.5)
-                                .color(if z.routed_enabled { CALREC_EMERALD } else { TEXT_MUTED }),
+                                .color(if z.routed_enabled { ACCENT_EMERALD } else { TEXT_MUTED }),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if calrec_led_switch(ui, &mut z.routed_enabled, CALREC_EMERALD, locked) {
+                            if console_led_switch(ui, &mut z.routed_enabled, ACCENT_EMERALD, locked) {
                                 changed = true;
                             }
                         });
@@ -2028,23 +2362,23 @@ pub fn render_workspace_outputs(
                 }
 
                 ui.add_space(4.0);
-                calrec_horizontal_led_meter(ui, z_rms, z_pk, iw, 6.0, 14);
+                console_horizontal_led_meter(ui, z_rms, z_pk, iw, 6.0, 14);
                 ui.add_space(3.0);
-                calrec_gr_bar(ui, "LIM GR", z_gr, iw);
+                console_gr_bar(ui, "LIM GR", z_gr, iw);
                 ui.add_space(6.0);
 
                 if sel.outputs_subtab == 0 {
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "TRIM", &mut z.level_db, -48.0, 12.0, 0.0, "dB", role_col, 32.0, locked) {
+                        if console_encoder(ui, "TRIM", &mut z.level_db, -48.0, 12.0, 0.0, "dB", role_col, 32.0, locked) {
                             changed = true;
                         }
-                        if calrec_encoder(ui, "DELAY", &mut z.delay_ms, 0.0, 2000.0, 0.0, "ms", CALREC_TEAL, 32.0, locked) {
+                        if console_encoder(ui, "DELAY", &mut z.delay_ms, 0.0, 2000.0, 0.0, "ms", ACCENT_TEAL, 32.0, locked) {
                             changed = true;
                         }
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if calrec_encoder(ui, "CEILING", &mut z.limiter_ceiling_db, -18.0, -0.1, -1.0, "dB", CALREC_CRIMSON, 32.0, locked) {
+                        if console_encoder(ui, "CEILING", &mut z.limiter_ceiling_db, -18.0, -0.1, -1.0, "dB", ACCENT_CRIMSON, 32.0, locked) {
                             changed = true;
                         }
                         ui.vertical(|ui| {
@@ -2053,7 +2387,7 @@ pub fn render_workspace_outputs(
                                 RichText::new(format!("{:.2} m", z.delay_ms * 0.343))
                                     .monospace()
                                     .size(9.0)
-                                    .color(CALREC_TEAL),
+                                    .color(ACCENT_TEAL),
                             );
                         });
                     });
@@ -2061,11 +2395,11 @@ pub fn render_workspace_outputs(
                     let bw = ((iw - 4.0) * 0.5).max(46.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if calrec_tactile_button_sized(ui, "CUT", z.mute, CALREC_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "CUT", z.mute, ACCENT_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.mute = !z.mute;
                             changed = true;
                         }
-                        if calrec_tactile_button_sized(ui, "STBY", z.standby, CALREC_AMBER, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "STBY", z.standby, ACCENT_AMBER, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.standby = !z.standby;
                             changed = true;
                         }
@@ -2073,18 +2407,18 @@ pub fn render_workspace_outputs(
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if calrec_tactile_button_sized(ui, "LIM", z.limiter_enabled, CALREC_EMERALD, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "LIM", z.limiter_enabled, ACCENT_EMERALD, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.limiter_enabled = !z.limiter_enabled;
                             changed = true;
                         }
-                        if calrec_tactile_button_sized(ui, "Ø180", z.polarity_inverted, CALREC_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "Ø180", z.polarity_inverted, ACCENT_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.polarity_inverted = !z.polarity_inverted;
                             changed = true;
                         }
                     });
                 } else {
                     let dist_m = z.delay_ms * 0.343;
-                    calrec_well(ui, iw, 126.0, BORDER_HAIRLINE, |ui| {
+                    console_well(ui, iw, 126.0, BORDER_HAIRLINE, |ui| {
                         ui.label(RichText::new(format!("ROLE: {}", z.role.to_uppercase())).monospace().size(9.0).color(role_col));
                         ui.label(
                             RichText::new(format!(
@@ -2097,7 +2431,7 @@ pub fn render_workspace_outputs(
                             ))
                             .monospace()
                             .size(9.0)
-                            .color(CALREC_TEAL),
+                            .color(ACCENT_TEAL),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -2110,7 +2444,7 @@ pub fn render_workspace_outputs(
                             ))
                             .monospace()
                             .size(9.0)
-                            .color(CALREC_AMBER),
+                            .color(ACCENT_AMBER),
                         );
                         ui.label(RichText::new(format!("DELAY: {:.2} ms ({:.2} m)", z.delay_ms, dist_m)).monospace().size(9.0).color(TEXT_PRIMARY));
                         ui.label(
@@ -2120,22 +2454,22 @@ pub fn render_workspace_outputs(
                             ))
                             .monospace()
                             .size(9.0)
-                            .color(CALREC_BLUE_BRIGHT),
+                            .color(ACCENT_BLUE_BRIGHT),
                         );
                         ui.label(
                             RichText::new(format!("FEED: {}", if z.matrix_enabled { "N x M Matrix" } else { "Master Bus" }))
                                 .monospace()
                                 .size(9.0)
-                                .color(CALREC_EMERALD),
+                                .color(ACCENT_EMERALD),
                         );
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if calrec_tactile_button(ui, "EDIT EQ", false, CALREC_BLUE, false).clicked() {
+                        if console_tactile_button(ui, "EDIT EQ", false, ACCENT_BLUE, false).clicked() {
                             sel.selected_zone = i;
                             *navigate_to = Some(ConsoleTab::OutputEq);
                         }
-                        if calrec_tactile_button(ui, "XOVER", false, CALREC_TEAL, false).clicked() {
+                        if console_tactile_button(ui, "XOVER", false, ACCENT_TEAL, false).clicked() {
                             sel.selected_zone = i;
                             *navigate_to = Some(ConsoleTab::Crossover);
                         }
@@ -2201,8 +2535,8 @@ pub fn render_workspace_routing(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
-                calrec_panel(ui, left_w, total_h, Some(CALREC_TEAL), |ui| {
-                    ui.label(RichText::new("AUDIO DRIVER & HARDWARE").monospace().size(10.5).strong().color(CALREC_TEAL));
+                console_panel(ui, left_w, total_h, Some(ACCENT_TEAL), |ui| {
+                    ui.label(RichText::new("AUDIO DRIVER & HARDWARE").monospace().size(10.5).strong().color(ACCENT_TEAL));
                     ui.add_space(8.0);
 
                     let n_in = state.channels.len();
@@ -2213,37 +2547,37 @@ pub fn render_workspace_routing(
                         .filter(|z| z.routed_enabled || z.hardware_output_id == state.output_endpoint_id)
                         .count();
 
-                    ui.label(RichText::new(format!("Inputs: {n_in} | Speakers: {n_out}")).monospace().size(9.5).color(CALREC_EMERALD));
-                    ui.label(RichText::new(format!("Active Routed: {n_routed} / {n_out}")).monospace().size(9.5).color(CALREC_BLUE_BRIGHT));
+                    ui.label(RichText::new(format!("Inputs: {n_in} | Speakers: {n_out}")).monospace().size(9.5).color(ACCENT_EMERALD));
+                    ui.label(RichText::new(format!("Active Routed: {n_routed} / {n_out}")).monospace().size(9.5).color(ACCENT_BLUE_BRIGHT));
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if calrec_led_switch(ui, &mut state.exclusive_mode, CALREC_AMBER, locked) {
+                        if console_led_switch(ui, &mut state.exclusive_mode, ACCENT_AMBER, locked) {
                             changed = true;
                         }
                         ui.label(RichText::new("WASAPI Exclusive (~2.7 ms)").size(10.0).color(TEXT_PRIMARY));
                     });
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        if calrec_led_switch(ui, &mut state.isolation_enabled, CALREC_BLUE, locked) {
+                        if console_led_switch(ui, &mut state.isolation_enabled, ACCENT_BLUE, locked) {
                             changed = true;
                         }
                         ui.label(RichText::new("Desktop Source Isolation").size(10.0).color(TEXT_PRIMARY));
                     });
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        if calrec_led_switch(ui, &mut state.zero_latency_mode, CALREC_EMERALD, locked) {
+                        if console_led_switch(ui, &mut state.zero_latency_mode, ACCENT_EMERALD, locked) {
                             changed = true;
                         }
-                        ui.label(RichText::new("Zero-Latency (0.0 ms DSP)").size(10.0).color(CALREC_EMERALD));
+                        ui.label(RichText::new("Zero-Latency (0.0 ms DSP)").size(10.0).color(ACCENT_EMERALD));
                     });
 
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if calrec_tactile_button(ui, "RESCAN HARDWARE", true, CALREC_TEAL, false).clicked() {
+                        if console_tactile_button(ui, "RESCAN HARDWARE", true, ACCENT_TEAL, false).clicked() {
                             *rescan = true;
                         }
-                        if calrec_tactile_button(ui, "STORE", false, CALREC_EMERALD, false).clicked() {
+                        if console_tactile_button(ui, "STORE", false, ACCENT_EMERALD, false).clicked() {
                             *save_now = true;
                         }
                     });
@@ -2255,14 +2589,39 @@ pub fn render_workspace_routing(
                     );
                 });
 
-                calrec_panel(ui, right_w, total_h, Some(CALREC_BLUE), |ui| {
-                    ui.label(
-                        RichText::new("LIVE SPEAKER PATCHBAY (MULTI-OUTPUT + MULTICHANNEL)")
-                            .monospace()
-                            .size(10.5)
-                            .strong()
-                            .color(CALREC_BLUE_BRIGHT),
-                    );
+                console_panel(ui, right_w, total_h, Some(ACCENT_BLUE), |ui| {
+                    let pb_per = 6usize;
+                    let pb_banks = state.zones.len().div_ceil(pb_per).max(1);
+                    if sel.patchbay_zone_bank >= pb_banks {
+                        sel.patchbay_zone_bank = 0;
+                    }
+                    let pb_start = sel.patchbay_zone_bank * pb_per;
+                    let pb_end = (pb_start + pb_per).min(state.zones.len());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("LIVE SPEAKER PATCHBAY (MULTI-OUTPUT + MULTICHANNEL)")
+                                .monospace()
+                                .size(10.5)
+                                .strong()
+                                .color(ACCENT_BLUE_BRIGHT),
+                        );
+                        if pb_banks > 1 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if console_tactile_button(ui, ">", false, ACCENT_BLUE, false).clicked() {
+                                    sel.patchbay_zone_bank = (sel.patchbay_zone_bank + 1) % pb_banks;
+                                }
+                                ui.label(
+                                    RichText::new(format!("SPK {}-{} / {}", pb_start + 1, pb_end, state.zones.len()))
+                                        .monospace()
+                                        .size(8.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                if console_tactile_button(ui, "<", false, ACCENT_BLUE, false).clicked() {
+                                    sel.patchbay_zone_bank = (sel.patchbay_zone_bank + pb_banks - 1) % pb_banks;
+                                }
+                            });
+                        }
+                    });
                     ui.add_space(6.0);
 
                     if state.zones.is_empty() {
@@ -2271,21 +2630,21 @@ pub fn render_workspace_routing(
                         let mut promote_ep: Option<String> = None;
                         let primary_ep = state.output_endpoint_id.clone();
 
-                        for (zi, z) in state.zones.iter_mut().enumerate().take(7) {
+                        for (zi, z) in state.zones.iter_mut().enumerate().take(pb_end).skip(pb_start) {
                             let is_primary = z.hardware_output_id == primary_ep;
                             let active_route = is_primary || z.routed_enabled;
                             let role_col = path_role_color(&z.role, is_primary, active_route);
                             let row_w = ui.available_width();
 
-                            calrec_well(ui, row_w, 46.0, if is_primary { CALREC_CRIMSON } else if active_route { role_col } else { BORDER_HAIRLINE }, |ui| {
+                            console_well(ui, row_w, 46.0, if is_primary { ACCENT_CRIMSON } else if active_route { role_col } else { BORDER_HAIRLINE }, |ui| {
                                 ui.horizontal(|ui| {
                                     if is_primary {
-                                        ui.label(RichText::new("● MAIN").monospace().size(9.0).strong().color(CALREC_CRIMSON));
+                                        ui.label(RichText::new("● MAIN").monospace().size(9.0).strong().color(ACCENT_CRIMSON));
                                     } else {
-                                        if calrec_led_switch(ui, &mut z.routed_enabled, role_col, locked) {
+                                        if console_led_switch(ui, &mut z.routed_enabled, role_col, locked) {
                                             changed = true;
                                         }
-                                        if calrec_tactile_button(ui, "PRIMARY", false, CALREC_TEAL, locked).clicked() {
+                                        if console_tactile_button(ui, "PRIMARY", false, ACCENT_TEAL, locked).clicked() {
                                             promote_ep = Some(z.hardware_output_id.clone());
                                         }
                                     }
@@ -2305,11 +2664,11 @@ pub fn render_workspace_routing(
                                     );
 
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if calrec_tactile_button(ui, "XOV", false, CALREC_TEAL, false).clicked() {
+                                        if console_tactile_button(ui, "XOV", false, ACCENT_TEAL, false).clicked() {
                                             sel.selected_zone = zi;
                                             *navigate_to = Some(ConsoleTab::Crossover);
                                         }
-                                        if calrec_tactile_button(ui, "EQ", false, CALREC_BLUE, false).clicked() {
+                                        if console_tactile_button(ui, "EQ", false, ACCENT_BLUE, false).clicked() {
                                             sel.selected_zone = zi;
                                             *navigate_to = Some(ConsoleTab::OutputEq);
                                         }
@@ -2375,14 +2734,14 @@ pub fn render_workspace_routing(
 
         // Sub-tab 1: True N x M Crosspoint Matrix & One-Click Mix-Minus (N-1)
         1 => {
-            calrec_panel(ui, total_w, total_h, Some(CALREC_BLUE), |ui| {
+            console_panel(ui, total_w, total_h, Some(ACCENT_BLUE), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("N x M CROSSPOINT MATRIX & MIX-MINUS (N-1)")
                             .monospace()
                             .size(10.5)
                             .strong()
-                            .color(CALREC_BLUE_BRIGHT),
+                            .color(ACCENT_BLUE_BRIGHT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !state.zones.is_empty() && !state.channels.is_empty() {
@@ -2392,7 +2751,7 @@ pub fn render_workspace_routing(
                             if sel.mix_minus_exclude_ch >= state.channels.len() {
                                 sel.mix_minus_exclude_ch = 0;
                             }
-                            if calrec_tactile_button(ui, "APPLY N-1 CLEAN FEED", true, CALREC_AMBER, locked).clicked() {
+                            if console_tactile_button(ui, "APPLY N-1 CLEAN FEED", true, ACCENT_AMBER, locked).clicked() {
                                 let z = &mut state.zones[sel.selected_zone];
                                 let n_ch = state.channels.len().max(1);
                                 z.matrix_enabled = true;
@@ -2432,15 +2791,61 @@ pub fn render_workspace_routing(
                 if state.channels.is_empty() || state.zones.is_empty() {
                     ui.label(RichText::new("Waiting for available inputs and speakers...").color(TEXT_MUTED));
                 } else {
-                    let n_in = state.channels.len().min(4);
+                    let total_ch = state.channels.len();
+                    let ch_per = 4usize;
+                    let ch_banks = total_ch.div_ceil(ch_per).max(1);
+                    if sel.matrix_ch_bank >= ch_banks {
+                        sel.matrix_ch_bank = 0;
+                    }
+                    let ch_start = sel.matrix_ch_bank * ch_per;
+                    let ch_end = (ch_start + ch_per).min(total_ch);
+                    let n_vis_in = (ch_end - ch_start).max(1);
+
+                    let total_z = state.zones.len();
+                    let z_per = 6usize;
+                    let z_banks = total_z.div_ceil(z_per).max(1);
+                    if sel.matrix_zone_bank >= z_banks {
+                        sel.matrix_zone_bank = 0;
+                    }
+                    let z_start = sel.matrix_zone_bank * z_per;
+                    let z_end = (z_start + z_per).min(total_z);
+
+                    if ch_banks > 1 || z_banks > 1 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ch_banks > 1 {
+                                ui.label(RichText::new("INPUT BANK:").monospace().size(8.5).color(TEXT_MUTED));
+                                for b in 0..ch_banks {
+                                    let s = b * ch_per + 1;
+                                    let e = ((b + 1) * ch_per).min(total_ch);
+                                    if console_tactile_button(ui, &format!("IN {s}-{e}"), sel.matrix_ch_bank == b, ACCENT_TEAL, false).clicked() {
+                                        sel.matrix_ch_bank = b;
+                                    }
+                                }
+                            }
+                            if z_banks > 1 {
+                                ui.add_space(10.0);
+                                ui.label(RichText::new("SPEAKER BANK:").monospace().size(8.5).color(TEXT_MUTED));
+                                for b in 0..z_banks {
+                                    let s = b * z_per + 1;
+                                    let e = ((b + 1) * z_per).min(total_z);
+                                    if console_tactile_button(ui, &format!("SPK {s}-{e}"), sel.matrix_zone_bank == b, ACCENT_BLUE, false).clicked() {
+                                        sel.matrix_zone_bank = b;
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+
                     let iw = ui.available_width();
-                    let cell_w = ((iw - 230.0) / n_in.max(1) as f32).clamp(90.0, 185.0);
+                    let cell_w = ((iw - 230.0) / n_vis_in as f32).clamp(90.0, 185.0);
 
                     ui.horizontal(|ui| {
                         ui.add_sized(Vec2::new(142.0, 20.0), egui::Label::new(RichText::new("SPEAKER").monospace().size(9.0).color(TEXT_MUTED)));
                         ui.add_sized(Vec2::new(78.0, 20.0), egui::Label::new(RichText::new("BUS").monospace().size(9.0).color(TEXT_MUTED)));
-                        for (ci, ch) in state.channels.iter().enumerate().take(n_in) {
-                            let ccol = calrec_strip_color(&ch.color_tag);
+                        for (ci, ch) in state.channels.iter().enumerate().take(ch_end).skip(ch_start) {
+                            let ccol = strip_palette_color(&ch.color_tag);
                             ui.add_sized(
                                 Vec2::new(cell_w, 20.0),
                                 egui::Label::new(
@@ -2455,20 +2860,20 @@ pub fn render_workspace_routing(
                     ui.separator();
                     ui.add_space(4.0);
 
-                    for z in state.zones.iter_mut().take(7) {
-                        if z.matrix_sends_db.len() < n_in {
-                            z.matrix_sends_db.resize(n_in, -96.0);
+                    for z in state.zones.iter_mut().take(z_end).skip(z_start) {
+                        if z.matrix_sends_db.len() < total_ch {
+                            z.matrix_sends_db.resize(total_ch, -96.0);
                         }
                         ui.horizontal(|ui| {
                             ui.add_sized(
                                 Vec2::new(142.0, 24.0),
                                 egui::Label::new(RichText::new(short_name(&z.name, 18)).size(9.5).strong().color(TEXT_PRIMARY)),
                             );
-                            if calrec_tactile_button_sized(
+                            if console_tactile_button_sized(
                                 ui,
                                 if z.matrix_enabled { "MATRIX" } else { "MASTER" },
                                 z.matrix_enabled,
-                                CALREC_BLUE,
+                                ACCENT_BLUE,
                                 locked,
                                 Vec2::new(72.0, 22.0),
                             )
@@ -2478,17 +2883,17 @@ pub fn render_workspace_routing(
                                 changed = true;
                             }
                             ui.add_space(6.0);
-                            for send in z.matrix_sends_db.iter_mut().take(n_in) {
+                            for send in z.matrix_sends_db.iter_mut().take(ch_end).skip(ch_start) {
                                 let is_on = *send > -79.0;
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(cell_w, 24.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        if calrec_tactile_button(
+                                        if console_tactile_button(
                                             ui,
                                             if is_on { "ON" } else { "OFF" },
                                             is_on && z.matrix_enabled,
-                                            CALREC_EMERALD,
+                                            ACCENT_EMERALD,
                                             locked || !z.matrix_enabled,
                                         )
                                         .clicked()
@@ -2521,7 +2926,7 @@ pub fn render_workspace_routing(
 
         // Sub-tab 2: Room Auto-Calibration Studio (ATM + TuneEQ + 2049-Tap FIR)
         2 => {
-            calrec_panel(ui, total_w, total_h, Some(CALREC_EMERALD), |ui| {
+            console_panel(ui, total_w, total_h, Some(ACCENT_EMERALD), |ui| {
                 if state.zones.is_empty() {
                     ui.label(RichText::new("No available speakers to calibrate.").color(TEXT_MUTED));
                     return;
@@ -2575,11 +2980,11 @@ pub fn render_workspace_routing(
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let lbl = if cal.running { "SWEEPING..." } else { "RUN 2s SWEEP" };
-                        if calrec_tactile_button(
+                        if console_tactile_button(
                             ui,
                             lbl,
                             true,
-                            if cal.running { CALREC_AMBER } else { CALREC_EMERALD },
+                            if cal.running { ACCENT_AMBER } else { ACCENT_EMERALD },
                             cal.running || captures.is_empty(),
                         )
                         .clicked()
@@ -2597,7 +3002,7 @@ pub fn render_workspace_routing(
                             .desired_width((total_w - 310.0).max(150.0))
                             .hint_text("Optional UMIK-1 / Dayton EMM-6 calibration .txt file..."),
                     );
-                    if calrec_tactile_button(ui, "LOAD CAL", false, CALREC_TEAL, false).clicked() {
+                    if console_tactile_button(ui, "LOAD CAL", false, ACCENT_TEAL, false).clicked() {
                         let p = cal.mic_cal_path.trim().trim_matches('"');
                         match MicCalibration::from_file(Path::new(p)) {
                             Ok(c) => {
@@ -2607,7 +3012,7 @@ pub fn render_workspace_routing(
                             Err(e) => cal.status_msg = Some(format!("Mic cal error: {e}")),
                         }
                     }
-                    if cal.mic_cal.is_some() && calrec_tactile_button(ui, "CLEAR", false, CALREC_CRIMSON, false).clicked() {
+                    if cal.mic_cal.is_some() && console_tactile_button(ui, "CLEAR", false, ACCENT_CRIMSON, false).clicked() {
                         cal.mic_cal = None;
                         cal.status_msg = Some("Mic calibration cleared".into());
                     }
@@ -2616,7 +3021,7 @@ pub fn render_workspace_routing(
                 ui.add_space(6.0);
                 let graph_h = (total_h - 148.0).clamp(120.0, 250.0);
                 if let Some(res) = cal.result.clone() {
-                    calrec_calibration_graph(ui, graph_h, &res.freqs_hz, &res.measured_db, &res.target_db, &res.predicted_db);
+                    console_calibration_graph(ui, graph_h, &res.freqs_hz, &res.measured_db, &res.target_db, &res.predicted_db);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(
@@ -2627,11 +3032,11 @@ pub fn render_workspace_routing(
                             .monospace()
                             .size(9.0)
                             .strong()
-                            .color(CALREC_EMERALD),
+                            .color(ACCENT_EMERALD),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let z = &mut state.zones[cal.target_zone_idx];
-                            if calrec_tactile_button(ui, "APPLY 2049t FIR", true, CALREC_BLUE, locked).clicked() {
+                            if console_tactile_button(ui, "APPLY 2049t FIR", true, ACCENT_BLUE, locked).clicked() {
                                 z.fir_taps = design_room_eq_fir(res.sample_rate, 2049, &res.freqs_hz, &res.fir_correction_db);
                                 z.fir_label = format!("RoomCal {}t", z.fir_taps.len());
                                 z.compile_fir_kernel(res.sample_rate);
@@ -2639,7 +3044,7 @@ pub fn render_workspace_routing(
                                 changed = true;
                                 *toast_out = Some(format!("Applied 2049-tap Room FIR to {}", z.name));
                             }
-                            if calrec_tactile_button(ui, &format!("APPLY TuneEQ ({})", res.suggested_eq.len()), true, CALREC_EMERALD, locked).clicked() {
+                            if console_tactile_button(ui, &format!("APPLY TuneEQ ({})", res.suggested_eq.len()), true, ACCENT_EMERALD, locked).clicked() {
                                 z.eq_enabled = true;
                                 for b in &mut z.eq_bands {
                                     b.gain_db = 0.0;
@@ -2659,7 +3064,7 @@ pub fn render_workspace_routing(
                                 changed = true;
                                 *toast_out = Some(format!("Applied TuneEQ to {}", z.name));
                             }
-                            if calrec_tactile_button(ui, "APPLY ATM DELAY", true, CALREC_TEAL, locked).clicked() {
+                            if console_tactile_button(ui, "APPLY ATM DELAY", true, ACCENT_TEAL, locked).clicked() {
                                 z.delay_ms = (res.detected_delay_ms * 100.0).round() / 100.0;
                                 changed = true;
                                 *toast_out = Some(format!("Applied ATM {:.2} ms delay to {}", z.delay_ms, z.name));
@@ -2667,7 +3072,7 @@ pub fn render_workspace_routing(
                         });
                     });
                 } else {
-                    calrec_well(ui, ui.available_width(), graph_h, BORDER_HAIRLINE, |ui| {
+                    console_well(ui, ui.available_width(), graph_h, BORDER_HAIRLINE, |ui| {
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new(
@@ -2693,8 +3098,8 @@ pub fn render_workspace_routing(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
-                calrec_panel(ui, half_w, total_h, Some(CALREC_EMERALD), |ui| {
-                    ui.label(RichText::new("ZERO-LATENCY OUT-OF-BOX AUDIT").monospace().size(10.5).strong().color(CALREC_EMERALD));
+                console_panel(ui, half_w, total_h, Some(ACCENT_EMERALD), |ui| {
+                    ui.label(RichText::new("ZERO-LATENCY OUT-OF-BOX AUDIT").monospace().size(10.5).strong().color(ACCENT_EMERALD));
                     ui.add_space(10.0);
                     let lim_ms = if state.zero_latency_mode || !state.limiter_enabled { 0.0 } else { 5.0 };
                     let max_z_delay = state.zones.iter().map(|z| z.delay_ms).fold(0.0_f64, f64::max);
@@ -2707,13 +3112,13 @@ pub fn render_workspace_routing(
                     let total_dsp = lim_ms + state.master_delay_ms + max_z_delay + max_fir_ms;
 
                     for (k, v, col) in [
-                        ("DSP Algorithmic Delay", format!("{lim_ms:.2} ms"), if lim_ms == 0.0 { CALREC_EMERALD } else { CALREC_AMBER }),
-                        ("Intentional Master Delay", format!("{:.2} ms", state.master_delay_ms), CALREC_TEAL),
-                        ("Intentional Speaker Alignment", format!("{max_z_delay:.2} ms"), CALREC_TEAL),
-                        ("Optional Linear-Phase FIR", format!("{max_fir_ms:.2} ms"), CALREC_BLUE_BRIGHT),
-                        ("TOTAL DSP DELAY", format!("{total_dsp:.2} ms"), if total_dsp == 0.0 { CALREC_EMERALD } else { CALREC_AMBER }),
+                        ("DSP Algorithmic Delay", format!("{lim_ms:.2} ms"), if lim_ms == 0.0 { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                        ("Intentional Master Delay", format!("{:.2} ms", state.master_delay_ms), ACCENT_TEAL),
+                        ("Intentional Speaker Alignment", format!("{max_z_delay:.2} ms"), ACCENT_TEAL),
+                        ("Optional Linear-Phase FIR", format!("{max_fir_ms:.2} ms"), ACCENT_BLUE_BRIGHT),
+                        ("TOTAL DSP DELAY", format!("{total_dsp:.2} ms"), if total_dsp == 0.0 { ACCENT_EMERALD } else { ACCENT_AMBER }),
                         ("Active Driver Mode", format!("{} @ {} Hz", render_mode.to_uppercase(), sample_rate), TEXT_PRIMARY),
-                        ("WASAPI Capture / Aux Rings", "3-4 ms primary | 6-8 ms aux PLL".into(), CALREC_TEAL),
+                        ("WASAPI Capture / Aux Rings", "3-4 ms primary | 6-8 ms aux PLL".into(), ACCENT_TEAL),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).size(10.0).color(TEXT_SECONDARY));
@@ -2725,18 +3130,18 @@ pub fn render_workspace_routing(
                     }
                 });
 
-                calrec_panel(ui, half_w, total_h, Some(CALREC_BLUE), |ui| {
-                    ui.label(RichText::new("24/7 REAL-TIME STABILITY TELEMETRY").monospace().size(10.5).strong().color(CALREC_BLUE_BRIGHT));
+                console_panel(ui, half_w, total_h, Some(ACCENT_BLUE), |ui| {
+                    ui.label(RichText::new("24/7 REAL-TIME STABILITY TELEMETRY").monospace().size(10.5).strong().color(ACCENT_BLUE_BRIGHT));
                     ui.add_space(10.0);
                     for (k, v, col) in [
-                        ("Engine State", if running { "ONLINE (REAL-TIME)".into() } else { "STANDBY (ZERO HEAT)".into() }, if running { CALREC_EMERALD } else { TEXT_MUTED }),
-                        ("DSP CPU Load", format!("{:.2} %", diag.cpu_load_pct), CALREC_BLUE_BRIGHT),
-                        ("Callback Latency (Avg/p50/p95/p99/Max)", format!("{}/{}/{}/{}/{} us", diag.avg_exec_us, diag.p50_exec_us, diag.p95_exec_us, diag.p99_exec_us, diag.max_exec_us), CALREC_TEAL),
+                        ("Engine State", if running { "ONLINE (REAL-TIME)".into() } else { "STANDBY (ZERO HEAT)".into() }, if running { ACCENT_EMERALD } else { TEXT_MUTED }),
+                        ("DSP CPU Load", format!("{:.2} %", diag.cpu_load_pct), ACCENT_BLUE_BRIGHT),
+                        ("Callback Latency (Avg/p50/p95/p99/Max)", format!("{}/{}/{}/{}/{} us", diag.avg_exec_us, diag.p50_exec_us, diag.p95_exec_us, diag.p99_exec_us, diag.max_exec_us), ACCENT_TEAL),
                         ("Callback Deadline Budget", format!("{} us", diag.deadline_us), TEXT_PRIMARY),
-                        ("Deadline Misses", format!("{}", diag.deadline_misses), if diag.deadline_misses == 0 { CALREC_EMERALD } else { CALREC_CRIMSON }),
-                        ("Ring Underruns / Overruns", format!("{} / {}", meters.underruns, meters.overruns), if meters.underruns == 0 && meters.overruns == 0 { CALREC_EMERALD } else { CALREC_AMBER }),
-                        ("DAC Clip Samples", format!("{}", diag.clip_samples), if diag.clip_samples == 0 { CALREC_EMERALD } else { CALREC_CRIMSON }),
-                        ("Native Working Set", format!("{ram_mb:.1} MB (Pure Native)"), CALREC_EMERALD),
+                        ("Deadline Misses", format!("{}", diag.deadline_misses), if diag.deadline_misses == 0 { ACCENT_EMERALD } else { ACCENT_CRIMSON }),
+                        ("Ring Underruns / Overruns", format!("{} / {}", meters.underruns, meters.overruns), if meters.underruns == 0 && meters.overruns == 0 { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                        ("DAC Clip Samples", format!("{}", diag.clip_samples), if diag.clip_samples == 0 { ACCENT_EMERALD } else { ACCENT_CRIMSON }),
+                        ("Native Working Set", format!("{ram_mb:.1} MB (Pure Native)"), ACCENT_EMERALD),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).size(10.0).color(TEXT_SECONDARY));

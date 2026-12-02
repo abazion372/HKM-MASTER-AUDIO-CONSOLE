@@ -3486,3 +3486,216 @@ fn audit_m2_center_lfe_sums_both_channels() {
         "M-2 violation: hard-right 1000 Hz dropped from Center jack (peak={center_peak:.4}, expected ~0.25)"
     );
 }
+
+/// Phase 3 Audit: Proves live zero-latency toggle (0ms <-> 5ms LA), live `dyn_pre_eq` swap,
+/// crossover slope switches (BW6 -> LR24 -> LR48), 3-mode Deep SuperBass (+9/+10 dB), and
+/// 20-band Output EQ preset switches produce ZERO clips and ZERO audible clicks/scratches!
+#[test]
+fn audit_presets_superbass_and_mode_switches_zero_clicks_or_clips() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let mut cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0,
+            fader_db: 0.0,
+            eq_low_db: 3.0,
+            comp_enabled: Some(true),
+            comp_threshold_db: Some(-18.0),
+            comp_ratio: Some(3.0),
+            hardware_input_id: Some("mic-1".into()),
+            dyn_pre_eq: false,
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: false,
+            limiter: LimiterConfig {
+                enabled: true,
+                ceiling_db: -1.0,
+                release_ms: 80.0,
+                zero_latency: true,
+            },
+            clean_standby: CleanStandbyConfig {
+                dc_blocker_enabled: true,
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-main".into(),
+            role: "main-lr".into(),
+            hardware_output_id: Some("dac-main".into()),
+            eq_enabled: Some(true),
+            crossover: Some(OutputCrossoverConfig {
+                enabled: true,
+                hpf_enabled: true,
+                hpf_hz: 30.0,
+                hpf_slope: OutputCrossoverSlope::BW6,
+                lpf_enabled: false,
+                lpf_hz: 20_000.0,
+                lpf_slope: OutputCrossoverSlope::LR24,
+            }),
+            active_crossover: Some(ActiveCrossoverConfig::default()),
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: true,
+                limiter_ceiling_db: -1.0,
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            output_endpoint_id: Some("dac-main".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dac-main".into()),
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    inp[0] = silence.clone();
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: Vec::new(),
+        stream: Vec::new(),
+    };
+
+    let ceil_lin = db_to_gain_f64(-1.0) as f32;
+    let mut prev_l = 0.0_f32;
+    let mut prev_r = 0.0_f32;
+    let mut max_step = 0.0_f32;
+    let mut max_peak = 0.0_f32;
+
+    for b in 0..240 {
+        match b {
+            30 => {
+                // Live switch to 5ms lookahead limiter
+                cfg.dsp.limiter.zero_latency = false;
+                plane.store_config(cfg.clone());
+                graph.apply_config(&cfg, &ctx);
+            }
+            60 => {
+                // Live swap Dynamics before EQ
+                cfg.channels[0].dyn_pre_eq = true;
+                plane.store_config(cfg.clone());
+                graph.apply_config(&cfg, &ctx);
+            }
+            90 => {
+                // Engage Deep SuperBass Mode 0 (Punch 808 +9 dB) + LR24 slope
+                if let Some(ref mut x) = cfg.zones[0].crossover {
+                    x.hpf_slope = OutputCrossoverSlope::LR24;
+                }
+                if let Some(ref mut ax) = cfg.zones[0].active_crossover {
+                    ax.enabled = true;
+                    ax.sub_to_mid_hz = 85.0;
+                    ax.super_bass = Some(SuperBassConfig {
+                        enabled: true,
+                        mode: 0,
+                        boost_db: 9.0,
+                        sub_infrasound_hpf_hz: 28.0,
+                    });
+                }
+                plane.store_config(cfg.clone());
+                graph.apply_config(&cfg, &ctx);
+            }
+            120 => {
+                // Switch to SuperBass Mode 1 (Subharmonic +9 dB)
+                if let Some(ref mut ax) = cfg.zones[0].active_crossover {
+                    if let Some(ref mut sb) = ax.super_bass {
+                        sb.mode = 1;
+                    }
+                }
+                plane.store_config(cfg.clone());
+                graph.apply_config(&cfg, &ctx);
+            }
+            150 => {
+                // Switch to SuperBass Mode 2 (Deep Sub Earthquake +10 dB) + LR48 slope + Output EQ boost
+                if let Some(ref mut x) = cfg.zones[0].crossover {
+                    x.hpf_slope = OutputCrossoverSlope::LR48;
+                }
+                if let Some(ref mut ax) = cfg.zones[0].active_crossover {
+                    if let Some(ref mut sb) = ax.super_bass {
+                        sb.mode = 2;
+                        sb.boost_db = 10.0;
+                        sb.sub_infrasound_hpf_hz = 25.0;
+                    }
+                }
+                cfg.zones[0].eq_bands = vec![EqBand {
+                    enabled: true,
+                    type_: EqFilterType::Lowshelf,
+                    frequency: 55.0,
+                    gain_db: 4.0,
+                    q: 0.71,
+                }];
+                plane.store_config(cfg.clone());
+                graph.apply_config(&cfg, &ctx);
+            }
+            180 => {
+                // Toggle back to 0.0 ms zero latency & dyn_pre_eq = false & SuperBass off
+                cfg.dsp.limiter.zero_latency = true;
+                cfg.channels[0].dyn_pre_eq = false;
+                if let Some(ref mut ax) = cfg.zones[0].active_crossover {
+                    ax.enabled = false;
+                    ax.super_bass = Some(SuperBassConfig {
+                        enabled: false,
+                        mode: 2,
+                        boost_db: 0.0,
+                        sub_infrasound_hpf_hz: 28.0,
+                    });
+                }
+                plane.store_config(cfg.clone());
+                graph.apply_config(&cfg, &ctx);
+            }
+            _ => {}
+        }
+
+        for (i, sample) in inp[0].iter_mut().enumerate() {
+            let t = (b * blk + i) as f64 / sr as f64;
+            let s = (0.35 * (2.0 * PI * 55.0 * t).sin()
+                + 0.25 * (2.0 * PI * 220.0 * t).sin()) as f32;
+            *sample = (s, s);
+        }
+        out.primary.fill(0.0);
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+
+        for i in 0..blk {
+            let l = out.primary[i * 2];
+            let r = out.primary[i * 2 + 1];
+            assert!(l.is_finite() && r.is_finite(), "Non-finite output at b={b} i={i}");
+            max_peak = max_peak.max(l.abs()).max(r.abs());
+            if b >= 10 {
+                max_step = max_step.max((l - prev_l).abs()).max((r - prev_r).abs());
+            }
+            prev_l = l;
+            prev_r = r;
+        }
+    }
+
+    assert!(
+        max_peak <= ceil_lin + 0.015,
+        "Deep SuperBass + preset switches clipped ceiling: peak={max_peak:.4} > ceil={ceil_lin:.4}"
+    );
+    assert!(
+        max_step < 0.14,
+        "Glitch/scratch step detected during live mode/SuperBass switches (max_step={max_step:.4})"
+    );
+}

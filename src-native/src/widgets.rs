@@ -1,13 +1,13 @@
 #![allow(dead_code)]
-//! Calrec Audio Ltd Broadcast Hardware GPU Widget Library (`widgets.rs`).
+//! HKM Audio Broadcast Hardware GPU Widget Library (`widgets.rs`).
 //!
-//! Pure-Rust GPU-painted controls modeled after Calrec Argo, Assist, Brio, and Type R:
-//! - Machined gunmetal containers (`calrec_panel`, `calrec_well`) with strict `top_down` layout
-//! - Illuminated keycaps (`calrec_tactile_button`) & hardware LED switches (`calrec_led_switch`)
-//! - 21-segment LED-ring rotary encoders (`calrec_encoder`) with bipolar support & wheel nudge
-//! - Sculpted 3D linear broadcast faders (`calrec_fader`, `calrec_horizontal_fader`)
-//! - EBU / PPM L/R + downward Gain Reduction (GR) meters (`calrec_broadcast_lr_meter`, etc.)
-//! - Mini-TFT channel scribble strips (`calrec_strip_oled`)
+//! Pure-Rust GPU-painted controls modeled after Pro Broadcast Hardware Consoles:
+//! - Machined gunmetal containers (`console_panel`, `console_well`) with strict `top_down` layout
+//! - Illuminated keycaps (`console_tactile_button`) & hardware LED switches (`console_led_switch`)
+//! - 21-segment LED-ring rotary encoders (`console_encoder`) with bipolar support & wheel nudge
+//! - Sculpted 3D linear broadcast faders (`console_fader`, `console_horizontal_fader`)
+//! - EBU / PPM L/R + downward Gain Reduction (GR) meters (`console_broadcast_lr_meter`, etc.)
+//! - Mini-TFT channel scribble strips (`console_strip_oled`)
 //! - Interactive Parametric EQ, Dynamics Transfer Curve, Crossover Mag/Phase & Spectrum Bridge.
 
 use crate::engine::dsp::{eval_biquad_complex, BiquadKind};
@@ -74,13 +74,13 @@ fn format_knob_value(value: f64, min: f64, max: f64, unit: &str) -> String {
 
 fn meter_segment_color(frac: f32) -> Color32 {
     if frac > 0.94 {
-        CALREC_CRIMSON // > -3.6 dBFS
+        ACCENT_CRIMSON // > -3.6 dBFS
     } else if frac > 0.84 {
-        CALREC_AMBER // -9..-3.6 dBFS
+        ACCENT_AMBER // -9..-3.6 dBFS
     } else if frac > 0.68 {
-        CALREC_YELLOW // -18..-9 dBFS
+        ACCENT_YELLOW // -18..-9 dBFS
     } else {
-        CALREC_EMERALD // -60..-18 dBFS
+        ACCENT_EMERALD // -60..-18 dBFS
     }
 }
 
@@ -90,7 +90,7 @@ fn meter_segment_color(frac: f32) -> Color32 {
 
 /// Fixed-size machined broadcast module card with 1px hairline seam, top specular edge,
 /// and optional 2px full-width path-color accent bar.
-pub fn calrec_panel(
+pub fn console_panel(
     ui: &mut Ui,
     width: f32,
     height: f32,
@@ -140,7 +140,7 @@ pub fn calrec_panel(
 }
 
 /// Recessed deep OLED/TFT display well (`BG_OLED_WELL`) with crisp 1px border.
-pub fn calrec_well(
+pub fn console_well(
     ui: &mut Ui,
     width: f32,
     height: f32,
@@ -166,11 +166,11 @@ pub fn calrec_well(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Calrec Tactile Controls (Keycaps, Interlock Switches, Tabs, Inserts)
+// 2. Tactile Controls (Keycaps, Interlock Switches, Tabs, Inserts)
 // ---------------------------------------------------------------------------
 
 /// Illuminated broadcast keycap with 2.5px top LED edge bar when active.
-pub fn calrec_tactile_button(
+pub fn console_tactile_button(
     ui: &mut Ui,
     label: &str,
     active: bool,
@@ -183,11 +183,11 @@ pub fn calrec_tactile_button(
         TEXT_PRIMARY,
     );
     let w = (galley.size().x + 14.0).max(34.0);
-    calrec_tactile_button_sized(ui, label, active, accent, disabled, Vec2::new(w, 23.0))
+    console_tactile_button_sized(ui, label, active, accent, disabled, Vec2::new(w, 23.0))
 }
 
-/// Fixed-size illuminated Calrec keycap button.
-pub fn calrec_tactile_button_sized(
+/// Fixed-size illuminated keycap button.
+pub fn console_tactile_button_sized(
     ui: &mut Ui,
     label: &str,
     active: bool,
@@ -259,7 +259,7 @@ pub fn calrec_tactile_button_sized(
 }
 
 /// Precision machined horizontal hardware interlock switch with glowing status LED.
-pub fn calrec_led_switch(
+pub fn console_led_switch(
     ui: &mut Ui,
     checked: &mut bool,
     accent: Color32,
@@ -332,8 +332,8 @@ pub fn calrec_led_switch(
     changed
 }
 
-/// Calrec Assist screen sub-tab rail (always laid out left-to-right!).
-pub fn calrec_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool {
+/// Assist screen sub-tab rail (always laid out left-to-right!).
+pub fn console_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool {
     let mut switched = false;
     egui::Frame::new()
         .fill(BG_OLED_WELL)
@@ -367,7 +367,7 @@ pub fn calrec_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool
                                 Pos2::new(rect.right() - 2.0, rect.bottom()),
                             ),
                             CornerRadius::same(1),
-                            CALREC_BLUE,
+                            ACCENT_BLUE,
                         );
                     } else if resp.hovered() {
                         p.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(20, 25, 34));
@@ -396,7 +396,7 @@ pub fn calrec_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool
 }
 
 /// Hardware Insert slot button for the 4x3 FX Inserts Bay.
-pub fn calrec_pedal_tile(
+pub fn console_pedal_tile(
     ui: &mut Ui,
     label: &str,
     engaged: bool,
@@ -414,7 +414,7 @@ pub fn calrec_pedal_tile(
         BG_OLED_WELL
     };
     let stroke = if selected {
-        Stroke::new(1.3_f32, CALREC_BLUE_BRIGHT)
+        Stroke::new(1.3_f32, ACCENT_BLUE_BRIGHT)
     } else if engaged {
         Stroke::new(1.1_f32, accent)
     } else {
@@ -444,7 +444,7 @@ pub fn calrec_pedal_tile(
     let txt_col = if engaged {
         Color32::WHITE
     } else if selected {
-        CALREC_BLUE_BRIGHT
+        ACCENT_BLUE_BRIGHT
     } else {
         TEXT_SECONDARY
     };
@@ -459,11 +459,11 @@ pub fn calrec_pedal_tile(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Calrec Argo 21-Segment LED-Ring Rotary Encoder
+// 3. 21-Segment LED-Ring Rotary Encoder
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_encoder(
+pub fn console_encoder(
     ui: &mut Ui,
     label: &str,
     value: &mut f64,
@@ -490,7 +490,7 @@ pub fn calrec_encoder(
     let resp = ui.interact(
         dial_rect,
         ui.id().with((
-            "calrec_enc",
+            "console_enc",
             label,
             full_rect.left().to_bits(),
             full_rect.top().to_bits(),
@@ -637,12 +637,12 @@ pub fn calrec_encoder(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Calrec Broadcast Linear Faders (Vertical & Horizontal)
+// 4. Broadcast Linear Faders (Vertical & Horizontal)
 // ---------------------------------------------------------------------------
 
-/// Vertical Calrec broadcast linear fader with optional calibrated dB scale & 3D concave cap.
+/// Vertical broadcast linear fader with optional calibrated dB scale & 3D concave cap.
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_fader(
+pub fn console_fader(
     ui: &mut Ui,
     value_db: &mut f64,
     min_db: f64,
@@ -723,7 +723,7 @@ pub fn calrec_fader(
             let n = ((mark - min_db) / (max_db - min_db).max(1e-6)).clamp(0.0, 1.0) as f32;
             let my = bot - n * track_h;
             let is_unity = mark.abs() < 0.1;
-            let col = if is_unity { CALREC_EMERALD } else { TEXT_MUTED };
+            let col = if is_unity { ACCENT_EMERALD } else { TEXT_MUTED };
             p.text(
                 Pos2::new(rect.left() + 19.0, my),
                 Align2::RIGHT_CENTER,
@@ -813,7 +813,7 @@ pub fn calrec_fader(
 
 /// Clean horizontal broadcast fader with recessed track, 0 dB unity notch, and machined cap.
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_horizontal_fader(
+pub fn console_horizontal_fader(
     ui: &mut Ui,
     value: &mut f64,
     min: f64,
@@ -910,13 +910,13 @@ pub fn calrec_horizontal_fader(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Calrec Broadcast Metering Suite (EBU / PPM / Gain Reduction)
+// 5. Broadcast Metering Suite (EBU / PPM / Gain Reduction)
 // ---------------------------------------------------------------------------
 
 /// High-resolution 24-segment stereo L/R LED bargraph with dBFS scale, OVL clip LEDs,
 /// and optional top-down Amber/Orange Gain Reduction (GR) bargraph.
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_broadcast_lr_meter(
+pub fn console_broadcast_lr_meter(
     ui: &mut Ui,
     width: f32,
     height: f32,
@@ -959,7 +959,7 @@ pub fn calrec_broadcast_lr_meter(
             Pos2::new(x0 + bar_w * 0.5, rect.top() + 7.0),
             3.0,
             if ovl {
-                CALREC_CRIMSON
+                ACCENT_CRIMSON
             } else {
                 Color32::from_rgb(42, 22, 26)
             },
@@ -1016,9 +1016,9 @@ pub fn calrec_broadcast_lr_meter(
             lbl,
             FontId::monospace(7.0),
             if tick_db.abs() < 0.1 {
-                CALREC_CRIMSON
+                ACCENT_CRIMSON
             } else if (tick_db + 18.0).abs() < 0.1 {
-                CALREC_YELLOW
+                ACCENT_YELLOW
             } else {
                 TEXT_MUTED
             },
@@ -1037,7 +1037,7 @@ pub fn calrec_broadcast_lr_meter(
             let y1 = y0 + seg_h;
             let srect = Rect::from_min_max(Pos2::new(gr_x, y0), Pos2::new(gr_x + gr_w, y1));
             let col = if i < gr_lit {
-                if i > 14 { CALREC_ORANGE } else { CALREC_AMBER }
+                if i > 14 { ACCENT_ORANGE } else { ACCENT_AMBER }
             } else {
                 Color32::from_rgba_unmultiplied(245, 158, 11, 24)
             };
@@ -1048,7 +1048,7 @@ pub fn calrec_broadcast_lr_meter(
             Align2::CENTER_CENTER,
             "GR",
             FontId::monospace(7.5),
-            CALREC_AMBER,
+            ACCENT_AMBER,
         );
         p.text(
             Pos2::new(gr_x + gr_w * 0.5, rect.bottom() - 6.5),
@@ -1059,13 +1059,13 @@ pub fn calrec_broadcast_lr_meter(
                 "0".into()
             },
             FontId::monospace(7.5),
-            if gr_mag > 0.1 { CALREC_AMBER } else { TEXT_MUTED },
+            if gr_mag > 0.1 { ACCENT_AMBER } else { TEXT_MUTED },
         );
     }
 }
 
 /// Compact vertical strip meter: left 20-segment signal level + right thin top-down orange GR bar.
-pub fn calrec_strip_meter_with_gr(
+pub fn console_strip_meter_with_gr(
     ui: &mut Ui,
     height: f32,
     rms_db: f32,
@@ -1118,7 +1118,7 @@ pub fn calrec_strip_meter_with_gr(
         let y1 = y0 + seg_h;
         let srect = Rect::from_min_max(Pos2::new(gr_x, y0), Pos2::new(gr_x + gr_w, y1));
         let col = if i < gr_lit {
-            CALREC_ORANGE
+            ACCENT_ORANGE
         } else {
             Color32::from_rgba_unmultiplied(245, 158, 11, 20)
         };
@@ -1127,7 +1127,7 @@ pub fn calrec_strip_meter_with_gr(
 }
 
 /// Crisp segmented horizontal LED bargraph with floating peak segment.
-pub fn calrec_horizontal_led_meter(
+pub fn console_horizontal_led_meter(
     ui: &mut Ui,
     db: f32,
     peak_db: f32,
@@ -1136,10 +1136,10 @@ pub fn calrec_horizontal_led_meter(
     segments: usize,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(36.0), height.max(4.0)), Sense::hover());
-    paint_calrec_horizontal_led_meter(ui.painter(), rect, db, peak_db, segments);
+    paint_console_horizontal_led_meter(ui.painter(), rect, db, peak_db, segments);
 }
 
-pub fn paint_calrec_horizontal_led_meter(
+pub fn paint_console_horizontal_led_meter(
     p: &egui::Painter,
     rect: Rect,
     db: f32,
@@ -1170,7 +1170,7 @@ pub fn paint_calrec_horizontal_led_meter(
 }
 
 /// Compact horizontal right-to-left Amber/Orange Gain Reduction bar (`0..-24 dB`).
-pub fn calrec_gr_bar(ui: &mut Ui, label: &str, gr_db: f32, width: f32) {
+pub fn console_gr_bar(ui: &mut Ui, label: &str, gr_db: f32, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(100.0), 22.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(3), BG_OLED_WELL);
@@ -1209,7 +1209,7 @@ pub fn calrec_gr_bar(ui: &mut Ui, label: &str, gr_db: f32, width: f32) {
             p.rect_filled(
                 fill,
                 CornerRadius::same(2),
-                if mag > 12.0 { CALREC_ORANGE } else { CALREC_AMBER },
+                if mag > 12.0 { ACCENT_ORANGE } else { ACCENT_AMBER },
             );
         }
     }
@@ -1223,16 +1223,16 @@ pub fn calrec_gr_bar(ui: &mut Ui, label: &str, gr_db: f32, width: f32) {
             "0.0dB".into()
         },
         FontId::monospace(8.5),
-        if mag > 0.05 { CALREC_AMBER } else { TEXT_MUTED },
+        if mag > 0.05 { ACCENT_AMBER } else { TEXT_MUTED },
     );
 }
 
 // ---------------------------------------------------------------------------
-// 6. Calrec Argo Mini-TFT Channel Scribble Strip
+// 6. Mini-TFT Channel Scribble Strip
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_strip_oled(
+pub fn console_strip_oled(
     ui: &mut Ui,
     width: f32,
     path_id: &str,
@@ -1253,7 +1253,7 @@ pub fn calrec_strip_oled(
         Stroke::new(
             if is_selected { 1.3_f32 } else { 1.0_f32 },
             if is_selected {
-                CALREC_BLUE_BRIGHT
+                ACCENT_BLUE_BRIGHT
             } else if resp.hovered() {
                 BORDER_SPECULAR
             } else {
@@ -1281,7 +1281,7 @@ pub fn calrec_strip_oled(
         id_pill,
         CornerRadius::same(2),
         if is_selected {
-            CALREC_BLUE
+            ACCENT_BLUE
         } else {
             Color32::from_rgba_unmultiplied(path_color.r(), path_color.g(), path_color.b(), 64)
         },
@@ -1342,14 +1342,14 @@ pub fn calrec_strip_oled(
 }
 
 // ---------------------------------------------------------------------------
-// 7. Calrec Graphical DSP, Interactive EQ & Spectrum Bridge Screens
+// 7. Graphical DSP, Interactive EQ & Spectrum Bridge Screens
 // ---------------------------------------------------------------------------
 
-/// Calrec signature Dynamics Transfer Curve (`-60..0 dBFS` Input vs Output).
+/// signature Dynamics Transfer Curve (`-60..0 dBFS` Input vs Output).
 /// Combines Gate, Compressor, and True-Peak Limiter into an interactive-looking live graph
 /// with 1:1 unity reference, shaded amber knee curve, and live cyan operating dot.
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_dynamics_curve(
+pub fn console_dynamics_curve(
     ui: &mut Ui,
     width: f32,
     height: f32,
@@ -1443,7 +1443,7 @@ pub fn calrec_dynamics_curve(
         plot.bottom(),
         Color32::from_rgba_unmultiplied(245, 158, 11, 24),
     );
-    p.add(Shape::line(pts, Stroke::new(2.0_f32, CALREC_AMBER)));
+    p.add(Shape::line(pts, Stroke::new(2.0_f32, ACCENT_AMBER)));
 
     // Threshold vertical guide ticks
     if comp_on {
@@ -1465,7 +1465,7 @@ pub fn calrec_dynamics_curve(
     let in_clamped = (live_in_db as f64).clamp(-60.0, 0.0);
     let out_clamped = (eval_transfer(in_clamped) - live_gr_db.abs() as f64 * 0.25).clamp(-60.0, 0.0);
     let op = Pos2::new(to_x(in_clamped), to_y(out_clamped));
-    p.circle_filled(op, 4.0, CALREC_BLUE_BRIGHT);
+    p.circle_filled(op, 4.0, ACCENT_BLUE_BRIGHT);
     p.circle_stroke(op, 5.5, Stroke::new(1.0_f32, Color32::WHITE));
 
     p.text(
@@ -1473,15 +1473,15 @@ pub fn calrec_dynamics_curve(
         Align2::LEFT_CENTER,
         title,
         FontId::monospace(8.5),
-        CALREC_AMBER,
+        ACCENT_AMBER,
     );
 }
 
-/// Interactive Calrec Parametric EQ Screen with translucent curve fill, RTA overlay,
+/// Interactive Parametric EQ Screen with translucent curve fill, RTA overlay,
 /// and direct node drag-and-drop (`b.frequency` & `b.gain_db`).
 /// Returns `(changed, Option<clicked_band_index>)`.
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_eq_plot_interactive(
+pub fn console_eq_plot_interactive(
     ui: &mut Ui,
     height: f32,
     rta_freqs: &[f32],
@@ -1538,7 +1538,7 @@ pub fn calrec_eq_plot_interactive(
         let hit_rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(16.0));
         let hresp = ui.interact(
             hit_rect,
-            ui.id().with(("calrec_eq_node", idx)),
+            ui.id().with(("console_eq_node", idx)),
             if locked { Sense::hover() } else { Sense::click_and_drag() },
         );
         if hresp.hovered() || hresp.dragged() {
@@ -1651,7 +1651,7 @@ pub fn calrec_eq_plot_interactive(
         let col = if is_hov {
             Color32::WHITE
         } else if active {
-            CALREC_BLUE_BRIGHT
+            ACCENT_BLUE_BRIGHT
         } else if in_bank {
             curve_color
         } else {
@@ -1689,7 +1689,7 @@ pub fn calrec_eq_plot_interactive(
 }
 
 /// Read-only frequency + live RTA plot (used in Clarity Kitchen Master Bus RTA).
-pub fn calrec_rta_plot(
+pub fn console_rta_plot(
     ui: &mut Ui,
     height: f32,
     rta_freqs: &[f32],
@@ -1765,7 +1765,7 @@ pub fn calrec_rta_plot(
 
 /// Compact live frequency response graph for Input Channel 3-Band EQ + HPF.
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_channel_eq_mini_plot(
+pub fn console_channel_eq_mini_plot(
     ui: &mut Ui,
     width: f32,
     height: f32,
@@ -1848,25 +1848,29 @@ pub fn calrec_channel_eq_mini_plot(
         y0,
         Color32::from_rgba_unmultiplied(0, 156, 230, 34),
     );
-    p.add(Shape::line(pts, Stroke::new(1.8_f32, CALREC_BLUE_BRIGHT)));
+    p.add(Shape::line(pts, Stroke::new(1.8_f32, ACCENT_BLUE_BRIGHT)));
     p.text(
         Pos2::new(rect.left() + 7.0, rect.top() + 8.0),
         Align2::LEFT_CENTER,
         "HPF + 3-BAND RESPONSE",
         FontId::monospace(8.0),
-        CALREC_BLUE_BRIGHT,
+        ACCENT_BLUE_BRIGHT,
     );
 }
 
-/// Dual-axis Magnitude (`-24..+6 dB`, shaded passband) + Acoustic Phase (`-180..+180 deg`) plot.
+/// Overlay curve descriptor `(short_label, line_color, (freq_hz, mag_db)_points)` for multi-output crossover graphs.
+pub type XoverCurveOverlay<'a> = (&'a str, Color32, Vec<(f32, f32)>);
+
+/// Dual-axis Magnitude (`-24..+12 dB`, multi-output passband overlay) + Acoustic Phase (`-180..+180 deg`) plot.
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_xover_mag_phase_graph(
+pub fn console_xover_mag_phase_graph(
     ui: &mut Ui,
     height: f32,
     rta_freqs: &[f32],
     rta_post_db: &[f32],
     mag_db: &[(f32, f32)],
     phase_deg: &[(f32, f32)],
+    extra_mag_curves: &[XoverCurveOverlay<'_>],
     mag_color: Color32,
     phase_color: Color32,
     title: &str,
@@ -1911,9 +1915,10 @@ pub fn calrec_xover_mag_phase_graph(
         (-12.0, "-60"),
         (-6.0, "0"),
         (0.0, "+60"),
-        (6.0, "+180"),
+        (6.0, "+120"),
+        (12.0, "+180"),
     ] {
-        let norm = (db + 24.0) / 30.0;
+        let norm = (db + 24.0) / 36.0;
         let y = plot.bottom() - norm * plot.height();
         p.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
@@ -1924,7 +1929,7 @@ pub fn calrec_xover_mag_phase_graph(
             Pos2::new(rect.right() - 19.0, y),
             Align2::CENTER_CENTER,
             format!("{deg}d"),
-            FontId::monospace(8.0),
+            FontId::monospace(7.5),
             Color32::from_rgba_unmultiplied(phase_color.r(), phase_color.g(), phase_color.b(), 180),
         );
     }
@@ -1945,6 +1950,29 @@ pub fn calrec_xover_mag_phase_graph(
         }
     }
 
+    // Secondary physical outputs passband curves (so engineers see sub + tops + fill together!)
+    for &(_, col, ref curve) in extra_mag_curves {
+        if curve.len() >= 2 {
+            let pts: Vec<Pos2> = curve
+                .iter()
+                .map(|&(hz, db)| {
+                    let norm = ((db.clamp(-24.0, 12.0) + 24.0) / 36.0).clamp(0.0, 1.0);
+                    Pos2::new(hz_to_x(hz), plot.bottom() - norm * plot.height())
+                })
+                .collect();
+            paint_curve_area_fill(
+                p,
+                &pts,
+                plot.bottom(),
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 16),
+            );
+            p.add(Shape::line(
+                pts,
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 175)),
+            ));
+        }
+    }
+
     // Phase response (-180..+180 deg, split cleanly at wrap jumps)
     if phase_deg.len() >= 2 {
         let mut seg = Vec::with_capacity(phase_deg.len());
@@ -1952,7 +1980,7 @@ pub fn calrec_xover_mag_phase_graph(
         let ph_col = Color32::from_rgba_unmultiplied(phase_color.r(), phase_color.g(), phase_color.b(), 195);
         for &(hz, deg) in phase_deg {
             if (deg - prev_deg).abs() > 150.0 && seg.len() >= 2 {
-                p.add(Shape::line(std::mem::take(&mut seg), Stroke::new(1.5_f32, ph_col)));
+                p.add(Shape::line(std::mem::take(&mut seg), Stroke::new(1.4_f32, ph_col)));
             } else if (deg - prev_deg).abs() > 150.0 {
                 seg.clear();
             }
@@ -1961,7 +1989,7 @@ pub fn calrec_xover_mag_phase_graph(
             prev_deg = deg;
         }
         if seg.len() >= 2 {
-            p.add(Shape::line(seg, Stroke::new(1.5_f32, ph_col)));
+            p.add(Shape::line(seg, Stroke::new(1.4_f32, ph_col)));
         }
     }
 
@@ -1969,7 +1997,7 @@ pub fn calrec_xover_mag_phase_graph(
         let pts: Vec<Pos2> = mag_db
             .iter()
             .map(|&(hz, db)| {
-                let norm = ((db.clamp(-24.0, 6.0) + 24.0) / 30.0).clamp(0.0, 1.0);
+                let norm = ((db.clamp(-24.0, 12.0) + 24.0) / 36.0).clamp(0.0, 1.0);
                 Pos2::new(hz_to_x(hz), plot.bottom() - norm * plot.height())
             })
             .collect();
@@ -1977,17 +2005,31 @@ pub fn calrec_xover_mag_phase_graph(
             p,
             &pts,
             plot.bottom(),
-            Color32::from_rgba_unmultiplied(mag_color.r(), mag_color.g(), mag_color.b(), 30),
+            Color32::from_rgba_unmultiplied(mag_color.r(), mag_color.g(), mag_color.b(), 34),
         );
-        p.add(Shape::line(pts, Stroke::new(2.3_f32, mag_color)));
+        p.add(Shape::line(pts, Stroke::new(2.4_f32, mag_color)));
     }
 
-    p.text(Pos2::new(rect.left() + 10.0, rect.top() + 11.0), Align2::LEFT_CENTER, title, FontId::monospace(9.5), mag_color);
-    p.text(Pos2::new(rect.right() - 10.0, rect.top() + 11.0), Align2::RIGHT_CENTER, "MAG (dB) | PHASE (deg)", FontId::monospace(8.5), phase_color);
+    p.text(Pos2::new(rect.left() + 10.0, rect.top() + 11.0), Align2::LEFT_CENTER, title, FontId::monospace(9.0), mag_color);
+    if !extra_mag_curves.is_empty() {
+        let mut lx = plot.right() - 6.0;
+        for &(lbl, col, _) in extra_mag_curves.iter().rev().take(4) {
+            let g = p.layout_no_wrap(lbl.to_string(), FontId::monospace(7.5), col);
+            let bw = g.size().x + 8.0;
+            lx -= bw + 4.0;
+            if lx < rect.left() + 260.0 {
+                break;
+            }
+            let pill = Rect::from_min_size(Pos2::new(lx, rect.top() + 4.0), Vec2::new(bw, 13.0));
+            p.rect_filled(pill, CornerRadius::same(2), Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 24));
+            p.text(pill.center(), Align2::CENTER_CENTER, lbl, FontId::monospace(7.5), col);
+        }
+    }
+    p.text(Pos2::new(rect.right() - 10.0, rect.top() + 11.0), Align2::RIGHT_CENTER, "MAG | PHASE", FontId::monospace(8.0), phase_color);
 }
 
 /// Room Calibration Response Graph (Measured = Amber, Target = Steel Gray, TuneEQ Predicted = Emerald).
-pub fn calrec_calibration_graph(
+pub fn console_calibration_graph(
     ui: &mut Ui,
     height: f32,
     freqs_hz: &[f64],
@@ -2048,15 +2090,15 @@ pub fn calrec_calibration_graph(
         }
     };
     draw_curve(target_db, TEXT_SECONDARY, 1.4);
-    draw_curve(measured_db, CALREC_AMBER, 2.0);
-    draw_curve(predicted_db, CALREC_EMERALD, 2.4);
+    draw_curve(measured_db, ACCENT_AMBER, 2.0);
+    draw_curve(predicted_db, ACCENT_EMERALD, 2.4);
 
     p.text(
         Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
         Align2::LEFT_CENTER,
         "MEASURED (AMBER)  |  TARGET (STEEL)  |  TuneEQ PREDICTED (EMERALD)",
         FontId::monospace(9.0),
-        CALREC_BLUE_BRIGHT,
+        ACCENT_BLUE_BRIGHT,
     );
 }
 
@@ -2078,15 +2120,15 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 fn spectrum_ramp_color(norm: f32) -> Color32 {
     let n = norm.clamp(0.0, 1.0);
     if n < 0.32 {
-        lerp_color(Color32::from_rgb(0, 118, 145), CALREC_TEAL, n / 0.32)
+        lerp_color(Color32::from_rgb(0, 118, 145), ACCENT_TEAL, n / 0.32)
     } else if n < 0.62 {
-        lerp_color(CALREC_TEAL, CALREC_EMERALD, (n - 0.32) / 0.30)
+        lerp_color(ACCENT_TEAL, ACCENT_EMERALD, (n - 0.32) / 0.30)
     } else if n < 0.80 {
-        lerp_color(CALREC_EMERALD, CALREC_YELLOW, (n - 0.62) / 0.18)
+        lerp_color(ACCENT_EMERALD, ACCENT_YELLOW, (n - 0.62) / 0.18)
     } else if n < 0.92 {
-        lerp_color(CALREC_YELLOW, CALREC_AMBER, (n - 0.80) / 0.12)
+        lerp_color(ACCENT_YELLOW, ACCENT_AMBER, (n - 0.80) / 0.12)
     } else {
-        lerp_color(CALREC_AMBER, CALREC_CRIMSON, (n - 0.92) / 0.08)
+        lerp_color(ACCENT_AMBER, ACCENT_CRIMSON, (n - 0.92) / 0.08)
     }
 }
 
@@ -2128,9 +2170,9 @@ fn freq_note_name(hz: f32) -> String {
     format!("{note}{oct}")
 }
 
-/// Broadcast 31-Band 1/3-Octave Calrec Spectrum Bridge (`0 = HYBRID`, `1 = CURVE`, `2 = SEG LED`)
+/// Broadcast 31-Band 1/3-Octave Spectrum Bridge (`0 = HYBRID`, `1 = CURVE`, `2 = SEG LED`)
 /// with spectral balance zones, smooth peak-hold ribbon, and interactive hover crosshair readout.
-pub fn calrec_spectrum_bridge(
+pub fn console_spectrum_bridge(
     ui: &mut Ui,
     width: f32,
     height: f32,
@@ -2163,11 +2205,11 @@ pub fn calrec_spectrum_bridge(
 
     // Top spectral tonal-balance zone strip (SUB | BASS | MID | PRESENCE | AIR)
     for &(b_start, b_end, lbl, zcol) in &[
-        (0usize, 5usize, "SUB", CALREC_AMBER),
-        (5, 11, "BASS", CALREC_YELLOW),
-        (11, 20, "MID", CALREC_TEAL),
-        (20, 25, "PRES", CALREC_BLUE_BRIGHT),
-        (25, 31, "AIR", CALREC_EMERALD),
+        (0usize, 5usize, "SUB", ACCENT_AMBER),
+        (5, 11, "BASS", ACCENT_YELLOW),
+        (11, 20, "MID", ACCENT_TEAL),
+        (20, 25, "PRES", ACCENT_BLUE_BRIGHT),
+        (25, 31, "AIR", ACCENT_EMERALD),
     ] {
         let zx0 = col_x(b_start);
         let zx1 = col_x(b_end - 1) + bar_w;
@@ -2273,7 +2315,7 @@ pub fn calrec_spectrum_bridge(
                 let r_frac = (r as f32 + 1.0) / brick_rows as f32;
                 let base = spectrum_ramp_color(r_frac);
                 let col = if peaks_db[i] > -70.0 && r == peak_row && mode == 2 {
-                    CALREC_BLUE_BRIGHT
+                    ACCENT_BLUE_BRIGHT
                 } else if r < lit_rows {
                     let alpha = if is_hovered { 255 } else if mode == 0 { 200 } else { 235 };
                     Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha)
@@ -2299,7 +2341,7 @@ pub fn calrec_spectrum_bridge(
             smooth_peaks,
             Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(165, 230, 255, 165)),
         ));
-        p.add(Shape::line(smooth_live, Stroke::new(2.1_f32, CALREC_BLUE_BRIGHT)));
+        p.add(Shape::line(smooth_live, Stroke::new(2.1_f32, ACCENT_BLUE_BRIGHT)));
     } else if mode == 0 {
         let smooth_live = smooth_polyline(&live_nodes);
         let smooth_peaks = smooth_polyline(&peak_nodes);
@@ -2338,7 +2380,7 @@ pub fn calrec_spectrum_bridge(
             Align2::CENTER_CENTER,
             txt,
             FontId::monospace(8.0),
-            if active_tick { CALREC_BLUE_BRIGHT } else { TEXT_MUTED },
+            if active_tick { ACCENT_BLUE_BRIGHT } else { TEXT_MUTED },
         );
     }
 
@@ -2353,7 +2395,7 @@ pub fn calrec_spectrum_bridge(
             [Pos2::new(plot.left(), pointer_pos.y), Pos2::new(plot.right(), pointer_pos.y)],
             Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(56, 196, 255, 75)),
         );
-        p.circle_filled(node, 3.2, CALREC_BLUE_BRIGHT);
+        p.circle_filled(node, 3.2, ACCENT_BLUE_BRIGHT);
 
         let hz = SPECTRUM_BANDS_HZ[hb];
         let hz_txt = if hz >= 1000.0 {
@@ -2375,17 +2417,17 @@ pub fn calrec_spectrum_bridge(
             Vec2::new(bw, 16.0),
         );
         p.rect_filled(pill, CornerRadius::same(3), Color32::from_rgba_unmultiplied(9, 12, 17, 232));
-        p.rect_stroke(pill, CornerRadius::same(3), Stroke::new(1.0_f32, CALREC_BLUE_BRIGHT), egui::StrokeKind::Inside);
+        p.rect_stroke(pill, CornerRadius::same(3), Stroke::new(1.0_f32, ACCENT_BLUE_BRIGHT), egui::StrokeKind::Inside);
         p.galley(Pos2::new(pill.left() + 6.0, pill.center().y - galley.size().y * 0.5), galley, TEXT_PRIMARY);
     }
 }
 
 // ---------------------------------------------------------------------------
-// 8. Calrec Telemetry KPI Tiles, Metric Wells & Perf Bars
+// 8. Telemetry KPI Tiles, Metric Wells & Perf Bars
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub fn calrec_kpi_tile(
+pub fn console_kpi_tile(
     ui: &mut Ui,
     title: &str,
     big_val: &str,
@@ -2407,7 +2449,7 @@ pub fn calrec_kpi_tile(
         Stroke::new(1.0_f32, BORDER_HAIRLINE),
         egui::StrokeKind::Inside,
     );
-    // 2px Calrec top accent bar
+    // 2px top accent bar
     p.rect_filled(
         Rect::from_min_max(
             Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
@@ -2485,7 +2527,7 @@ pub fn calrec_kpi_tile(
     }
 }
 
-pub fn calrec_metric_well(
+pub fn console_metric_well(
     ui: &mut Ui,
     label: &str,
     value: &str,
@@ -2523,7 +2565,7 @@ pub fn calrec_metric_well(
     );
 }
 
-pub fn calrec_perf_bar(ui: &mut Ui, label: &str, value_txt: &str, frac: f32, accent: Color32) {
+pub fn console_perf_bar(ui: &mut Ui, label: &str, value_txt: &str, frac: f32, accent: Color32) {
     let w = ui.available_width().max(110.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
     let p = ui.painter();
@@ -2540,7 +2582,7 @@ pub fn calrec_perf_bar(ui: &mut Ui, label: &str, value_txt: &str, frac: f32, acc
 }
 
 /// Horizontal EBU R128 / ATSC A/85 Loudness Bar (`-48..0 LUFS`) with target reference tick.
-pub fn calrec_loudness_bar(
+pub fn console_loudness_bar(
     ui: &mut Ui,
     label: &str,
     lufs: f32,
@@ -2578,11 +2620,11 @@ pub fn calrec_loudness_bar(
             let norm = ((lufs + 48.0) / 48.0).clamp(0.0, 1.0);
             let diff = lufs - target_lufs;
             let col = if diff > 2.0 {
-                CALREC_CRIMSON
+                ACCENT_CRIMSON
             } else if diff.abs() <= 2.0 {
-                CALREC_EMERALD
+                ACCENT_EMERALD
             } else {
-                CALREC_BLUE_BRIGHT
+                ACCENT_BLUE_BRIGHT
             };
             p.rect_filled(
                 Rect::from_min_size(bar.min, Vec2::new(bar.width() * norm, bar.height())),
@@ -2595,7 +2637,7 @@ pub fn calrec_loudness_bar(
         let tx = bar.left() + tn * bar.width();
         p.line_segment(
             [Pos2::new(tx, bar.top() - 3.0), Pos2::new(tx, bar.bottom() + 3.0)],
-            Stroke::new(1.5_f32, CALREC_YELLOW),
+            Stroke::new(1.5_f32, ACCENT_YELLOW),
         );
     }
 
@@ -2614,7 +2656,7 @@ pub fn calrec_loudness_bar(
 }
 
 /// Live scrolling Loudness Compliance trend trace (`-48..0 LUFS`) with +/-2 LU target band.
-pub fn calrec_loudness_history_graph(
+pub fn console_loudness_history_graph(
     ui: &mut Ui,
     width: f32,
     height: f32,
@@ -2656,7 +2698,7 @@ pub fn calrec_loudness_history_graph(
     }
 
     let yt = to_y(target_lufs);
-    p.line_segment([Pos2::new(plot.left(), yt), Pos2::new(plot.right(), yt)], Stroke::new(1.2_f32, CALREC_YELLOW));
+    p.line_segment([Pos2::new(plot.left(), yt), Pos2::new(plot.right(), yt)], Stroke::new(1.2_f32, ACCENT_YELLOW));
 
     if history_lufs.len() >= 2 {
         let n = history_lufs.len();
@@ -2674,7 +2716,7 @@ pub fn calrec_loudness_history_graph(
             plot.bottom(),
             Color32::from_rgba_unmultiplied(0, 156, 230, 28),
         );
-        p.add(Shape::line(pts, Stroke::new(1.8_f32, CALREC_BLUE_BRIGHT)));
+        p.add(Shape::line(pts, Stroke::new(1.8_f32, ACCENT_BLUE_BRIGHT)));
     }
 
     p.text(
@@ -2682,19 +2724,19 @@ pub fn calrec_loudness_history_graph(
         Align2::LEFT_CENTER,
         format!("LOUDNESS HISTORY  |  TARGET {target_lufs:.0} LUFS"),
         FontId::monospace(8.5),
-        CALREC_YELLOW,
+        ACCENT_YELLOW,
     );
 }
 
 // ---------------------------------------------------------------------------
-// 9. Calrec Brand Emblem & Left Navigation Spine
+// 9. Brand Emblem & Left Navigation Spine
 // ---------------------------------------------------------------------------
 
-pub fn calrec_brand_badge(ui: &mut Ui) {
+pub fn console_brand_badge(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(4), BG_OLED_WELL);
-    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.2_f32, CALREC_BLUE), egui::StrokeKind::Inside);
+    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.2_f32, ACCENT_BLUE), egui::StrokeKind::Inside);
     let cy = rect.center().y;
     let pts = [
         Pos2::new(rect.left() + 4.0, cy),
@@ -2705,7 +2747,7 @@ pub fn calrec_brand_badge(ui: &mut Ui) {
         Pos2::new(rect.left() + 20.0, cy + 3.5),
         Pos2::new(rect.right() - 4.0, cy),
     ];
-    p.add(Shape::line(pts.to_vec(), Stroke::new(1.9_f32, CALREC_BLUE_BRIGHT)));
+    p.add(Shape::line(pts.to_vec(), Stroke::new(1.9_f32, ACCENT_BLUE_BRIGHT)));
 }
 
 fn paint_nav_icon(p: &egui::Painter, c: Pos2, kind: usize, col: Color32) {
@@ -2808,8 +2850,8 @@ fn paint_nav_icon(p: &egui::Painter, c: Pos2, kind: usize, col: Color32) {
     }
 }
 
-/// Calrec Left Bezel Navigation Spine (`76 px` fixed width, 9 workspaces + CAL + SAFE, zero scroll).
-pub fn calrec_nav_spine(
+/// Left Bezel Navigation Spine (`76 px` fixed width, 9 workspaces + CAL + SAFE, zero scroll).
+pub fn console_nav_spine(
     ui: &mut Ui,
     active: &mut ConsoleTab,
     open_calibration: &mut bool,
@@ -2830,14 +2872,14 @@ pub fn calrec_nav_spine(
             if is_act {
                 p.rect_filled(rect, CornerRadius::same(4), BG_PANEL_RAISED);
                 p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, BORDER_SPECULAR), egui::StrokeKind::Inside);
-                // 3px glowing Calrec Blue left edge indicator bar
+                // 3px glowing Blue left edge indicator bar
                 p.rect_filled(
                     Rect::from_min_max(
                         Pos2::new(rect.left() + 1.0, rect.top() + 4.0),
                         Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0),
                     ),
                     CornerRadius::same(1),
-                    CALREC_BLUE,
+                    ACCENT_BLUE,
                 );
             } else if resp.hovered() {
                 p.rect_filled(rect, CornerRadius::same(4), BG_PANEL);
@@ -2850,7 +2892,7 @@ pub fn calrec_nav_spine(
             } else {
                 TEXT_SECONDARY
             };
-            paint_nav_icon(p, Pos2::new(rect.center().x + 1.0, rect.top() + 14.5), i, if is_act { CALREC_BLUE_BRIGHT } else { fg });
+            paint_nav_icon(p, Pos2::new(rect.center().x + 1.0, rect.top() + 14.5), i, if is_act { ACCENT_BLUE_BRIGHT } else { fg });
             let short_lbl = match tab {
                 ConsoleTab::Overview => "OVERVIEW",
                 ConsoleTab::Meters => "METERS",
@@ -2887,7 +2929,7 @@ pub fn calrec_nav_spine(
         if cresp.hovered() {
             p.rect_filled(crect, CornerRadius::same(4), BG_PANEL);
         }
-        let ccol = if cresp.hovered() { CALREC_TEAL } else { TEXT_SECONDARY };
+        let ccol = if cresp.hovered() { ACCENT_TEAL } else { TEXT_SECONDARY };
         paint_nav_icon(p, Pos2::new(crect.center().x, crect.top() + 13.5), 9, ccol);
         p.text(Pos2::new(crect.center().x, crect.bottom() - 7.5), Align2::CENTER_CENTER, "CAL", FontId::monospace(8.0), ccol);
 
@@ -2899,11 +2941,11 @@ pub fn calrec_nav_spine(
         let p = ui.painter();
         if *locked {
             p.rect_filled(lrect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(245, 158, 11, 38));
-            p.rect_stroke(lrect, CornerRadius::same(4), Stroke::new(1.0_f32, CALREC_AMBER), egui::StrokeKind::Inside);
+            p.rect_stroke(lrect, CornerRadius::same(4), Stroke::new(1.0_f32, ACCENT_AMBER), egui::StrokeKind::Inside);
         } else if lresp.hovered() {
             p.rect_filled(lrect, CornerRadius::same(4), BG_PANEL);
         }
-        let lcol = if *locked { CALREC_AMBER } else { TEXT_SECONDARY };
+        let lcol = if *locked { ACCENT_AMBER } else { TEXT_SECONDARY };
         paint_nav_icon(p, Pos2::new(lrect.center().x, lrect.top() + 13.5), 10, lcol);
         p.text(
             Pos2::new(lrect.center().x, lrect.bottom() - 7.5),

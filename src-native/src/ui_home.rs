@@ -1,6 +1,6 @@
-//! `Overview` — Calrec Assist Broadcast Console Overview & Upstand Meter Bridge.
+//! `Overview` — HKM Broadcast Broadcast Console Overview & Upstand Meter Bridge.
 //!
-//! Zero `ScrollArea`, strict `calrec_panel` / `calrec_well` layout, 100% real stereo L/R
+//! Zero `ScrollArea`, strict `console_panel` / `console_well` layout, 100% real stereo L/R
 //! and per-channel telemetry with live acoustic protection tallies.
 
 use crate::engine::analyzer::SignalTelemetry;
@@ -199,18 +199,18 @@ pub fn render_overview_dashboard(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                if calrec_tactile_button(ui, "UNITY RESET", false, CALREC_AMBER, locked).clicked() {
+                if console_tactile_button(ui, "UNITY RESET", false, ACCENT_AMBER, locked).clicked() {
                     act.reset_unity = true;
                 }
-                if calrec_tactile_button(ui, "STORE", false, CALREC_BLUE, false).clicked() {
+                if console_tactile_button(ui, "STORE", false, ACCENT_BLUE, false).clicked() {
                     act.save_now = true;
                 }
                 let zl = state.zero_latency_mode;
-                if calrec_tactile_button(
+                if console_tactile_button(
                     ui,
                     if zl { "0.0ms LIVE" } else { "5ms LA" },
                     zl,
-                    if zl { CALREC_EMERALD } else { CALREC_AMBER },
+                    if zl { ACCENT_EMERALD } else { ACCENT_AMBER },
                     locked,
                 )
                 .clicked()
@@ -225,7 +225,7 @@ pub fn render_overview_dashboard(
     ui.add_space(gap);
 
     // -----------------------------------------------------------------------
-    // 2. ROW 1: 4 CALREC TELEMETRY KPI TILES (`78 px`)
+    // 2. ROW 1: 4 TELEMETRY KPI TILES (`78 px`)
     // -----------------------------------------------------------------------
     let kpi_h = 78.0_f32;
     let kpi_w = ((total_w - gap * 3.0) / 4.0).max(140.0);
@@ -254,52 +254,52 @@ pub fn render_overview_dashboard(
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        calrec_kpi_tile(
+        console_kpi_tile(
             ui,
             "ACTIVE PATHS",
             &format!("{active_ch}"),
             &format!("/{total_ch} IN"),
             &format!("{routed_out}/{total_out} SPK"),
-            CALREC_TEAL,
+            ACCENT_TEAL,
             &hist.signal,
-            CALREC_TEAL,
+            ACCENT_TEAL,
             kpi_w,
             kpi_h,
         );
-        calrec_kpi_tile(
+        console_kpi_tile(
             ui,
             "DSP CORE LOAD",
             &format!("{dsp_pct:.1}"),
             "%",
             if state.dsp_bypassed { "BYPASS" } else { "64-BIT" },
-            if state.dsp_bypassed { CALREC_AMBER } else { CALREC_BLUE_BRIGHT },
+            if state.dsp_bypassed { ACCENT_AMBER } else { ACCENT_BLUE_BRIGHT },
             &hist.dsp_load,
-            CALREC_BLUE,
+            ACCENT_BLUE,
             kpi_w,
             kpi_h,
         );
-        calrec_kpi_tile(
+        console_kpi_tile(
             ui,
             "DSP LATENCY",
             &format!("{dsp_ms:.2}"),
             "ms",
             if dsp_ms <= 0.01 { "0.00ms LIVE" } else { "INTENTIONAL" },
-            if dsp_ms <= 0.01 { CALREC_EMERALD } else { CALREC_AMBER },
+            if dsp_ms <= 0.01 { ACCENT_EMERALD } else { ACCENT_AMBER },
             &hist.latency,
-            if dsp_ms <= 0.01 { CALREC_EMERALD } else { CALREC_AMBER },
+            if dsp_ms <= 0.01 { ACCENT_EMERALD } else { ACCENT_AMBER },
             kpi_w,
             kpi_h,
         );
         let healthy = diag.deadline_misses == 0 && diag.clip_samples == 0;
-        calrec_kpi_tile(
+        console_kpi_tile(
             ui,
             "INTEGRITY / RAM",
             &format!("{ram_mb:.0}"),
             "MB",
             if healthy { "0 DROPS" } else { "FAULT" },
-            if healthy { CALREC_EMERALD } else { CALREC_CRIMSON },
+            if healthy { ACCENT_EMERALD } else { ACCENT_CRIMSON },
             &hist.memory,
-            if healthy { CALREC_EMERALD } else { CALREC_CRIMSON },
+            if healthy { ACCENT_EMERALD } else { ACCENT_CRIMSON },
             kpi_w,
             kpi_h,
         );
@@ -319,7 +319,7 @@ pub fn render_overview_dashboard(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
 
-        calrec_panel(ui, left_w, mid_h, Some(CALREC_BLUE), |ui| {
+        console_panel(ui, left_w, mid_h, Some(ACCENT_BLUE), |ui| {
             let iw = ui.available_width();
             ui.allocate_ui_with_layout(
                 Vec2::new(iw, 22.0),
@@ -339,38 +339,38 @@ pub fn render_overview_dashboard(
                                 .monospace()
                                 .size(9.0)
                                 .strong()
-                                .color(if engine_running { CALREC_CRIMSON } else { TEXT_MUTED }),
+                                .color(if engine_running { ACCENT_CRIMSON } else { TEXT_MUTED }),
                         );
                         ui.label(
                             RichText::new(if state.clarity.enabled { "CLARITY ON" } else { "FLAT BUS" })
                                 .monospace()
                                 .size(8.5)
-                                .color(CALREC_TEAL),
+                                .color(ACCENT_TEAL),
                         );
                         for &(m, lbl) in &[(2u8, "LED"), (1u8, "CRV"), (0u8, "HYB")] {
-                            if calrec_tactile_button(ui, lbl, state.spectrum_mode == m, CALREC_BLUE, false).clicked() {
+                            if console_tactile_button(ui, lbl, state.spectrum_mode == m, ACCENT_BLUE, false).clicked() {
                                 state.spectrum_mode = m;
                                 act.changed = true;
                             }
                         }
                         if telemetry.mud_risk.detected {
-                            ui.label(RichText::new("MUD").monospace().size(8.5).strong().color(CALREC_YELLOW));
+                            ui.label(RichText::new("MUD").monospace().size(8.5).strong().color(ACCENT_YELLOW));
                         }
                         if telemetry.hum_risk.detected {
-                            ui.label(RichText::new("HUM").monospace().size(8.5).strong().color(CALREC_AMBER));
+                            ui.label(RichText::new("HUM").monospace().size(8.5).strong().color(ACCENT_AMBER));
                         }
                         if telemetry.feedback_risk.detected {
-                            ui.label(RichText::new("FBK").monospace().size(8.5).strong().color(CALREC_CRIMSON));
+                            ui.label(RichText::new("FBK").monospace().size(8.5).strong().color(ACCENT_CRIMSON));
                         }
                     });
                 },
             );
             ui.add_space(4.0);
             let plot_h = (mid_h - 48.0).max(100.0);
-            calrec_spectrum_bridge(ui, iw, plot_h, &hist.spec_bars_db, &hist.spec_peaks_db, state.spectrum_mode);
+            console_spectrum_bridge(ui, iw, plot_h, &hist.spec_bars_db, &hist.spec_peaks_db, state.spectrum_mode);
         });
 
-        calrec_panel(ui, right_w, mid_h, Some(CALREC_CRIMSON), |ui| {
+        console_panel(ui, right_w, mid_h, Some(ACCENT_CRIMSON), |ui| {
             let iw = ui.available_width();
             ui.allocate_ui_with_layout(
                 Vec2::new(iw, 20.0),
@@ -384,7 +384,7 @@ pub fn render_overview_dashboard(
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if calrec_tactile_button(ui, "METERS", false, CALREC_BLUE, false).clicked() {
+                        if console_tactile_button(ui, "METERS", false, ACCENT_BLUE, false).clicked() {
                             act.navigate_to = Some(ConsoleTab::Meters);
                         }
                     });
@@ -412,7 +412,7 @@ pub fn render_overview_dashboard(
             } else {
                 0.0
             };
-            calrec_broadcast_lr_meter(ui, iw, meter_h, post_l, post_r, pk_l, pk_r, total_gr, true);
+            console_broadcast_lr_meter(ui, iw, meter_h, post_l, post_r, pk_l, pk_r, total_gr, true);
 
             ui.add_space(4.0);
             let tile_w = ((iw - 6.0) * 0.5).max(76.0);
@@ -436,14 +436,14 @@ pub fn render_overview_dashboard(
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                calrec_metric_well(ui, "PEAK L", &fmt_db(pk_l), "dBFS", TEXT_PRIMARY, tile_w, 36.0);
-                calrec_metric_well(ui, "PEAK R", &fmt_db(pk_r), "dBFS", TEXT_PRIMARY, tile_w, 36.0);
+                console_metric_well(ui, "PEAK L", &fmt_db(pk_l), "dBFS", TEXT_PRIMARY, tile_w, 36.0);
+                console_metric_well(ui, "PEAK R", &fmt_db(pk_r), "dBFS", TEXT_PRIMARY, tile_w, 36.0);
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                calrec_metric_well(ui, "LUFS-S", &lufs_s, "LU", CALREC_YELLOW, tile_w, 36.0);
-                calrec_metric_well(ui, "TRUE PEAK", &tp_s, "dBTP", CALREC_TEAL, tile_w, 36.0);
+                console_metric_well(ui, "LUFS-S", &lufs_s, "LU", ACCENT_YELLOW, tile_w, 36.0);
+                console_metric_well(ui, "TRUE PEAK", &tp_s, "dBTP", ACCENT_TEAL, tile_w, 36.0);
             });
         });
     });
@@ -456,7 +456,7 @@ pub fn render_overview_dashboard(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
 
-        calrec_panel(ui, left_w, bot_h, Some(CALREC_TEAL), |ui| {
+        console_panel(ui, left_w, bot_h, Some(ACCENT_TEAL), |ui| {
             let iw = ui.available_width();
             ui.allocate_ui_with_layout(
                 Vec2::new(iw, 22.0),
@@ -470,11 +470,11 @@ pub fn render_overview_dashboard(
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if calrec_tactile_button(ui, "FADER BANK", false, CALREC_BLUE, false).clicked() {
+                        if console_tactile_button(ui, "FADER BANK", false, ACCENT_BLUE, false).clicked() {
                             act.navigate_to = Some(ConsoleTab::Inputs);
                         }
                         if state.channels.iter().any(|c| c.solo) {
-                            ui.label(RichText::new("PFL ACTIVE").monospace().size(9.0).strong().color(CALREC_AMBER));
+                            ui.label(RichText::new("PFL ACTIVE").monospace().size(9.0).strong().color(ACCENT_AMBER));
                         }
                     });
                 },
@@ -496,7 +496,7 @@ pub fn render_overview_dashboard(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
                     for (idx, ch) in state.channels.iter_mut().enumerate().take(n_ch) {
-                        let ch_col = calrec_strip_color(&ch.color_tag);
+                        let ch_col = strip_palette_color(&ch.color_tag);
                         let ch_rms = if engine_running && !ch.mute {
                             meters.channel_rms_db.get(idx).copied().unwrap_or(meters.pre_rms_db)
                         } else {
@@ -507,7 +507,7 @@ pub fn render_overview_dashboard(
                         } else {
                             -60.0
                         };
-                        calrec_well(ui, strip_w, strip_h, BORDER_HAIRLINE, |ui| {
+                        console_well(ui, strip_w, strip_h, BORDER_HAIRLINE, |ui| {
                             let sw = ui.available_width();
                             ui.horizontal(|ui| {
                                 let short = if ch.name.chars().count() > 13 {
@@ -539,23 +539,23 @@ pub fn render_overview_dashboard(
                                 });
                             });
                             ui.add_space(2.0);
-                            calrec_horizontal_led_meter(ui, ch_rms, ch_pk, sw, 5.5, 14);
+                            console_horizontal_led_meter(ui, ch_rms, ch_pk, sw, 5.5, 14);
                             ui.add_space(2.0);
-                            if calrec_horizontal_fader(ui, &mut ch.fader_db, -48.0, 12.0, 0.0, sw, ch_col, locked) {
+                            if console_horizontal_fader(ui, &mut ch.fader_db, -48.0, 12.0, 0.0, sw, ch_col, locked) {
                                 act.changed = true;
                             }
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
-                                if calrec_tactile_button(ui, "CUT", ch.mute, CALREC_CRIMSON, locked).clicked() {
+                                if console_tactile_button(ui, "CUT", ch.mute, ACCENT_CRIMSON, locked).clicked() {
                                     ch.mute = !ch.mute;
                                     act.changed = true;
                                 }
-                                if calrec_tactile_button(ui, "PFL", ch.solo, CALREC_AMBER, locked).clicked() {
+                                if console_tactile_button(ui, "PFL", ch.solo, ACCENT_AMBER, locked).clicked() {
                                     ch.solo = !ch.solo;
                                     act.changed = true;
                                 }
-                                if calrec_tactile_button(ui, "FX", ch.fx_enabled, CALREC_TEAL, locked).clicked() {
+                                if console_tactile_button(ui, "FX", ch.fx_enabled, ACCENT_TEAL, locked).clicked() {
                                     ch.fx_enabled = !ch.fx_enabled;
                                     act.changed = true;
                                 }
@@ -566,7 +566,7 @@ pub fn render_overview_dashboard(
             }
         });
 
-        calrec_panel(ui, right_w, bot_h, Some(CALREC_EMERALD), |ui| {
+        console_panel(ui, right_w, bot_h, Some(ACCENT_EMERALD), |ui| {
             let iw = ui.available_width();
             ui.allocate_ui_with_layout(
                 Vec2::new(iw, 20.0),
@@ -584,27 +584,27 @@ pub fn render_overview_dashboard(
                             RichText::new(format!("Avg {} / Pk {} us", diag.avg_exec_us, diag.max_exec_us))
                                 .monospace()
                                 .size(8.5)
-                                .color(CALREC_TEAL),
+                                .color(ACCENT_TEAL),
                         );
                     });
                 },
             );
 
             ui.add_space(3.0);
-            calrec_perf_bar(ui, "DSP CORE LOAD", &format!("{dsp_pct:.1}%"), dsp_pct / 100.0, CALREC_BLUE_BRIGHT);
+            console_perf_bar(ui, "DSP CORE LOAD", &format!("{dsp_pct:.1}%"), dsp_pct / 100.0, ACCENT_BLUE_BRIGHT);
             let headroom = if engine_running {
                 (1.0 - (dsp_pct / 100.0)).clamp(0.05, 1.0)
             } else {
                 1.0
             };
-            calrec_perf_bar(
+            console_perf_bar(
                 ui,
                 "CALLBACK HEADROOM",
                 &format!("{:.0}%", headroom * 100.0),
                 headroom,
-                CALREC_EMERALD,
+                ACCENT_EMERALD,
             );
-            calrec_perf_bar(
+            console_perf_bar(
                 ui,
                 "ROUTED SPEAKERS",
                 &format!("{routed_out} / {total_out}"),
@@ -613,22 +613,22 @@ pub fn render_overview_dashboard(
                 } else {
                     0.0
                 },
-                CALREC_TEAL,
+                ACCENT_TEAL,
             );
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                if calrec_tactile_button(ui, "PATCHBAY", false, CALREC_BLUE, false).clicked() {
+                if console_tactile_button(ui, "PATCHBAY", false, ACCENT_BLUE, false).clicked() {
                     act.navigate_to = Some(ConsoleTab::Routing);
                 }
-                if calrec_tactile_button(ui, "XOVER", false, CALREC_TEAL, false).clicked() {
+                if console_tactile_button(ui, "XOVER", false, ACCENT_TEAL, false).clicked() {
                     act.navigate_to = Some(ConsoleTab::Crossover);
                 }
-                if calrec_tactile_button(ui, "SHOWS", false, CALREC_AMBER, false).clicked() {
+                if console_tactile_button(ui, "SHOWS", false, ACCENT_AMBER, false).clicked() {
                     act.navigate_to = Some(ConsoleTab::Shows);
                 }
-                if calrec_tactile_button(ui, "CAL", false, CALREC_EMERALD, false).clicked() {
+                if console_tactile_button(ui, "CAL", false, ACCENT_EMERALD, false).clicked() {
                     act.open_calibration = true;
                 }
             });

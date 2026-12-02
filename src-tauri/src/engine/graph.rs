@@ -280,9 +280,9 @@ impl EngineGraph {
         let zone_slice = &cfg.zones[..cfg.zones.len().min(super::control::MAX_RAILS)];
         let main_zone_idx = zone_slice
             .iter()
-            .position(|z| z.role == "main-lr" && zone_sink(z) == active_sink)
-            .or_else(|| zone_slice.iter().position(|z| z.role == "main-lr"))
+            .position(|z| zone_sink(z) == active_sink && z.role == "main-lr")
             .or_else(|| zone_slice.iter().position(|z| zone_sink(z) == active_sink))
+            .or_else(|| zone_slice.iter().position(|z| z.role == "main-lr"))
             .unwrap_or(0);
 
         for (i, zone) in zone_slice.iter().enumerate() {
@@ -460,7 +460,7 @@ impl EngineGraph {
             }
         }
 
-        // 1b. Calrec Broadcast Alignment Test Tone Oscillator (phase-continuous, smoothed)
+        // 1b. Broadcast Alignment Test Tone Oscillator (phase-continuous, smoothed)
         let tone_target = if cfg.monitor.test_tone_enabled {
             db_to_gain_f32(cfg.monitor.test_tone_db.clamp(-48.0, -3.0) as f32)
         } else {
@@ -547,12 +547,14 @@ impl EngineGraph {
             0.0
         };
         self.monitor_gain.set_target(mon_target);
+        let mon_start = self.monitor_gain.value();
         let a_mon = self.monitor_gain.sample_alpha(fs);
         self.monitor_feed.clear();
         for &(ml, mr) in self.master_out.iter() {
             let mg = self.monitor_gain.next_sample(a_mon) as f32;
             self.monitor_feed.push((ml * mg, mr * mg));
         }
+        let mon_end = self.monitor_gain.value();
 
         // 4. Zone Output Rails (process ONLY physically routed rails; O(1) silence meter for virtual!)
         let monitor_silent = block_peak_abs(&self.monitor_feed) < SILENCE_THRESH;
@@ -575,7 +577,7 @@ impl EngineGraph {
 
             if self.rails[rail_idx].is_matrix_enabled() {
                 // Independent N x M Matrix sub-mix from individual input strips,
-                // honoring Control Room Mute / Dim / Monitor Level cleanly!
+                // honoring per-sample smoothed Control Room Mute / Dim / Monitor Level (zero zipper!)
                 self.rails[rail_idx].mix_matrix_strips(
                     &self.strip_outs,
                     self.strip_count,
@@ -583,8 +585,10 @@ impl EngineGraph {
                     &mut self.rail_scratch,
                     fs,
                 );
-                let mg = self.monitor_gain.value();
-                for s in self.rail_scratch.iter_mut() {
+                let inv_denom = if n > 1 { 1.0 / (n - 1) as f32 } else { 1.0 };
+                for (i, s) in self.rail_scratch.iter_mut().enumerate() {
+                    let t = if n > 1 { i as f32 * inv_denom } else { 1.0 };
+                    let mg = mon_start + (mon_end - mon_start) * t;
                     s.0 *= mg;
                     s.1 *= mg;
                 }

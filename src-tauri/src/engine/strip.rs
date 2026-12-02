@@ -34,6 +34,9 @@ pub struct ChannelStrip {
     pub meter: Meter,
     comp_gr: f32,
     dyn_pre_eq: bool,
+    order_xfade_pos: usize,
+    order_xfade_len: usize,
+    order_prev: Vec<(f32, f32)>,
     dsp_bypassed: bool,
     was_in_fast_bypass: bool,
     active: bool,
@@ -67,6 +70,9 @@ impl ChannelStrip {
             meter: Meter::with_window(1024),
             comp_gr: 0.0,
             dyn_pre_eq: false,
+            order_xfade_pos: 0,
+            order_xfade_len: 0,
+            order_prev: Vec::with_capacity(256),
             dsp_bypassed: false,
             was_in_fast_bypass: false,
             active: false,
@@ -146,7 +152,13 @@ impl ChannelStrip {
         self.comp
             .set_params(thr as f32, 8.0, ratio as f32, 0.012, 0.14, COMP_TAU);
         self.comp.set_enabled(comp_needed);
-        self.dyn_pre_eq = ch.dyn_pre_eq;
+        if self.dyn_pre_eq != ch.dyn_pre_eq {
+            self.dyn_pre_eq = ch.dyn_pre_eq;
+            if self.active && !dsp_bypassed {
+                self.order_xfade_pos = 0;
+                self.order_xfade_len = ((fs * 0.011).round() as usize).clamp(128, 1024);
+            }
+        }
 
         let pan = if ch.pan.is_finite() { ch.pan / 100.0 } else { 0.0 };
         self.panner.set_pan(pan as f32);
@@ -314,8 +326,13 @@ impl ChannelStrip {
             return;
         }
 
-        // Stage 2: Wet 64-bit SVF HPF -> (EQ/FX <-> Dynamics order selectable!) -> Per-sample Pan
+        // Stage 2: Wet 64-bit SVF HPF -> (EQ/FX <-> Dynamics order selectable, click-free!) -> Per-sample Pan
         self.hpf.process_block(&mut self.scratch);
+        let order_fading = self.order_xfade_len > 0 && self.order_xfade_pos < self.order_xfade_len;
+        if order_fading {
+            self.order_prev.clear();
+            self.order_prev.extend_from_slice(&self.scratch);
+        }
         if self.dyn_pre_eq {
             self.comp.process_block(&mut self.scratch);
             self.eq_low.process_block(&mut self.scratch);
@@ -328,6 +345,23 @@ impl ChannelStrip {
             self.eq_high.process_block(&mut self.scratch);
             self.fx.process(&mut self.scratch, dt);
             self.comp.process_block(&mut self.scratch);
+        }
+        if order_fading {
+            let len_f = self.order_xfade_len as f32;
+            for (s, &(pl, pr)) in self.scratch.iter_mut().zip(self.order_prev.iter()) {
+                if self.order_xfade_pos < self.order_xfade_len {
+                    let t = (self.order_xfade_pos as f32 / len_f).clamp(0.0, 1.0);
+                    let w = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+                    s.0 = pl * (1.0 - w) + s.0 * w;
+                    s.1 = pr * (1.0 - w) + s.1 * w;
+                    self.order_xfade_pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.order_xfade_pos >= self.order_xfade_len {
+                self.order_xfade_len = 0;
+            }
         }
         self.comp_gr = -self.comp.reduction_db();
         self.panner.process_block(&mut self.scratch);

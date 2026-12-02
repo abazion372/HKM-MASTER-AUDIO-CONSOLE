@@ -1,4 +1,4 @@
-//! `Meters` — Calrec Broadcast Upstand Meter Bridge & EBU R128 / ATSC A/85 Loudness Console.
+//! `Meters` — HKM Broadcast Upstand Meter Bridge & EBU R128 / ATSC A/85 Loudness Console.
 //!
 //! Displays all live hardware input strip meters (+ Comp GR), all speaker output rail meters
 //! (+ Limiter GR & OVL clip), Master Program L/R + GR, Loudness Compliance bars + trend graph,
@@ -69,11 +69,11 @@ pub fn render_meters_dashboard(
                     (1u8, "ATSC -24"),
                     (0u8, "EBU -23"),
                 ] {
-                    if calrec_tactile_button(
+                    if console_tactile_button(
                         ui,
                         lbl,
                         state.loudness_target_preset == code,
-                        CALREC_YELLOW,
+                        ACCENT_YELLOW,
                         false,
                     )
                     .clicked()
@@ -101,7 +101,7 @@ pub fn render_meters_dashboard(
         ui.spacing_mut().item_spacing.x = gap;
 
         // Left: Input Path Meter Bank
-        calrec_panel(ui, in_bank_w, top_h, Some(CALREC_TEAL), |ui| {
+        console_panel(ui, in_bank_w, top_h, Some(ACCENT_TEAL), |ui| {
             let iw = ui.available_width();
             ui.horizontal(|ui| {
                 ui.label(
@@ -109,7 +109,7 @@ pub fn render_meters_dashboard(
                         .monospace()
                         .size(10.0)
                         .strong()
-                        .color(CALREC_TEAL),
+                        .color(ACCENT_TEAL),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -134,7 +134,7 @@ pub fn render_meters_dashboard(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (i, ch) in state.channels.iter().enumerate().take(n_in) {
-                        let col = calrec_strip_color(&ch.color_tag);
+                        let col = strip_palette_color(&ch.color_tag);
                         let rms = if running && !ch.mute {
                             meters.channel_rms_db.get(i).copied().unwrap_or(-60.0)
                         } else {
@@ -150,18 +150,18 @@ pub fn render_meters_dashboard(
                         } else {
                             0.0
                         };
-                        calrec_well(ui, cell_w, cell_h, BORDER_HAIRLINE, |ui| {
+                        console_well(ui, cell_w, cell_h, BORDER_HAIRLINE, |ui| {
                             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                                 let short: String = ch.name.chars().take(8).collect();
                                 ui.label(RichText::new(format!("IN{}", i + 1)).monospace().size(8.5).strong().color(col));
                                 ui.label(RichText::new(short).size(8.5).color(TEXT_PRIMARY));
-                                calrec_strip_meter_with_gr(ui, meter_h, rms, pk, gr);
+                                console_strip_meter_with_gr(ui, meter_h, rms, pk, gr);
                                 let status_lbl = if ch.mute {
-                                    ("CUT", CALREC_CRIMSON)
+                                    ("CUT", ACCENT_CRIMSON)
                                 } else if ch.solo {
-                                    ("PFL", CALREC_AMBER)
+                                    ("PFL", ACCENT_AMBER)
                                 } else if pk > -60.0 && running {
-                                    ("ON", CALREC_EMERALD)
+                                    ("ON", ACCENT_EMERALD)
                                 } else {
                                     ("IDLE", TEXT_MUTED)
                                 };
@@ -174,7 +174,7 @@ pub fn render_meters_dashboard(
         });
 
         // Right: Output Speaker Rail Meter Bank
-        calrec_panel(ui, out_bank_w, top_h, Some(CALREC_EMERALD), |ui| {
+        console_panel(ui, out_bank_w, top_h, Some(ACCENT_EMERALD), |ui| {
             let iw = ui.available_width();
             ui.horizontal(|ui| {
                 ui.label(
@@ -182,7 +182,7 @@ pub fn render_meters_dashboard(
                         .monospace()
                         .size(10.0)
                         .strong()
-                        .color(CALREC_EMERALD),
+                        .color(ACCENT_EMERALD),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -227,21 +227,21 @@ pub fn render_meters_dashboard(
                         } else {
                             0.0
                         };
-                        calrec_well(ui, cell_w, cell_h, BORDER_HAIRLINE, |ui| {
+                        console_well(ui, cell_w, cell_h, BORDER_HAIRLINE, |ui| {
                             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                                 let role_tag = if is_pri { "MAIN" } else { z.role.as_str() };
                                 let short: String = z.name.chars().take(8).collect();
                                 ui.label(RichText::new(role_tag.to_uppercase()).monospace().size(8.0).strong().color(col));
                                 ui.label(RichText::new(short).size(8.5).color(TEXT_PRIMARY));
-                                calrec_strip_meter_with_gr(ui, meter_h, rms, pk, gr);
+                                console_strip_meter_with_gr(ui, meter_h, rms, pk, gr);
                                 let badge = if rm.clipping && running {
-                                    ("OVL", CALREC_CRIMSON)
+                                    ("OVL", ACCENT_CRIMSON)
                                 } else if !routed {
                                     ("OFF", TEXT_MUTED)
                                 } else if z.mute || z.standby {
-                                    ("CUT", CALREC_CRIMSON)
+                                    ("CUT", ACCENT_CRIMSON)
                                 } else {
-                                    ("OK", CALREC_EMERALD)
+                                    ("OK", ACCENT_EMERALD)
                                 };
                                 ui.label(RichText::new(badge.0).monospace().size(8.0).strong().color(badge.1));
                             });
@@ -265,9 +265,9 @@ pub fn render_meters_dashboard(
         ui.spacing_mut().item_spacing.x = gap;
 
         // Left: Master Program L/R + GR
-        calrec_panel(ui, w_master, bot_h, Some(CALREC_CRIMSON), |ui| {
+        console_panel(ui, w_master, bot_h, Some(ACCENT_CRIMSON), |ui| {
             let iw = ui.available_width();
-            ui.label(RichText::new("MASTER PROGRAM L/R").monospace().size(10.0).strong().color(CALREC_CRIMSON));
+            ui.label(RichText::new("MASTER PROGRAM L/R").monospace().size(10.0).strong().color(ACCENT_CRIMSON));
             ui.add_space(4.0);
             let m_h = (bot_h - 72.0).max(76.0);
             let l_rms = if running { meters.post_l_rms_db } else { -60.0 };
@@ -275,21 +275,21 @@ pub fn render_meters_dashboard(
             let l_pk = if running { hist.peak_l_hold_db.max(meters.post_l_peak_db) } else { -60.0 };
             let r_pk = if running { hist.peak_r_hold_db.max(meters.post_r_peak_db) } else { -60.0 };
             let gr = if running { (meters.master_gr_db + meters.limiter_gr_db).abs() } else { 0.0 };
-            calrec_broadcast_lr_meter(ui, iw, m_h, l_rms, r_rms, l_pk, r_pk, gr, true);
+            console_broadcast_lr_meter(ui, iw, m_h, l_rms, r_rms, l_pk, r_pk, gr, true);
             ui.add_space(4.0);
             let tp_txt = if running && telemetry.true_peak_dbtp > -85.0 {
                 format!("{:.2}", telemetry.true_peak_dbtp)
             } else {
                 "-inf".into()
             };
-            calrec_metric_well(ui, "TRUE PEAK (4x OVERSAMPLED)", &tp_txt, "dBTP", CALREC_TEAL, iw, 36.0);
+            console_metric_well(ui, "TRUE PEAK (4x OVERSAMPLED)", &tp_txt, "dBTP", ACCENT_TEAL, iw, 36.0);
         });
 
         // Center: EBU R128 / BS.1770-5 Loudness Compliance
-        calrec_panel(ui, w_loud, bot_h, Some(CALREC_YELLOW), |ui| {
+        console_panel(ui, w_loud, bot_h, Some(ACCENT_YELLOW), |ui| {
             let iw = ui.available_width();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("BS.1770-5 LOUDNESS COMPLIANCE").monospace().size(10.0).strong().color(CALREC_YELLOW));
+                ui.label(RichText::new("BS.1770-5 LOUDNESS COMPLIANCE").monospace().size(10.0).strong().color(ACCENT_YELLOW));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let delta = telemetry.integrated_lufs - target_lufs;
                     let ok = telemetry.integrated_lufs <= -70.0 || delta.abs() <= 2.0;
@@ -304,7 +304,7 @@ pub fn render_meters_dashboard(
                         .monospace()
                         .size(9.0)
                         .strong()
-                        .color(if ok { CALREC_EMERALD } else { CALREC_AMBER }),
+                        .color(if ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
                     );
                 });
             });
@@ -312,20 +312,20 @@ pub fn render_meters_dashboard(
             let m_lu = if running { telemetry.momentary_lufs } else { -80.0 };
             let s_lu = if running { telemetry.short_term_lufs } else { -80.0 };
             let i_lu = if running { telemetry.integrated_lufs } else { -80.0 };
-            calrec_loudness_bar(ui, "MOMENTARY (M)", m_lu, target_lufs, iw);
+            console_loudness_bar(ui, "MOMENTARY (M)", m_lu, target_lufs, iw);
             ui.add_space(3.0);
-            calrec_loudness_bar(ui, "SHORT-TERM (S)", s_lu, target_lufs, iw);
+            console_loudness_bar(ui, "SHORT-TERM (S)", s_lu, target_lufs, iw);
             ui.add_space(3.0);
-            calrec_loudness_bar(ui, "INTEGRATED (I)", i_lu, target_lufs, iw);
+            console_loudness_bar(ui, "INTEGRATED (I)", i_lu, target_lufs, iw);
             ui.add_space(4.0);
             let hist_h = (bot_h - 110.0).max(66.0);
-            calrec_loudness_history_graph(ui, iw, hist_h, &hist.lufs_history, target_lufs);
+            console_loudness_history_graph(ui, iw, hist_h, &hist.lufs_history, target_lufs);
         });
 
         // Right: Acoustic Protection & Integrity
-        calrec_panel(ui, w_prot, bot_h, Some(CALREC_AMBER), |ui| {
+        console_panel(ui, w_prot, bot_h, Some(ACCENT_AMBER), |ui| {
             let iw = ui.available_width();
-            ui.label(RichText::new("ACOUSTIC PROTECTION & TELEMETRY").monospace().size(10.0).strong().color(CALREC_AMBER));
+            ui.label(RichText::new("ACOUSTIC PROTECTION & TELEMETRY").monospace().size(10.0).strong().color(ACCENT_AMBER));
             ui.add_space(6.0);
 
             let fbk_txt = if telemetry.feedback_risk.detected {
@@ -349,13 +349,13 @@ pub fn render_meters_dashboard(
             };
 
             let rows: [(&str, String, egui::Color32); 7] = [
-                ("Quality Score", format!("{:.0}%", telemetry.quality_score_pct), if telemetry.quality_score_pct >= 80.0 { CALREC_EMERALD } else { CALREC_AMBER }),
+                ("Quality Score", format!("{:.0}%", telemetry.quality_score_pct), if telemetry.quality_score_pct >= 80.0 { ACCENT_EMERALD } else { ACCENT_AMBER }),
                 ("Noise Floor", if running { format!("{:.1} dBFS", telemetry.noise_floor_db) } else { "-inf".into() }, TEXT_PRIMARY),
-                ("Feedback Risk", fbk_txt, if telemetry.feedback_risk.detected { CALREC_CRIMSON } else { CALREC_EMERALD }),
-                ("Mains Hum", hum_txt, if telemetry.hum_risk.detected { CALREC_AMBER } else { CALREC_EMERALD }),
-                ("Low-Mid Mud", mud_txt, if telemetry.mud_risk.detected { CALREC_YELLOW } else { CALREC_EMERALD }),
-                ("Smart AGC Trim", format!("{:+.1} dB", telemetry.agc_gain_db), CALREC_BLUE_BRIGHT),
-                ("Clip Events", format!("{}", telemetry.clipping_events), if telemetry.clipping_events == 0 { CALREC_EMERALD } else { CALREC_CRIMSON }),
+                ("Feedback Risk", fbk_txt, if telemetry.feedback_risk.detected { ACCENT_CRIMSON } else { ACCENT_EMERALD }),
+                ("Mains Hum", hum_txt, if telemetry.hum_risk.detected { ACCENT_AMBER } else { ACCENT_EMERALD }),
+                ("Low-Mid Mud", mud_txt, if telemetry.mud_risk.detected { ACCENT_YELLOW } else { ACCENT_EMERALD }),
+                ("Smart AGC Trim", format!("{:+.1} dB", telemetry.agc_gain_db), ACCENT_BLUE_BRIGHT),
+                ("Clip Events", format!("{}", telemetry.clipping_events), if telemetry.clipping_events == 0 { ACCENT_EMERALD } else { ACCENT_CRIMSON }),
             ];
             for (k, v, col) in rows {
                 ui.allocate_ui_with_layout(Vec2::new(iw, 18.0), Layout::left_to_right(Align::Center), |ui| {
@@ -371,7 +371,7 @@ pub fn render_meters_dashboard(
             } else {
                 format!("Active: {}", telemetry.active_surgical_filters.join(", "))
             };
-            ui.label(RichText::new(surg).monospace().size(8.5).color(CALREC_TEAL));
+            ui.label(RichText::new(surg).monospace().size(8.5).color(ACCENT_TEAL));
         });
     });
 

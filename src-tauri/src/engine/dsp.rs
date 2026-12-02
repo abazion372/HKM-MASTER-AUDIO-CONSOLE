@@ -1208,6 +1208,7 @@ pub struct TruePeakLimiter {
     /// algorithmic latency with instantaneous peak-hold + soft-ceiling protection!
     /// When `false`, engages 5.0 ms lookahead + moving-average mastering smoothing.
     zero_latency: bool,
+    zl_mix: Smoother,
     engage: Smoother,
     ceiling_lin: Smoother,
     lookahead_len: usize,
@@ -1267,6 +1268,7 @@ impl TruePeakLimiter {
             sample_rate: sr,
             enabled: true,
             zero_latency: true,
+            zl_mix: Smoother::new(1.0, 0.008),
             engage: Smoother::new(1.0, 0.006),
             ceiling_lin: Smoother::new(db_to_gain_f32(-1.0), 0.012),
             lookahead_len: 240,
@@ -1324,6 +1326,7 @@ impl TruePeakLimiter {
         self.delay_l.fill(0.0);
         self.delay_r.fill(0.0);
         self.delay_pos = 0;
+        self.zl_mix.snap(if self.zero_latency { 1.0 } else { 0.0 });
         self.reset_gain_state();
     }
 
@@ -1410,6 +1413,7 @@ impl TruePeakLimiter {
     #[inline(always)]
     pub fn set_zero_latency(&mut self, zero_latency: bool) {
         self.zero_latency = zero_latency;
+        self.zl_mix.set_target(if zero_latency { 1.0 } else { 0.0 });
     }
 
     #[inline(always)]
@@ -1517,7 +1521,8 @@ impl TruePeakLimiter {
     #[inline]
     pub fn process_sample(&mut self, l: f64, r: f64, ceil_alpha: f64) -> (f64, f64) {
         let eng_alpha = self.engage.sample_alpha(self.sample_rate);
-        self.process_sample_inner(l, r, ceil_alpha, eng_alpha)
+        let zl_alpha = self.zl_mix.sample_alpha(self.sample_rate);
+        self.process_sample_inner(l, r, ceil_alpha, eng_alpha, zl_alpha)
     }
 
     #[inline(always)]
@@ -1527,8 +1532,10 @@ impl TruePeakLimiter {
         r: f64,
         ceil_alpha: f64,
         eng_alpha: f64,
+        zl_alpha: f64,
     ) -> (f64, f64) {
         let eng = self.engage.next_sample(eng_alpha);
+        let zl_w = self.zl_mix.next_sample(zl_alpha);
         let ceiling = self.ceiling_lin.next_sample(ceil_alpha).clamp(0.05, 0.99);
 
         // Always keep delay ring buffer warm so enabling limiter NEVER spits stale audio!
@@ -1584,31 +1591,36 @@ impl TruePeakLimiter {
         }
         let target_g = self.held_gain.clamp(1e-4, 1.0);
 
-        let smooth_g = if self.zero_latency {
-            // Exact 0-sample (0.00 ms) algorithmic delay! Instant peak-hold + smooth release.
-            target_g
-        } else {
-            let oldest = self.ma_buf[self.ma_pos];
-            self.ma_buf[self.ma_pos] = target_g;
-            self.ma_pos += 1;
-            if self.ma_pos >= self.ma_len {
-                self.ma_pos = 0;
+        // Always update moving-average ring continuously so toggling 0ms <-> 5ms LA is seamless!
+        let oldest = self.ma_buf[self.ma_pos];
+        self.ma_buf[self.ma_pos] = target_g;
+        self.ma_pos += 1;
+        if self.ma_pos >= self.ma_len {
+            self.ma_pos = 0;
+        }
+        self.ma_sum += target_g - oldest;
+        if (self.sample_index & 4095) == 0 {
+            let mut exact = 0.0_f64;
+            for i in 0..self.ma_len {
+                exact += self.ma_buf[i];
             }
-            self.ma_sum += target_g - oldest;
-            if (self.sample_index & 4095) == 0 {
-                let mut exact = 0.0_f64;
-                for i in 0..self.ma_len {
-                    exact += self.ma_buf[i];
-                }
-                self.ma_sum = exact;
-            }
-            (self.ma_sum / self.ma_len as f64).clamp(1e-4, 1.0)
-        };
+            self.ma_sum = exact;
+        }
+        let ma_g = (self.ma_sum / self.ma_len as f64).clamp(1e-4, 1.0);
 
-        let (src_l, src_r) = if self.zero_latency {
-            (l, r)
+        let (src_l, src_r, smooth_g) = if zl_w >= 0.9999 {
+            // Exact 0-sample (0.00 ms) algorithmic delay!
+            (l, r, target_g)
+        } else if zl_w <= 0.0001 {
+            // Full 5.0 ms lookahead + moving-average mastering curve
+            (out_l, out_r, ma_g)
         } else {
-            (out_l, out_r)
+            // Smooth ~12 ms crossfade during live zero-latency toggle (zero pop/scratch!)
+            (
+                out_l * (1.0 - zl_w) + l * zl_w,
+                out_r * (1.0 - zl_w) + r * zl_w,
+                ma_g * (1.0 - zl_w) + target_g * zl_w,
+            )
         };
         let lim_l = Self::soft_ceiling(src_l * smooth_g, ceiling);
         let lim_r = Self::soft_ceiling(src_r * smooth_g, ceiling);
@@ -1668,6 +1680,8 @@ impl TruePeakLimiter {
         // Zero-latency fast unity pass when disabled OR safely >6 dB below ceiling
         // (guaranteed zero inter-sample overshoot, zero delay ring needed!)
         if self.zero_latency
+            && self.zl_mix.is_settled()
+            && self.zl_mix.value_f64() >= 0.9999
             && self.engage.is_settled()
             && self.ceiling_lin.is_settled()
             && self.held_gain >= 0.999_95
@@ -1683,6 +1697,7 @@ impl TruePeakLimiter {
 
         let ceil_alpha = self.ceiling_lin.sample_alpha(self.sample_rate);
         let eng_alpha = self.engage.sample_alpha(self.sample_rate);
+        let zl_alpha = self.zl_mix.sample_alpha(self.sample_rate);
         let mut block_peak = 0.0_f64;
         let mut block_gr = 0.0_f32;
         for (l, r) in block.iter_mut() {
@@ -1691,6 +1706,7 @@ impl TruePeakLimiter {
                 sanitize_f64(*r as f64),
                 ceil_alpha,
                 eng_alpha,
+                zl_alpha,
             );
             *l = ol as f32;
             *r = or as f32;

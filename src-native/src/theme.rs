@@ -1,11 +1,11 @@
 #![allow(dead_code)]
-//! Authentic Calrec Audio Ltd Broadcast Console Design System (`theme.rs`).
+//! HKM Broadcast Console Design System (`theme.rs`).
 //!
-//! Modeled after Calrec Argo (Q/S/M), Calrec Assist, Calrec Brio, and Calrec Type R:
+//! Hardware-inspired broadcast dark console chrome:
 //! - Machined anthracite chassis & brushed gunmetal hardware bezels with 1px specular edges
 //! - Deep recessed OLED/TFT instrument wells (`BG_OLED_WELL`)
 //! - Strict semantic broadcast path color-coding (Crimson Mains, Emerald Aux, Amber Dynamics/Subs,
-//!   Yellow Groups/Delay, Teal Inputs, Signature Calrec Blue Active Access/EQ)
+//!   Yellow Groups/Delay, Teal Inputs, Signature Electric Blue Active Access/EQ)
 //! - Dual Dark/Light theme slot lock so Windows Light Mode never bleeds into native widgets.
 
 use egui::{Color32, CornerRadius, Stroke};
@@ -24,36 +24,36 @@ pub const BORDER_SPECULAR: Color32 = Color32::from_rgb(62, 72, 92);
 pub const BORDER_SHADOW: Color32 = Color32::from_rgb(7, 9, 13);
 
 // ---------------------------------------------------------------------------
-// Calrec Semantic Broadcast Color System
+// Semantic Broadcast Color System
 // ---------------------------------------------------------------------------
-pub const CALREC_BLUE: Color32 = Color32::from_rgb(0, 156, 230);
-pub const CALREC_BLUE_BRIGHT: Color32 = Color32::from_rgb(56, 196, 255);
-pub const CALREC_TEAL: Color32 = Color32::from_rgb(0, 184, 212);
-pub const CALREC_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-pub const CALREC_ORANGE: Color32 = Color32::from_rgb(255, 132, 0);
-pub const CALREC_EMERALD: Color32 = Color32::from_rgb(22, 198, 108);
-pub const CALREC_CRIMSON: Color32 = Color32::from_rgb(230, 57, 70);
-pub const CALREC_YELLOW: Color32 = Color32::from_rgb(234, 179, 8);
-pub const CALREC_MAGENTA: Color32 = Color32::from_rgb(196, 82, 212);
+pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0, 156, 230);
+pub const ACCENT_BLUE_BRIGHT: Color32 = Color32::from_rgb(56, 196, 255);
+pub const ACCENT_TEAL: Color32 = Color32::from_rgb(0, 184, 212);
+pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(255, 132, 0);
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(22, 198, 108);
+pub const ACCENT_CRIMSON: Color32 = Color32::from_rgb(230, 57, 70);
+pub const ACCENT_YELLOW: Color32 = Color32::from_rgb(234, 179, 8);
+pub const ACCENT_MAGENTA: Color32 = Color32::from_rgb(196, 82, 212);
 
-/// Calrec user-assignable fader & path color palette (8 hues).
-pub const CALREC_STRIP_COLORS: [(&str, &str, Color32); 8] = [
-    ("teal", "TEAL", CALREC_TEAL),
-    ("blue", "BLUE", CALREC_BLUE),
-    ("emerald", "GRN", CALREC_EMERALD),
-    ("yellow", "YEL", CALREC_YELLOW),
-    ("amber", "AMB", CALREC_AMBER),
-    ("orange", "ORG", CALREC_ORANGE),
-    ("crimson", "RED", CALREC_CRIMSON),
-    ("magenta", "MAG", CALREC_MAGENTA),
+/// User-assignable fader & path color palette (8 hues).
+pub const STRIP_PALETTE_COLORS: [(&str, &str, Color32); 8] = [
+    ("teal", "TEAL", ACCENT_TEAL),
+    ("blue", "BLUE", ACCENT_BLUE),
+    ("emerald", "GRN", ACCENT_EMERALD),
+    ("yellow", "YEL", ACCENT_YELLOW),
+    ("amber", "AMB", ACCENT_AMBER),
+    ("orange", "ORG", ACCENT_ORANGE),
+    ("crimson", "RED", ACCENT_CRIMSON),
+    ("magenta", "MAG", ACCENT_MAGENTA),
 ];
 
-pub fn calrec_strip_color(tag: &str) -> Color32 {
-    CALREC_STRIP_COLORS
+pub fn strip_palette_color(tag: &str) -> Color32 {
+    STRIP_PALETTE_COLORS
         .iter()
         .find(|(k, _, _)| *k == tag)
         .map(|&(_, _, c)| c)
-        .unwrap_or(CALREC_TEAL)
+        .unwrap_or(ACCENT_TEAL)
 }
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
@@ -61,26 +61,26 @@ pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 180, 198);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(108, 121, 142);
 pub const GRID_LINE: Color32 = Color32::from_rgb(28, 35, 48);
 
-/// Semantic path color resolution matching Calrec Assist / Argo bus identification.
+/// Semantic path color resolution for console buses and speaker zones.
 pub fn path_role_color(role: &str, is_primary: bool, routed: bool) -> Color32 {
     if !routed && !is_primary {
         return TEXT_MUTED;
     }
     if is_primary || role == "main-lr" {
-        return CALREC_CRIMSON;
+        return ACCENT_CRIMSON;
     }
     match role {
-        "sub" => CALREC_AMBER,
-        "delay" => CALREC_YELLOW,
-        "monitor" => CALREC_BLUE,
-        "livestream" => CALREC_TEAL,
-        _ => CALREC_EMERALD,
+        "sub" => ACCENT_AMBER,
+        "delay" => ACCENT_YELLOW,
+        "monitor" => ACCENT_BLUE,
+        "livestream" => ACCENT_TEAL,
+        _ => ACCENT_EMERALD,
     }
 }
 
-/// Apply the Calrec Broadcast Console dark theme identically across both Dark and Light
+/// Apply the Broadcast Console dark theme identically across both Dark and Light
 /// egui slots so Windows OS Light Mode can never override menus, ComboBoxes, or TextEdits.
-pub fn apply_calrec_theme(ctx: &egui::Context) {
+pub fn apply_console_theme(ctx: &egui::Context) {
     ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
     ctx.set_theme(egui::Theme::Dark);
 
@@ -110,24 +110,24 @@ pub fn apply_calrec_theme(ctx: &egui::Context) {
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 46, 61);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(38, 46, 61);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, CALREC_BLUE_BRIGHT);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE_BRIGHT);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(14, 58, 86);
     visuals.widgets.active.weak_bg_fill = Color32::from_rgb(14, 58, 86);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, CALREC_BLUE);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, ACCENT_BLUE);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
 
     visuals.widgets.open.bg_fill = BG_PANEL_RAISED;
     visuals.widgets.open.weak_bg_fill = BG_PANEL_RAISED;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, CALREC_BLUE_BRIGHT);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE_BRIGHT);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.open.corner_radius = CornerRadius::same(4);
 
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0, 156, 230, 88);
-    visuals.selection.stroke = Stroke::new(1.0_f32, CALREC_BLUE_BRIGHT);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE_BRIGHT);
 
     ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
     ctx.set_visuals_of(egui::Theme::Light, visuals.clone());

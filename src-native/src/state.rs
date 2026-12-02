@@ -104,7 +104,7 @@ pub struct ChannelModel {
     pub hardware_input_id: String,
     pub fx_enabled: bool,
     pub fx_slots: BTreeMap<String, FxPedalModel>,
-    /// Calrec user-assigned path color tag (`"teal"`, `"blue"`, `"emerald"`, `"yellow"`, `"amber"`, `"orange"`, `"crimson"`, `"magenta"`).
+    /// Path color tag (`"teal"`, `"blue"`, `"emerald"`, `"yellow"`, `"amber"`, `"orange"`, `"crimson"`, `"magenta"`).
     #[serde(default = "default_teal_tag")]
     pub color_tag: String,
     /// Optional VCA Master group assignment (`Some(0..=3)` for VCA 1..4).
@@ -174,6 +174,76 @@ impl ChannelModel {
             color_tag: "teal".into(),
             vca_group: None,
             dyn_pre_eq: false,
+        }
+    }
+
+    /// Best-tuned 1-click channel strip presets (Preamp trim preserved!).
+    pub fn apply_strip_preset(&mut self, preset_id: &str, is_loopback: bool) {
+        match preset_id {
+            "vocal" => {
+                self.hpf_hz = 100.0;
+                self.eq_low_db = -1.5;
+                self.eq_mid_freq_hz = 2800.0;
+                self.eq_mid_db = 2.5;
+                self.eq_high_db = 2.0;
+                self.comp_enabled = true;
+                self.comp_threshold_db = -20.0;
+                self.comp_ratio = 3.2;
+                self.dyn_pre_eq = true;
+            }
+            "speech" => {
+                self.hpf_hz = 115.0;
+                self.eq_low_db = -2.5;
+                self.eq_mid_freq_hz = 2400.0;
+                self.eq_mid_db = 3.0;
+                self.eq_high_db = 1.5;
+                self.comp_enabled = true;
+                self.comp_threshold_db = -22.0;
+                self.comp_ratio = 4.0;
+                self.dyn_pre_eq = true;
+            }
+            "kick-bass" => {
+                self.hpf_hz = 30.0;
+                self.eq_low_db = 4.0;
+                self.eq_mid_freq_hz = 320.0;
+                self.eq_mid_db = -3.0;
+                self.eq_high_db = 2.5;
+                self.comp_enabled = true;
+                self.comp_threshold_db = -16.0;
+                self.comp_ratio = 4.0;
+                self.dyn_pre_eq = false;
+            }
+            "acoustic" => {
+                self.hpf_hz = 85.0;
+                self.eq_low_db = -1.0;
+                self.eq_mid_freq_hz = 400.0;
+                self.eq_mid_db = -1.5;
+                self.eq_high_db = 2.5;
+                self.comp_enabled = true;
+                self.comp_threshold_db = -19.0;
+                self.comp_ratio = 2.2;
+                self.dyn_pre_eq = false;
+            }
+            "media" => {
+                self.hpf_hz = 20.0;
+                self.eq_low_db = 1.5;
+                self.eq_mid_freq_hz = 1000.0;
+                self.eq_mid_db = 0.0;
+                self.eq_high_db = 1.5;
+                self.comp_enabled = false;
+                self.dyn_pre_eq = false;
+            }
+            _ => {
+                self.hpf_hz = if is_loopback { 20.0 } else { 60.0 };
+                self.eq_low_db = 0.0;
+                self.eq_mid_db = 0.0;
+                self.eq_mid_freq_hz = 1200.0;
+                self.eq_high_db = 0.0;
+                self.comp_enabled = false;
+                self.comp_threshold_db = -18.0;
+                self.comp_ratio = 3.0;
+                self.dyn_pre_eq = false;
+            }
         }
     }
 }
@@ -258,6 +328,30 @@ impl ClarityModel {
                 small_speaker_guard: false,
                 auto_loudness_match: true,
             },
+            "club-bass" => ClarityModel {
+                enabled: true,
+                profile: "club-bass".into(),
+                de_mud_pct: 42.0,
+                focus_pct: 45.0,
+                air_silk_pct: 38.0,
+                deep_bass_pct: 82.0,
+                glue_pct: 55.0,
+                space_pct: 48.0,
+                small_speaker_guard: false,
+                auto_loudness_match: true,
+            },
+            "live-pa" => ClarityModel {
+                enabled: true,
+                profile: "live-pa".into(),
+                de_mud_pct: 52.0,
+                focus_pct: 50.0,
+                air_silk_pct: 36.0,
+                deep_bass_pct: 48.0,
+                glue_pct: 42.0,
+                space_pct: 30.0,
+                small_speaker_guard: false,
+                auto_loudness_match: true,
+            },
             _ => ClarityModel {
                 enabled: true,
                 profile: "studio-clarity".into(),
@@ -280,6 +374,10 @@ fn default_sub_mid_hz() -> f64 {
 
 fn default_mid_high_hz() -> f64 {
     2500.0
+}
+
+fn default_sub_hpf_hz() -> f64 {
+    28.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -336,9 +434,26 @@ pub struct ZoneModel {
     #[serde(default)]
     pub three_way_high_delay_ms: f64,
     #[serde(default)]
+    pub three_way_sub_mute: bool,
+    #[serde(default)]
+    pub three_way_mid_mute: bool,
+    #[serde(default)]
+    pub three_way_high_mute: bool,
+    #[serde(default)]
+    pub three_way_sub_solo: bool,
+    #[serde(default)]
+    pub three_way_mid_solo: bool,
+    #[serde(default)]
+    pub three_way_high_solo: bool,
+    #[serde(default)]
     pub super_bass_enabled: bool,
     #[serde(default)]
     pub super_bass_boost_db: f64,
+    /// `0` = Punch 808 (62 Hz), `1` = Subharmonic (46 Hz + warm harmonics), `2` = Deep Sub (40 Hz)
+    #[serde(default)]
+    pub super_bass_mode: u8,
+    #[serde(default = "default_sub_hpf_hz")]
+    pub super_bass_hpf_hz: f64,
     pub limiter_enabled: bool,
     pub limiter_ceiling_db: f64,
     pub standby: bool,
@@ -422,8 +537,16 @@ impl ZoneModel {
             three_way_sub_delay_ms: 0.0,
             three_way_mid_delay_ms: 0.0,
             three_way_high_delay_ms: 0.0,
+            three_way_sub_mute: false,
+            three_way_mid_mute: false,
+            three_way_high_mute: false,
+            three_way_sub_solo: false,
+            three_way_mid_solo: false,
+            three_way_high_solo: false,
             super_bass_enabled: false,
             super_bass_boost_db: 0.0,
+            super_bass_mode: 2,
+            super_bass_hpf_hz: 28.0,
             limiter_enabled: true,
             limiter_ceiling_db: -1.0,
             standby: false,
@@ -471,6 +594,261 @@ impl ZoneModel {
             self.fir_label.clone()
         };
         self.fir_kernel = Some(FirKernel::from_taps(id, &self.fir_taps, sample_rate, label));
+    }
+
+    /// Compact frequency passband badge shown in multi-output selector pills & headers.
+    pub fn passband_summary(&self) -> String {
+        if !self.xover_enabled || (!self.hpf_enabled && !self.lpf_enabled) {
+            if self.three_way_enabled || self.super_bass_enabled {
+                return "3WAY+SB".into();
+            }
+            return "FULL".into();
+        }
+        let fmt_f = |hz: f64| -> String {
+            if hz >= 1000.0 {
+                format!("{:.1}k", hz / 1000.0)
+            } else {
+                format!("{:.0}", hz)
+            }
+        };
+        match (self.hpf_enabled, self.lpf_enabled) {
+            (true, true) => format!("{}-{}", fmt_f(self.hpf_hz), fmt_f(self.lpf_hz)),
+            (true, false) => format!("{}+", fmt_f(self.hpf_hz)),
+            (false, true) => format!("<{}", fmt_f(self.lpf_hz)),
+            (false, false) => "FULL".into(),
+        }
+    }
+
+    /// 1-click real-world driver bandpass & speaker crossover presets per output.
+    pub fn apply_xover_driver_preset(&mut self, preset_id: &str) {
+        match preset_id {
+            "sub-18" => {
+                self.role = "sub".into();
+                self.xover_enabled = true;
+                self.hpf_enabled = true;
+                self.hpf_hz = 30.0;
+                self.hpf_slope = "LR24".into();
+                self.lpf_enabled = true;
+                self.lpf_hz = 80.0;
+                self.lpf_slope = "LR24".into();
+            }
+            "sub-15" => {
+                self.role = "sub".into();
+                self.xover_enabled = true;
+                self.hpf_enabled = true;
+                self.hpf_hz = 35.0;
+                self.hpf_slope = "LR24".into();
+                self.lpf_enabled = true;
+                self.lpf_hz = 100.0;
+                self.lpf_slope = "LR24".into();
+            }
+            "tops-80" => {
+                self.role = "main-lr".into();
+                self.xover_enabled = true;
+                self.hpf_enabled = true;
+                self.hpf_hz = 80.0;
+                self.hpf_slope = "LR24".into();
+                self.lpf_enabled = false;
+                self.lpf_hz = 20_000.0;
+                self.lpf_slope = "LR24".into();
+            }
+            "full-pa" => {
+                self.role = "main-lr".into();
+                self.xover_enabled = true;
+                self.hpf_enabled = true;
+                self.hpf_hz = 45.0;
+                self.hpf_slope = "LR24".into();
+                self.lpf_enabled = false;
+                self.lpf_hz = 20_000.0;
+                self.lpf_slope = "LR24".into();
+            }
+            "mid-band" => {
+                self.role = "aux".into();
+                self.xover_enabled = true;
+                self.hpf_enabled = true;
+                self.hpf_hz = 80.0;
+                self.hpf_slope = "LR24".into();
+                self.lpf_enabled = true;
+                self.lpf_hz = 2200.0;
+                self.lpf_slope = "LR24".into();
+            }
+            "hf-horn" => {
+                self.role = "monitor".into();
+                self.xover_enabled = true;
+                self.hpf_enabled = true;
+                self.hpf_hz = 2200.0;
+                self.hpf_slope = "LR24".into();
+                self.lpf_enabled = false;
+                self.lpf_hz = 20_000.0;
+                self.lpf_slope = "LR24".into();
+            }
+            "wedge" => {
+                self.role = "monitor".into();
+                self.xover_enabled = true;
+                self.hpf_enabled = true;
+                self.hpf_hz = 100.0;
+                self.hpf_slope = "LR24".into();
+                self.lpf_enabled = false;
+                self.lpf_hz = 20_000.0;
+                self.lpf_slope = "LR24".into();
+            }
+            _ => {
+                self.xover_enabled = false;
+                self.hpf_enabled = false;
+                self.lpf_enabled = false;
+                self.hpf_hz = 30.0;
+                self.lpf_hz = 20_000.0;
+            }
+        }
+    }
+
+    /// 1-click Deep SuperBass & 3-Way LR24 tuning presets (with safe infrasonic protection!).
+    pub fn apply_super_bass_preset(&mut self, preset_id: &str) {
+        self.three_way_sub_mute = false;
+        self.three_way_mid_mute = false;
+        self.three_way_high_mute = false;
+        self.three_way_sub_solo = false;
+        self.three_way_mid_solo = false;
+        self.three_way_high_solo = false;
+        match preset_id {
+            "earthquake" => {
+                self.three_way_enabled = true;
+                self.three_way_sub_mid_hz = 85.0;
+                self.three_way_mid_high_hz = 2500.0;
+                self.three_way_sub_gain_db = 2.5;
+                self.three_way_mid_gain_db = 0.0;
+                self.three_way_high_gain_db = 0.5;
+                self.super_bass_enabled = true;
+                self.super_bass_mode = 2;
+                self.super_bass_boost_db = 7.5;
+                self.super_bass_hpf_hz = 26.0;
+            }
+            "club-808" => {
+                self.three_way_enabled = true;
+                self.three_way_sub_mid_hz = 95.0;
+                self.three_way_mid_high_hz = 2600.0;
+                self.three_way_sub_gain_db = 2.0;
+                self.three_way_mid_gain_db = 0.0;
+                self.three_way_high_gain_db = 0.5;
+                self.super_bass_enabled = true;
+                self.super_bass_mode = 0;
+                self.super_bass_boost_db = 6.5;
+                self.super_bass_hpf_hz = 30.0;
+            }
+            "subharmonic" => {
+                self.three_way_enabled = true;
+                self.three_way_sub_mid_hz = 80.0;
+                self.three_way_mid_high_hz = 2400.0;
+                self.three_way_sub_gain_db = 2.0;
+                self.three_way_mid_gain_db = 0.0;
+                self.three_way_high_gain_db = 0.0;
+                self.super_bass_enabled = true;
+                self.super_bass_mode = 1;
+                self.super_bass_boost_db = 6.0;
+                self.super_bass_hpf_hz = 28.0;
+            }
+            "worship-sub" => {
+                self.three_way_enabled = true;
+                self.three_way_sub_mid_hz = 85.0;
+                self.three_way_mid_high_hz = 2500.0;
+                self.three_way_sub_gain_db = 1.5;
+                self.three_way_mid_gain_db = 0.0;
+                self.three_way_high_gain_db = 0.5;
+                self.super_bass_enabled = true;
+                self.super_bass_mode = 2;
+                self.super_bass_boost_db = 4.5;
+                self.super_bass_hpf_hz = 30.0;
+            }
+            "cinema-lfe" => {
+                self.three_way_enabled = true;
+                self.three_way_sub_mid_hz = 100.0;
+                self.three_way_mid_high_hz = 2500.0;
+                self.three_way_sub_gain_db = 2.5;
+                self.three_way_mid_gain_db = 0.0;
+                self.three_way_high_gain_db = 0.0;
+                self.super_bass_enabled = true;
+                self.super_bass_mode = 1;
+                self.super_bass_boost_db = 8.0;
+                self.super_bass_hpf_hz = 22.0;
+            }
+            _ => {
+                self.super_bass_enabled = false;
+                self.super_bass_boost_db = 0.0;
+                self.three_way_sub_gain_db = 0.0;
+                self.three_way_mid_gain_db = 0.0;
+                self.three_way_high_gain_db = 0.0;
+            }
+        }
+    }
+
+    /// 1-click 20-band Parametric Output EQ voicing presets.
+    pub fn apply_eq_voicing_preset(&mut self, preset_id: &str) {
+        self.eq_enabled = true;
+        for (i, b) in self.eq_bands.iter_mut().enumerate() {
+            b.enabled = true;
+            b.filter_type = if i == 0 {
+                "lowshelf".into()
+            } else if i == 19 {
+                "highshelf".into()
+            } else {
+                "peaking".into()
+            };
+            if i < ZONE_EQ_20_HZ.len() {
+                b.frequency = ZONE_EQ_20_HZ[i];
+            }
+            b.q = if i == 0 || i == 19 { 0.71 } else { 2.0 };
+            b.gain_db = 0.0;
+        }
+        let set = |bands: &mut Vec<EqBandModel>, idx: usize, g: f64, q: f64| {
+            if let Some(b) = bands.get_mut(idx) {
+                b.gain_db = g;
+                b.q = q;
+            }
+        };
+        match preset_id {
+            "harman-live" => {
+                set(&mut self.eq_bands, 1, 2.5, 1.1);
+                set(&mut self.eq_bands, 2, 1.5, 1.4);
+                set(&mut self.eq_bands, 4, -1.8, 1.8);
+                set(&mut self.eq_bands, 11, 1.2, 1.5);
+                set(&mut self.eq_bands, 14, 1.5, 1.4);
+                set(&mut self.eq_bands, 17, 1.0, 0.9);
+            }
+            "deep-sub-lift" => {
+                set(&mut self.eq_bands, 0, 4.5, 0.71);
+                set(&mut self.eq_bands, 1, 4.0, 1.2);
+                set(&mut self.eq_bands, 2, 2.0, 1.4);
+                set(&mut self.eq_bands, 4, -2.0, 1.8);
+                set(&mut self.eq_bands, 15, 1.5, 1.2);
+            }
+            "warm-pa" => {
+                set(&mut self.eq_bands, 1, 2.5, 1.1);
+                set(&mut self.eq_bands, 3, 1.5, 1.4);
+                set(&mut self.eq_bands, 12, -1.5, 2.0);
+                set(&mut self.eq_bands, 13, -1.0, 2.0);
+                set(&mut self.eq_bands, 16, 1.5, 1.2);
+            }
+            "vocal-presence" => {
+                set(&mut self.eq_bands, 4, -2.5, 1.6);
+                set(&mut self.eq_bands, 6, -1.5, 1.8);
+                set(&mut self.eq_bands, 11, 2.5, 1.5);
+                set(&mut self.eq_bands, 13, 2.0, 1.6);
+                set(&mut self.eq_bands, 16, 1.5, 1.1);
+            }
+            "de-mud" => {
+                set(&mut self.eq_bands, 3, -2.0, 1.8);
+                set(&mut self.eq_bands, 4, -3.5, 1.9);
+                set(&mut self.eq_bands, 5, -2.5, 2.0);
+                set(&mut self.eq_bands, 12, 1.5, 1.4);
+            }
+            "airy-tops" => {
+                set(&mut self.eq_bands, 4, -1.5, 1.6);
+                set(&mut self.eq_bands, 14, 2.0, 1.4);
+                set(&mut self.eq_bands, 16, 2.5, 1.2);
+                set(&mut self.eq_bands, 19, 3.0, 0.71);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -656,7 +1034,7 @@ pub struct ConsoleState {
     /// Control Room Mono sum check (`stereo_width = 0.0`)
     #[serde(default)]
     pub mono_sum: bool,
-    /// Calrec Show & Snapshot Memory metadata
+    /// Show & Snapshot Memory metadata
     #[serde(default = "default_show_name")]
     pub show_name: String,
     #[serde(default = "default_vca_groups")]
@@ -1019,8 +1397,16 @@ impl ConsoleState {
                         z.three_way_sub_gain_db = sz.three_way_sub_gain_db;
                         z.three_way_mid_gain_db = sz.three_way_mid_gain_db;
                         z.three_way_high_gain_db = sz.three_way_high_gain_db;
+                        z.three_way_sub_mute = sz.three_way_sub_mute;
+                        z.three_way_mid_mute = sz.three_way_mid_mute;
+                        z.three_way_high_mute = sz.three_way_high_mute;
+                        z.three_way_sub_solo = sz.three_way_sub_solo;
+                        z.three_way_mid_solo = sz.three_way_mid_solo;
+                        z.three_way_high_solo = sz.three_way_high_solo;
                         z.super_bass_enabled = sz.super_bass_enabled;
                         z.super_bass_boost_db = sz.super_bass_boost_db;
+                        z.super_bass_mode = sz.super_bass_mode;
+                        z.super_bass_hpf_hz = sz.super_bass_hpf_hz;
                         z.limiter_enabled = sz.limiter_enabled;
                         z.limiter_ceiling_db = sz.limiter_ceiling_db;
                         z.delay_ms = sz.delay_ms;
@@ -1080,6 +1466,43 @@ impl ConsoleState {
                 self.limiter_ceiling_db = -0.8;
                 self.loudness_target_preset = 2;
             }
+            "club-superbass" => {
+                self.clarity = ClarityModel::preset("club-bass");
+                self.comp_enabled = true;
+                self.comp_threshold_db = -14.0;
+                self.comp_ratio = 2.8;
+                self.comp_attack_ms = 18.0;
+                self.comp_release_ms = 110.0;
+                self.comp_makeup_db = 1.5;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -0.6;
+                self.loudness_target_preset = 2;
+                if let Some(z) = self.zones.first_mut() {
+                    z.apply_super_bass_preset("earthquake");
+                }
+            }
+            "pa-sub-split" => {
+                self.clarity = ClarityModel::preset("live-pa");
+                self.comp_enabled = true;
+                self.comp_threshold_db = -16.0;
+                self.comp_ratio = 2.4;
+                self.comp_attack_ms = 16.0;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -1.0;
+                self.loudness_target_preset = 2;
+                let pri_ep = self.output_endpoint_id.clone();
+                let mut assigned_sub = false;
+                for z in &mut self.zones {
+                    if z.hardware_output_id == pri_ep {
+                        z.apply_xover_driver_preset("tops-80");
+                    } else if !assigned_sub {
+                        z.routed_enabled = true;
+                        z.apply_xover_driver_preset("sub-18");
+                        z.apply_super_bass_preset("earthquake");
+                        assigned_sub = true;
+                    }
+                }
+            }
             _ => {
                 self.reset_clean_unity();
                 self.clarity = ClarityModel::preset("reference-pure");
@@ -1088,6 +1511,100 @@ impl ConsoleState {
                 self.smart_agc_enabled = false;
                 self.quality_gate_enabled = false;
                 self.standby_gate_enabled = false;
+            }
+        }
+    }
+
+    /// 1-click Master 31-Band Graphic EQ presets.
+    pub fn apply_geq31_preset(&mut self, preset_id: &str) {
+        if self.geq31_gains.len() < 31 {
+            self.geq31_gains.resize(31, 0.0);
+        }
+        self.geq31_gains.fill(0.0);
+        if preset_id == "flat" {
+            self.geq31_enabled = false;
+            return;
+        }
+        self.geq31_enabled = true;
+        let curve: [f64; 31] = match preset_id {
+            "harman-live" => [
+                0.5, 1.5, 2.5, 3.0, 2.5, 1.5, 0.5, 0.0, -0.5, -1.0, -1.5, -1.0, -0.5, 0.0, 0.0,
+                0.0, 0.5, 0.5, 1.0, 1.5, 1.5, 1.0, 1.5, 1.5, 1.0, 1.0, 0.5, 0.5, 0.0, 0.0, -0.5,
+            ],
+            "deep-bass" => [
+                1.0, 2.5, 4.5, 5.5, 5.0, 3.5, 2.0, 0.5, -0.5, -1.5, -2.0, -1.5, -0.5, 0.0, 0.0,
+                0.0, 0.0, 0.5, 0.5, 1.0, 1.5, 1.5, 1.0, 1.5, 2.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.0,
+            ],
+            "vocal-clarity" => [
+                -4.0, -3.5, -3.0, -2.0, -1.5, -1.0, -0.5, -0.5, -1.0, -1.5, -2.0, -2.0, -1.5, -0.5,
+                0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 2.5, 2.0, 1.5, 1.5, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0,
+            ],
+            "de-mud" => [
+                0.0, 0.0, 0.5, 0.5, 0.0, 0.0, -0.5, -1.5, -2.5, -3.5, -3.0, -2.0, -1.0, 0.0, 0.0,
+                0.5, 0.5, 1.0, 1.0, 1.5, 1.5, 1.0, 1.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            "warm-acoustic" => [
+                0.0, 0.5, 1.5, 2.5, 2.5, 2.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.0, -0.5, -0.5, 0.0, 0.0,
+                -0.5, -1.0, -1.0, -0.5, 0.0, 0.5, 0.5, 1.0, 1.5, 1.5, 1.0, 0.5, 0.0, 0.0, 0.0,
+            ],
+            _ => [0.0; 31],
+        };
+        self.geq31_gains.copy_from_slice(&curve);
+    }
+
+    /// 1-click Master Bus Dynamics presets.
+    pub fn apply_dynamics_preset(&mut self, preset_id: &str) {
+        match preset_id {
+            "glue" => {
+                self.comp_enabled = true;
+                self.comp_threshold_db = -16.0;
+                self.comp_ratio = 2.0;
+                self.comp_attack_ms = 24.0;
+                self.comp_release_ms = 140.0;
+                self.comp_makeup_db = 1.0;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -1.0;
+            }
+            "broadcast" => {
+                self.gate_enabled = true;
+                self.gate_threshold_db = -50.0;
+                self.de_esser_enabled = true;
+                self.de_esser_hz = 6400.0;
+                self.de_esser_threshold_db = -22.0;
+                self.comp_enabled = true;
+                self.comp_threshold_db = -20.0;
+                self.comp_ratio = 3.2;
+                self.comp_attack_ms = 10.0;
+                self.comp_release_ms = 110.0;
+                self.comp_makeup_db = 2.0;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -1.0;
+            }
+            "concert" => {
+                self.comp_enabled = true;
+                self.comp_threshold_db = -14.0;
+                self.comp_ratio = 2.4;
+                self.comp_attack_ms = 20.0;
+                self.comp_release_ms = 150.0;
+                self.comp_makeup_db = 1.5;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -0.8;
+            }
+            "club" => {
+                self.comp_enabled = true;
+                self.comp_threshold_db = -13.0;
+                self.comp_ratio = 3.0;
+                self.comp_attack_ms = 15.0;
+                self.comp_release_ms = 95.0;
+                self.comp_makeup_db = 2.0;
+                self.limiter_enabled = true;
+                self.limiter_ceiling_db = -0.5;
+            }
+            _ => {
+                self.gate_enabled = false;
+                self.de_esser_enabled = false;
+                self.comp_enabled = false;
+                self.comp_makeup_db = 0.0;
             }
         }
     }
@@ -1209,7 +1726,7 @@ impl ConsoleState {
                 SpeakerZone {
                     id: z.id.clone(),
                     name: z.name.clone(),
-                    role: if is_primary { "main-lr".into() } else { z.role.clone() },
+                    role: z.role.clone(),
                     level_db: z.level_db,
                     delay_ms: z.delay_ms,
                     mute: z.mute || !active_route,
@@ -1236,29 +1753,35 @@ impl ConsoleState {
                         lpf_slope: z.resolved_lpf_slope(),
                     }),
                     active_crossover: Some(ActiveCrossoverConfig {
-                        enabled: z.three_way_enabled,
+                        enabled: z.three_way_enabled || z.super_bass_enabled,
                         sub_to_mid_hz: z.three_way_sub_mid_hz,
                         mid_to_high_hz: z.three_way_mid_high_hz,
                         sub: CrossoverBandConfig {
                             gain_db: z.three_way_sub_gain_db,
                             delay_ms: z.three_way_sub_delay_ms,
+                            mute: z.three_way_sub_mute,
+                            solo: z.three_way_sub_solo,
                             ..Default::default()
                         },
                         mid: CrossoverBandConfig {
                             gain_db: z.three_way_mid_gain_db,
                             delay_ms: z.three_way_mid_delay_ms,
+                            mute: z.three_way_mid_mute,
+                            solo: z.three_way_mid_solo,
                             ..Default::default()
                         },
                         high: CrossoverBandConfig {
                             gain_db: z.three_way_high_gain_db,
                             delay_ms: z.three_way_high_delay_ms,
+                            mute: z.three_way_high_mute,
+                            solo: z.three_way_high_solo,
                             ..Default::default()
                         },
                         super_bass: Some(SuperBassConfig {
                             enabled: z.super_bass_enabled,
                             boost_db: z.super_bass_boost_db,
-                            mode: 0,
-                            sub_infrasound_hpf_hz: 28.0,
+                            mode: z.super_bass_mode,
+                            sub_infrasound_hpf_hz: z.super_bass_hpf_hz,
                         }),
                     }),
                     phase_allpass: z.phase_ap.to_vec(),
