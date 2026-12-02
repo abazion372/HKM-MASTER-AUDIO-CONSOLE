@@ -111,6 +111,7 @@ impl Drop for ObsClient {
 }
 
 fn worker_loop(rx: Receiver<ObsCmd>, status: Arc<Mutex<ObsStatusSnapshot>>) {
+    crate::win_rt::set_current_thread_below_normal();
     let mut ws: Option<WsConn> = None;
     let mut req_seq: u64 = 1;
     let mut last_poll = Instant::now() - Duration::from_secs(5);

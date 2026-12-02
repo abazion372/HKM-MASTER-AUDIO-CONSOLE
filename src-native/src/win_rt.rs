@@ -303,6 +303,29 @@ pub fn current_ac_line_status() -> Option<u8> {
     }
 }
 
+/// Drops the calling non-audio thread (`hkm-watchdog`, `hkm-v2-isolation`, `hkm-obs-ws`)
+/// to `THREAD_PRIORITY_BELOW_NORMAL` (-1) so it never preempts MMCSS audio threads.
+pub fn set_current_thread_below_normal() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Ensures UI thread stays at `THREAD_PRIORITY_NORMAL` (0) inside `HIGH_PRIORITY_CLASS`.
+pub fn set_current_thread_normal() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    }
+}
+
 /// Read current process working-set RAM in megabytes (zero external crates!).
 pub fn current_process_ram_mb() -> f32 {
     #[cfg(windows)]
@@ -360,6 +383,7 @@ struct IsolationWatcher {
 #[derive(Default)]
 pub struct SourceIsolation {
     enabled: AtomicBool,
+    muted_system_sounds: AtomicBool,
     muted_pids: Mutex<HashSet<u32>>,
     watcher: Mutex<Option<IsolationWatcher>>,
 }
@@ -377,7 +401,7 @@ impl SourceIsolation {
 
     pub fn set_enabled(&self, enable: bool) -> u32 {
         if enable {
-            let count = isolate_other_sessions(self);
+            let count = isolate_other_sessions(self, None);
             self.enabled.store(true, Ordering::Relaxed);
             self.spawn_watcher();
             count
@@ -398,11 +422,17 @@ impl SourceIsolation {
             let join = std::thread::Builder::new()
                 .name("hkm-v2-isolation".into())
                 .spawn(move || {
+                    set_current_thread_below_normal();
+                    #[cfg(windows)]
+                    let cached_enum = create_mta_enumerator();
+                    #[cfg(not(windows))]
+                    let cached_enum: Option<()> = None;
+
                     let (lock, cvar) = &*stop2;
                     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*g {
                         let (ng, _) = cvar
-                            .wait_timeout(g, Duration::from_millis(250))
+                            .wait_timeout(g, Duration::from_millis(1500))
                             .unwrap_or_else(|e| e.into_inner());
                         g = ng;
                         if *g {
@@ -411,7 +441,7 @@ impl SourceIsolation {
                         drop(g);
                         let iso = isolation();
                         if iso.is_enabled() {
-                            let _ = isolate_other_sessions(iso);
+                            let _ = isolate_other_sessions(iso, cached_enum.as_ref());
                         }
                         g = lock.lock().unwrap_or_else(|e| e.into_inner());
                     }
@@ -490,65 +520,104 @@ pub fn ensure_self_sessions_unmuted() {
 }
 
 #[cfg(windows)]
-fn isolate_other_sessions(iso: &SourceIsolation) -> u32 {
+fn create_mta_enumerator() -> Option<windows::Win32::Media::Audio::IMMDeviceEnumerator> {
+    use windows::Win32::Media::Audio::MMDeviceEnumerator;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
+    }
+}
+
+#[cfg(windows)]
+fn active_render_devices(
+    enumerator: &windows::Win32::Media::Audio::IMMDeviceEnumerator,
+) -> Vec<windows::Win32::Media::Audio::IMMDevice> {
+    use windows::Win32::Media::Audio::{eConsole, eRender, DEVICE_STATE_ACTIVE};
+    let mut out = Vec::new();
+    unsafe {
+        if let Ok(col) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            let count = col.GetCount().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = col.Item(i) {
+                    out.push(dev);
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Ok(def) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                out.push(def);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn isolate_other_sessions(
+    iso: &SourceIsolation,
+    cached: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+) -> u32 {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-        ISimpleAudioVolume, MMDeviceEnumerator,
+        IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume,
     };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+
+    let owned_enum;
+    let enumerator = match cached {
+        Some(e) => e,
+        None => match create_mta_enumerator() {
+            Some(e) => {
+                owned_enum = e;
+                &owned_enum
+            }
+            None => return 0,
+        },
     };
 
     let mut muted_count = 0u32;
     let self_pid = std::process::id();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return 0;
-        };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return 0;
-        };
-        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
-            return 0;
-        };
-        let Ok(list) = mgr.GetSessionEnumerator() else {
-            return 0;
-        };
-        let count = list.GetCount().unwrap_or(0);
-        for i in 0..count {
-            let Ok(ctrl) = list.GetSession(i) else {
+        for device in active_render_devices(enumerator) {
+            let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(
+                windows::Win32::System::Com::CLSCTX_ALL,
+                None,
+            ) else {
                 continue;
             };
-            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+            let Ok(list) = mgr.GetSessionEnumerator() else {
                 continue;
             };
-            let pid = ctrl2.GetProcessId().unwrap_or(0);
-            // NOTE: Never check `IsSystemSoundsSession().is_ok()` — in COM,
-            // BOTH S_OK (system sounds) AND S_FALSE (normal apps!) map to `Ok(())`!
-            // Skipping `pid == 0` already skips the Windows System Sounds session cleanly.
-            if pid == 0 {
-                continue;
-            }
-            let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
-                continue;
-            };
-            if pid == self_pid {
-                // Guarantee HKM's own playback session is NEVER muted!
-                if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
-                    let _ = vol.SetMute(false, std::ptr::null());
+            let count = list.GetCount().unwrap_or(0);
+            for i in 0..count {
+                let Ok(ctrl) = list.GetSession(i) else {
+                    continue;
+                };
+                let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                    continue;
+                };
+                let pid = ctrl2.GetProcessId().unwrap_or(0);
+                let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
+                    continue;
+                };
+                if pid == self_pid {
+                    // Guarantee HKM's own playback session is NEVER muted!
+                    if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                        let _ = vol.SetMute(false, std::ptr::null());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-            if !already_muted && vol.SetMute(true, std::ptr::null()).is_ok() {
-                if let Ok(mut set) = iso.muted_pids.lock() {
-                    set.insert(pid);
+                let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                if !already_muted && vol.SetMute(true, std::ptr::null()).is_ok() {
+                    if pid == 0 {
+                        // Track Windows System Sounds separately so charger chimes & OS beeps
+                        // stay silenced while live, and restore cleanly on stop!
+                        iso.muted_system_sounds.store(true, Ordering::Release);
+                    } else if let Ok(mut set) = iso.muted_pids.lock() {
+                        set.insert(pid);
+                    }
+                    muted_count += 1;
                 }
-                muted_count += 1;
             }
         }
     }
@@ -559,56 +628,57 @@ fn isolate_other_sessions(iso: &SourceIsolation) -> u32 {
 fn restore_isolated_sessions(iso: &SourceIsolation) -> u32 {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-        ISimpleAudioVolume, MMDeviceEnumerator,
-    };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+        IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume,
     };
 
+    let restore_sys = iso.muted_system_sounds.swap(false, Ordering::AcqRel);
     let targets: HashSet<u32> = iso
         .muted_pids
         .lock()
         .map(|mut s| std::mem::take(&mut *s))
         .unwrap_or_default();
-    if targets.is_empty() {
+    if targets.is_empty() && !restore_sys {
         return 0;
     }
 
+    let Some(enumerator) = create_mta_enumerator() else {
+        return 0;
+    };
     let mut restored = 0u32;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return 0;
-        };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return 0;
-        };
-        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
-            return 0;
-        };
-        let Ok(list) = mgr.GetSessionEnumerator() else {
-            return 0;
-        };
-        let count = list.GetCount().unwrap_or(0);
-        for i in 0..count {
-            let Ok(ctrl) = list.GetSession(i) else {
+        for device in active_render_devices(&enumerator) {
+            let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(
+                windows::Win32::System::Com::CLSCTX_ALL,
+                None,
+            ) else {
                 continue;
             };
-            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+            let Ok(list) = mgr.GetSessionEnumerator() else {
                 continue;
             };
-            let pid = ctrl2.GetProcessId().unwrap_or(0);
-            if !targets.contains(&pid) {
-                continue;
-            }
-            let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
-                continue;
-            };
-            if vol.SetMute(false, std::ptr::null()).is_ok() {
-                restored += 1;
+            let count = list.GetCount().unwrap_or(0);
+            for i in 0..count {
+                let Ok(ctrl) = list.GetSession(i) else {
+                    continue;
+                };
+                let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                    continue;
+                };
+                let pid = ctrl2.GetProcessId().unwrap_or(0);
+                let should_restore = if pid == 0 {
+                    restore_sys
+                } else {
+                    targets.contains(&pid)
+                };
+                if !should_restore {
+                    continue;
+                }
+                let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
+                    continue;
+                };
+                if vol.SetMute(false, std::ptr::null()).is_ok() {
+                    restored += 1;
+                }
             }
         }
     }
@@ -616,7 +686,7 @@ fn restore_isolated_sessions(iso: &SourceIsolation) -> u32 {
 }
 
 #[cfg(not(windows))]
-fn isolate_other_sessions(_iso: &SourceIsolation) -> u32 {
+fn isolate_other_sessions(_iso: &SourceIsolation, _cached: Option<&()>) -> u32 {
     0
 }
 

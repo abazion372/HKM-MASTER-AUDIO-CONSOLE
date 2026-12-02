@@ -993,6 +993,17 @@ impl NativeEngine {
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    #[cfg(windows)]
+                    {
+                        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+                        extern "system" {
+                            fn GetCurrentThread() -> isize;
+                            fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+                        }
+                        unsafe {
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        }
+                    }
                     let (lock, cvar) = &*watchdog_stop2;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*guard {

@@ -69,17 +69,30 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
           $outFile = (Resolve-Path "dist-release").Path + "\$setupName"
           $makensis = @(
+            (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
             "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe",
             "C:\Program Files (x86)\NSIS\makensis.exe",
-            "C:\Program Files\NSIS\makensis.exe"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            "C:\Program Files\NSIS\makensis.exe",
+            "C:\ProgramData\chocolatey\bin\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $makensis) {
+            Write-Host "Installing NSIS via Chocolatey..."
+            choco install nsis -y --no-progress | Out-Null
+            $makensis = @(
+              (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe",
+              "C:\ProgramData\chocolatey\bin\makensis.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
           if (-not $makensis) { throw "makensis.exe not found" }
 
           & $makensis "/DAPP_VERSION=$ver" "/DSRC_EXE=..\target\release\hkm-audio-system.exe" "/DOUT_FILE=$outFile" "src-native\installer\hkm-v2-setup.nsi"
           if ($LASTEXITCODE -ne 0) { throw "NSIS build failed" }
 
           bun install
-          bunx tauri signer sign $outFile
+          Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PATH -ErrorAction SilentlyContinue
+          bunx tauri signer sign --app-version $ver $outFile
           $sig = (Get-Content "${outFile}.sig" -Raw).Trim()
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
           $url = "https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/releases/download/$tag/$assetName"

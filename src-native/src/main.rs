@@ -248,6 +248,7 @@ struct HkmNativeConsoleApp {
 
 impl HkmNativeConsoleApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        win_rt::set_current_thread_normal();
         apply_console_theme(&cc.egui_ctx);
         let engine = NativeEngine::new();
         let ctrl = AudioControlWorker::spawn(engine.clone());

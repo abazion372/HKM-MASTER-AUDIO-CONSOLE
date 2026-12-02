@@ -4244,4 +4244,66 @@ fn audit_obs_stream_bus_independent_level_and_limiter() {
     );
 }
 
+#[test]
+fn audit_shared_40ms_capture_ring_absorbs_30ms_os_stall_zero_underruns() {
+    use std::f64::consts::PI;
+
+    let plane = Arc::new(ControlPlane::new());
+    let cap = 48_000 * 2;
+    let mut feed = ResamplerFeed::new_with_target(48_000, 48_000, cap, 40);
+    let (mut prod, mut cons) = rtrb::RingBuffer::new(cap);
+    let mut phase = 0.0_f64;
+
+    let push_ms = |feed: &mut ResamplerFeed, prod: &mut rtrb::Producer<(f32, f32)>, plane: &Arc<ControlPlane>, ms: usize, ph: &mut f64| {
+        let n = ms * 48;
+        let mut blk = Vec::with_capacity(n);
+        for _ in 0..n {
+            let s = 0.4 * (2.0 * PI * 440.0 * *ph / 48_000.0).sin() as f32;
+            *ph += 1.0;
+            blk.push((s, s));
+        }
+        feed.push(&blk, prod, plane);
+    };
+
+    // Pre-fill matching 40 ms shared-mode cushion
+    push_ms(&mut feed, &mut prod, &plane, 40, &mut phase);
+
+    let mut prev = 0.0_f32;
+    let mut max_step = 0.0_f32;
+    for tick in 0..40usize {
+        if (10..=12).contains(&tick) {
+            // Simulate 30 ms Windows OS / background DPC capture stall (0 capture frames arrive!)
+        } else if tick == 13 {
+            // Burst catch-up when capture resumes (30 ms stall + 10 ms current = 40 ms)
+            push_ms(&mut feed, &mut prod, &plane, 40, &mut phase);
+        } else {
+            push_ms(&mut feed, &mut prod, &plane, 10, &mut phase);
+        }
+
+        assert!(
+            cons.slots() >= 480,
+            "Render starved on tick {tick} during 30 ms capture stall! avail={} frames",
+            cons.slots()
+        );
+        for i in 0..480 {
+            let (l, _) = cons.pop().unwrap();
+            if tick > 0 || i > 0 {
+                max_step = max_step.max((l - prev).abs());
+            }
+            prev = l;
+        }
+    }
+
+    assert_eq!(
+        plane.meters.overruns.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "Burst catchup overflowed 40ms ring"
+    );
+    assert!(
+        max_step < 0.08,
+        "Discontinuity observed across 30 ms stall recovery: max_step={max_step:.4}"
+    );
+}
+
+
 

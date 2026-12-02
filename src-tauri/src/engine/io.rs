@@ -646,7 +646,7 @@ fn open_capture_shared(endpoint_id: Option<&str>, _loopback: bool) -> Result<Ope
     let mix = client.get_mixformat().map_err(|e| e.to_string())?;
     let mode = wasapi::StreamMode::EventsShared {
         autoconvert: false,
-        buffer_duration_hns: 500_000, // 50 ms capture cushion (0 ms added latency, 5x launch-spike safety)
+        buffer_duration_hns: 800_000, // 80 ms capture cushion (0 ms added latency, bursts/DPC immune)
     };
     client
         .initialize_client(&mix, wasapi::Direction::Capture, mode, None)
@@ -686,7 +686,7 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
         let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, 2, None);
         let mode = wasapi::StreamMode::EventsShared {
             autoconvert: false,
-            buffer_duration_hns: 500_000, // 50 ms loopback cushion
+            buffer_duration_hns: 800_000, // 80 ms loopback cushion
         };
         match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
             Ok(()) => {
@@ -714,6 +714,22 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
 }
 
 #[cfg(windows)]
+fn prefill_shared_render_silence(
+    render: &wasapi::AudioRenderClient,
+    format: &DeviceFormat,
+    buffer_frames: u32,
+) {
+    let n = (buffer_frames as usize).min(16_384);
+    if n == 0 || format.block_align == 0 {
+        return;
+    }
+    // Pre-filling the entire shared DMA ring with silence before `start_stream()`
+    // prevents wakeup #1 from demanding a full 60 ms burst that starves capture/aux rings!
+    let zeros = vec![0u8; n * format.block_align];
+    let _ = render.write_to_device(&zeros, None);
+}
+
+#[cfg(windows)]
 fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
     let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let device = match endpoint_id {
@@ -725,6 +741,12 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
             .map_err(|e| format!("default render device unavailable: {e}"))?,
     };
     let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+    // Request WASAPI RAW stream mode (bypasses glitch-prone Realtek/Dolby/Nahimic/Waves OEM APOs!)
+    let _ = client.set_properties(
+        wasapi::AudioClientProperties::new()
+            .set_category(wasapi::StreamCategory::Media)
+            .set_option(wasapi::StreamOption::Raw),
+    );
     let mix = client.get_mixformat().map_err(|e| e.to_string())?;
     client
         .initialize_client(
@@ -732,9 +754,9 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
             wasapi::Direction::Render,
             wasapi::StreamMode::EventsShared {
                 autoconvert: false,
-                // 40 ms shared DMA buffer absorbs Windows AC/DC power-transition DPC
+                // 60 ms shared DMA buffer absorbs Windows AC/DC power-transition DPC
                 // spikes and heavy background app bursts cleanly without interfering!
-                buffer_duration_hns: 400_000,
+                buffer_duration_hns: 600_000,
             },
             None,
         )
@@ -881,13 +903,29 @@ pub(crate) struct ResamplerFeed {
 }
 
 impl ResamplerFeed {
+    #[cfg(test)]
     pub(crate) fn new(from_rate: u32, to_rate: u32, capacity: usize) -> Self {
+        Self::new_with_target(from_rate, to_rate, capacity, 16)
+    }
+
+    pub(crate) fn new_with_target(
+        from_rate: u32,
+        to_rate: u32,
+        capacity: usize,
+        target_ms: usize,
+    ) -> Self {
         let from_sr = from_rate.max(8000);
         let to_sr = to_rate.max(8000) as usize;
-        // Tight 16 ms target ring fill locked within ±1.0 ms by damped PI-PLL!
-        let target = (to_sr * 16 / 1000).max(256);
-        let deadband = (to_sr / 1000).max(32); // ±1.0 ms tight stage-lock deadband
-        let max_occ = (to_sr * 55 / 1000).max(target * 3).min(capacity.saturating_sub(256));
+        let t_ms = target_ms.clamp(8, 120);
+        let target = (to_sr * t_ms / 1000).max(256);
+        let deadband = if t_ms >= 30 {
+            (to_sr * 2 / 1000).max(48)
+        } else {
+            (to_sr / 1000).max(32)
+        };
+        let max_occ = (to_sr * (t_ms * 4).max(55) / 1000)
+            .max(target * 3)
+            .min(capacity.saturating_sub(256));
         let pll_interval = (to_sr / 8).max(2048); // update PI-PLL gently (~8 Hz)
 
         let mode = if from_sr == to_rate.max(8000) {
@@ -1236,10 +1274,11 @@ pub fn start_capture(
                         .target_engine_rate
                         .load(Ordering::Relaxed)
                         .clamp(8_000, 384_000);
-                    let mut resampler = ResamplerFeed::new(
+                    let mut resampler = ResamplerFeed::new_with_target(
                         stream.format.sample_rate,
                         live_target_rate,
                         cap_capacity,
+                        40,
                     );
                     let mut stream_lost = false;
                     let mut lost_reason: Option<String> = None;
@@ -1253,10 +1292,11 @@ pub fn start_capture(
                             .clamp(8_000, 384_000);
                         if cur_target != live_target_rate {
                             live_target_rate = cur_target;
-                            resampler = ResamplerFeed::new(
+                            resampler = ResamplerFeed::new_with_target(
                                 stream.format.sample_rate,
                                 live_target_rate,
                                 cap_capacity,
+                                40,
                             );
                         }
 
@@ -1586,17 +1626,17 @@ pub fn start_primary(
                         out.primary.resize(max_chunk_frames * channels, 0.0);
                     }
 
-                    // Match consumer buffering to ResamplerFeed's 16 ms target / [8..24 ms] deadband
-                    // (shared mode) or ultra-tight exclusive mode so OS jitter NEVER triggers crackles!
+                    // Shared mode uses a 40 ms capture-ring cushion matching `ResamplerFeed::new_with_target(..., 40)`
+                    // so heavy Windows background activity / Defender / charger transitions NEVER cause underruns!
                     let (min_prebuffer, target_fill, hard_overrun) = if is_exclusive {
                         let min_p = (rate as usize * 6 / 1000).max(192);
                         let tgt = (rate as usize * 8 / 1000).max(256);
                         let ovr = (rate as usize * 48 / 1000).max(tgt * 4);
                         (min_p, tgt, ovr)
                     } else {
-                        let min_p = (rate as usize * 14 / 1000).max(480);
-                        let tgt = (rate as usize * 16 / 1000).max(512);
-                        let ovr = (rate as usize * 64 / 1000).max(tgt * 3);
+                        let min_p = (rate as usize * 36 / 1000).max(1024);
+                        let tgt = (rate as usize * 40 / 1000).max(1280);
+                        let ovr = (rate as usize * 160 / 1000).max(tgt * 3);
                         (min_p, tgt, ovr)
                     };
 
@@ -1618,6 +1658,9 @@ pub fn start_primary(
                         }
                     }
 
+                    if !is_exclusive {
+                        prefill_shared_render_silence(&render, &stream.format, stream.buffer_frames);
+                    }
                     if let Err(e) = stream.client.start_stream() {
                         eprintln!("[hkm-audio] primary start_stream failed: {e}");
                         sleep_interruptible(&stop2, backoff_ms);
@@ -2023,10 +2066,16 @@ pub(crate) struct SinkResampler {
     pll_frames: usize,
     avg_occ: f64,
     integrator: f64,
+    target_ms: f64,
 }
 
 impl SinkResampler {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_target_ms(20.0)
+    }
+
+    pub(crate) fn with_target_ms(target_ms: f64) -> Self {
         SinkResampler {
             hist: [(0.0, 0.0); 4],
             phase: 0.0,
@@ -2035,6 +2084,7 @@ impl SinkResampler {
             pll_frames: 0,
             avg_occ: 0.0,
             integrator: 0.0,
+            target_ms: target_ms.clamp(12.0, 80.0),
         }
     }
 
@@ -2066,7 +2116,7 @@ impl SinkResampler {
     }
 
     fn update_pll_post_pull(&mut self, post_occ: usize, src_sr: f64, dst_sr: f64, base_step: f64, frames: usize) {
-        let target_f = (src_sr * 0.020).round(); // 20.0 ms persistent post-pull buffer lock center
+        let target_f = (src_sr * (self.target_ms * 0.001)).round(); // Persistent post-pull buffer lock center
         let deadband_f = (src_sr * 0.00025).max(8.0); // ±0.25 ms (±12 samples @ 48 kHz)
         self.pll_frames += frames;
         let pll_period = (dst_sr / 20.0) as usize;
@@ -2233,7 +2283,7 @@ pub fn start_sink(
                 let mut inter: Vec<f32> = Vec::with_capacity(4096 * 8);
                 let mut bytes: Vec<u8> = Vec::with_capacity(4096 * 8 * 4);
                 let mut state = FeedRingState::default();
-                let mut resampler = SinkResampler::new();
+                let mut resampler = SinkResampler::with_target_ms(30.0);
 
                 while !stop2.load(Ordering::Acquire) {
                     let stream = match stream_opt.take() {
@@ -2263,9 +2313,9 @@ pub fn start_sink(
                     };
                     let sink_sr = stream.format.sample_rate.max(8000);
                     let src_sr_init = plane.target_engine_rate.load(Ordering::Relaxed).max(8000) as usize;
-                    let target_fill = (src_sr_init * 20 / 1000).max(512);
-                    let min_prebuf = target_fill; // Re-center straight to exact 20.0 ms stage lock!
-                    let hard_overrun = (src_sr_init * 80 / 1000).max(target_fill * 3);
+                    let target_fill = (src_sr_init * 30 / 1000).max(512);
+                    let min_prebuf = target_fill; // Re-center straight to exact 30.0 ms stage lock!
+                    let hard_overrun = (src_sr_init * 120 / 1000).max(target_fill * 3);
                     // Flush stale sink frames before starting so aux/stream sinks stay 100% in sync!
                     let stale = cons.slots();
                     if stale > target_fill {
@@ -2278,6 +2328,7 @@ pub fn start_sink(
                     resampler.reset_keep_drift();
                     state.prebuffered = cons.slots() >= min_prebuf;
                     state.needs_fade_in = true;
+                    prefill_shared_render_silence(&render, &stream.format, stream.buffer_frames);
                     if stream.client.start_stream().is_err() {
                         sleep_interruptible(&stop2, backoff_ms);
                         continue;
