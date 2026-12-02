@@ -122,18 +122,22 @@ pub fn render_meters_dashboard(
             });
             ui.add_space(4.0);
 
-            let n_in = state.channels.len().min(6);
+            let n_in = state.channels.len();
             let cell_h = (top_h - 42.0).max(115.0);
             if n_in == 0 {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new("No active input devices detected.").size(10.5).color(TEXT_MUTED));
                 });
             } else {
-                let cell_w = ((iw - (n_in as f32 - 1.0) * 6.0) / n_in as f32).max(62.0);
+                let cell_w = ((iw - (n_in as f32 - 1.0) * 6.0) / n_in as f32).clamp(68.0, 110.0);
                 let meter_h = (cell_h - 46.0).max(56.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (i, ch) in state.channels.iter().enumerate().take(n_in) {
+                egui::ScrollArea::horizontal()
+                    .id_salt("hkm_meters_in_bank_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (i, ch) in state.channels.iter().enumerate() {
                         let col = strip_palette_color(&ch.color_tag);
                         let rms = if running && !ch.mute {
                             meters.channel_rms_db.get(i).copied().unwrap_or(-60.0)
@@ -170,6 +174,7 @@ pub fn render_meters_dashboard(
                         });
                     }
                 });
+                    });
             }
         });
 
@@ -195,19 +200,23 @@ pub fn render_meters_dashboard(
             });
             ui.add_space(4.0);
 
-            let n_out = state.zones.len().min(6);
+            let n_out = state.zones.len();
             let cell_h = (top_h - 42.0).max(115.0);
             if n_out == 0 {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new("No speaker outputs detected.").size(10.5).color(TEXT_MUTED));
                 });
             } else {
-                let cell_w = ((iw - (n_out as f32 - 1.0) * 6.0) / n_out as f32).max(62.0);
+                let cell_w = ((iw - (n_out as f32 - 1.0) * 6.0) / n_out as f32).clamp(68.0, 110.0);
                 let meter_h = (cell_h - 46.0).max(56.0);
                 let primary_ep = &state.output_endpoint_id;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for z in state.zones.iter().take(n_out) {
+                egui::ScrollArea::horizontal()
+                    .id_salt("hkm_meters_out_bank_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for z in state.zones.iter() {
                         let is_pri = &z.hardware_output_id == primary_ep;
                         let routed = is_pri || z.routed_enabled;
                         let col = path_role_color(&z.role, is_pri, routed);
@@ -248,6 +257,7 @@ pub fn render_meters_dashboard(
                         });
                     }
                 });
+                    });
             }
         });
     });

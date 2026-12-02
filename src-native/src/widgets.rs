@@ -90,24 +90,26 @@ fn meter_segment_color(frac: f32) -> Color32 {
 // 1. Machined Broadcast Containers (Strict top_down layout!)
 // ---------------------------------------------------------------------------
 
-/// Fixed-size machined broadcast module card with 1px hairline seam, top specular edge,
-/// and optional 2px full-width path-color accent bar.
+/// Adaptive-height machined broadcast module card: locks exact `width`, enforces `min_height`,
+/// and expands vertically when contents require scrolling rather than clipping controls.
 pub fn console_panel(
     ui: &mut Ui,
     width: f32,
-    height: f32,
+    min_height: f32,
     top_accent: Option<Color32>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let w = width.max(60.0);
-    let h = height.max(60.0);
+    let h = min_height.max(60.0);
     let pad_x = 9_i8;
     let pad_top = if top_accent.is_some() { 10_i8 } else { 8_i8 };
     let pad_bot = 8_i8;
     let inner_w = (w - (pad_x as f32) * 2.0).max(40.0);
     let inner_h = (h - (pad_top as f32 + pad_bot as f32)).max(40.0);
 
-    ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::top_down(Align::LEFT), |ui| {
+    ui.vertical(|ui| {
+        ui.set_min_width(w);
+        ui.set_max_width(w);
         let resp = egui::Frame::new()
             .fill(BG_PANEL)
             .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
@@ -120,7 +122,7 @@ pub fn console_panel(
             })
             .show(ui, |ui| {
                 ui.set_min_size(Vec2::new(inner_w, inner_h));
-                ui.set_max_size(Vec2::new(inner_w, inner_h));
+                ui.set_max_width(inner_w);
                 ui.with_layout(Layout::top_down(Align::LEFT), add_contents);
             });
 
@@ -138,6 +140,34 @@ pub fn console_panel(
                 Stroke::new(1.0_f32, BORDER_SPECULAR),
             );
         }
+    });
+}
+
+/// Recessed OLED/TFT well with exact width and expandable height so wrapped rows never clip.
+pub fn console_well_auto(
+    ui: &mut Ui,
+    width: f32,
+    min_height: f32,
+    border_col: Color32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let w = width.max(50.0);
+    let h = min_height.max(32.0);
+    let inner_w = (w - 14.0).max(34.0);
+    let inner_h = (h - 10.0).max(22.0);
+    ui.vertical(|ui| {
+        ui.set_min_width(w);
+        ui.set_max_width(w);
+        egui::Frame::new()
+            .fill(BG_OLED_WELL)
+            .stroke(Stroke::new(1.0_f32, border_col))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(7, 5))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(inner_w, inner_h));
+                ui.set_max_width(inner_w);
+                ui.with_layout(Layout::top_down(Align::LEFT), add_contents);
+            });
     });
 }
 
@@ -334,7 +364,7 @@ pub fn console_led_switch(
     changed
 }
 
-/// Assist screen sub-tab rail (always laid out left-to-right!).
+/// Assist screen sub-tab rail (wraps cleanly on compact displays).
 pub fn console_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> bool {
     let mut switched = false;
     egui::Frame::new()
@@ -343,8 +373,8 @@ pub fn console_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> boo
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(4, 3))
         .show(ui, |ui| {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                 for (i, &lbl) in labels.iter().enumerate() {
                     let is_act = *active == i;
                     let g = ui.painter().layout_no_wrap(

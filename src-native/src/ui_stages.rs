@@ -66,6 +66,7 @@ impl Default for CalibrationUiState {
     }
 }
 
+#[allow(dead_code)]
 pub struct UiSelection {
     pub selected_channel: usize,
     pub input_bank: usize,
@@ -170,22 +171,33 @@ fn render_workspace_header(
     subtitle: &str,
     sub_tab: Option<(&mut usize, &[&str])>,
 ) {
-    let w = ui.available_width().max(640.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(w, 36.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).monospace().size(15.5).strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new(subtitle).size(9.5).color(TEXT_SECONDARY));
-            });
+    let w = ui.available_width().max(520.0);
+    if w < 1040.0 {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).monospace().size(15.0).strong().color(TEXT_PRIMARY));
+            ui.label(RichText::new(subtitle).size(9.5).color(TEXT_SECONDARY));
             if let Some((active, labels)) = sub_tab {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    console_sub_tabs(ui, active, labels);
-                });
+                ui.add_space(4.0);
+                console_sub_tabs(ui, active, labels);
             }
-        },
-    );
+        });
+    } else {
+        ui.allocate_ui_with_layout(
+            Vec2::new(w, 36.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).monospace().size(15.5).strong().color(TEXT_PRIMARY));
+                    ui.label(RichText::new(subtitle).size(9.5).color(TEXT_SECONDARY));
+                });
+                if let Some((active, labels)) = sub_tab {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        console_sub_tabs(ui, active, labels);
+                    });
+                }
+            },
+        );
+    }
     ui.add_space(7.0);
 }
 
@@ -196,19 +208,10 @@ fn render_rail_selector_row(ui: &mut Ui, state: &ConsoleState, selected_zone: &m
     if *selected_zone >= state.zones.len() {
         *selected_zone = 0;
     }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
         ui.label(RichText::new("OUTPUT:").monospace().size(9.0).strong().color(TEXT_MUTED));
-        let per_page = 5usize;
-        let page = *selected_zone / per_page;
-        let start = page * per_page;
-        let end = (start + per_page).min(state.zones.len());
-        if state.zones.len() > per_page
-            && console_tactile_button(ui, "<", false, ACCENT_BLUE, false).clicked()
-        {
-            *selected_zone = if page == 0 { state.zones.len() - 1 } else { (page - 1) * per_page };
-        }
-        for (i, z) in state.zones.iter().enumerate().take(end).skip(start) {
+        for (i, z) in state.zones.iter().enumerate() {
             let active = *selected_zone == i;
             let is_pri = z.hardware_output_id == state.output_endpoint_id;
             let routed = is_pri || z.routed_enabled;
@@ -224,14 +227,10 @@ fn render_rail_selector_row(ui: &mut Ui, state: &ConsoleState, selected_zone: &m
                 format!(" {}", z.output_channel_pair.replace("channels-", "ch"))
             };
             let band = z.passband_summary();
-            let lbl = format!("{dot} {}{ch_tag} [{band}]", short_name(&z.name, 14));
+            let lbl = format!("{dot} {}{ch_tag} [{band}]", short_name(&z.name, 16));
             if console_tactile_button(ui, &lbl, active, col, false).clicked() {
                 *selected_zone = i;
             }
-        }
-        if state.zones.len() > per_page && console_tactile_button(ui, ">", false, ACCENT_BLUE, false).clicked() {
-            let next = end;
-            *selected_zone = if next < state.zones.len() { next } else { 0 };
         }
     });
 }
@@ -423,41 +422,33 @@ pub fn render_workspace_inputs(
     }
 
     match sel.inputs_subtab {
-        // Sub-tab 0: Broadcast Vertical Channel Strips (up to 4 per bank)
+        // Sub-tab 0: Broadcast Vertical Channel Strips (ALL inputs visible with horizontal scroll!)
         0 => {
-            let per_bank = 4usize;
-            let total_banks = state.channels.len().div_ceil(per_bank).max(1);
-            if sel.input_bank >= total_banks {
-                sel.input_bank = 0;
-            }
-            let mut extra_h = 0.0_f32;
-            if total_banks > 1 {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("FADER BANK:").monospace().size(9.0).color(TEXT_MUTED));
-                    for b in 0..total_banks {
-                        let s = b * per_bank + 1;
-                        let e = ((b + 1) * per_bank).min(state.channels.len());
-                        if console_tactile_button(ui, &format!("IN {s}-{e}"), sel.input_bank == b, ACCENT_BLUE, false).clicked() {
-                            sel.input_bank = b;
-                        }
-                    }
-                });
-                ui.add_space(5.0);
-                extra_h = 28.0;
-            }
-
-            let start = sel.input_bank * per_bank;
-            let end = (start + per_bank).min(state.channels.len());
-            let count = (end - start).max(1);
+            let count = state.channels.len().max(1);
             let gap = 8.0_f32;
-            let col_w = ((total_w - gap * (count as f32 - 1.0)) / count as f32).max(150.0);
-            let card_h = (total_h - extra_h).max(340.0);
-            let fader_h = (card_h - 246.0).clamp(78.0, 210.0);
+            let col_w = ((total_w - gap * (count as f32 - 1.0)) / count as f32).clamp(186.0, 260.0);
+            let mut extra_h = 0.0_f32;
+            if (count as f32) * (col_w + gap) > total_w + 4.0 {
+                ui.label(
+                    RichText::new(format!("ALL {count} INPUTS LOADED · SCROLL HORIZONTALLY FOR ALL STRIPS"))
+                        .monospace()
+                        .size(8.5)
+                        .color(ACCENT_TEAL),
+                );
+                ui.add_space(4.0);
+                extra_h = 20.0;
+            }
+            let card_h = (total_h - extra_h).max(385.0);
+            let fader_h = (card_h - 246.0).clamp(96.0, 210.0);
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (i, ch) in state.channels.iter_mut().enumerate().take(end).skip(start) {
-                    let is_sel = sel.selected_channel == i;
+            egui::ScrollArea::horizontal()
+                .id_salt("hkm_inputs_fader_bay_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (i, ch) in state.channels.iter_mut().enumerate() {
+                            let is_sel = sel.selected_channel == i;
                     let strip_col = strip_palette_color(&ch.color_tag);
 
                     console_panel(ui, col_w, card_h, Some(if is_sel { ACCENT_BLUE_BRIGHT } else { strip_col }), |ui| {
@@ -583,16 +574,17 @@ pub fn render_workspace_inputs(
                     });
                 }
             });
+                });
         }
 
         // Sub-tab 1: Path Processing (Color, VCA, Order Swap EQ<->DYN, A/B, Preamp, EQ Plot, Dynamics Curve)
         1 => {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 ui.label(RichText::new("ACCESS:").monospace().size(9.0).color(TEXT_MUTED));
                 for (i, c) in state.channels.iter().enumerate() {
                     let col = strip_palette_color(&c.color_tag);
-                    let lbl = format!("IN{} · {}", i + 1, short_name(&c.name, 14));
+                    let lbl = format!("IN{} · {}", i + 1, short_name(&c.name, 16));
                     if console_tactile_button(ui, &lbl, sel.selected_channel == i, if sel.selected_channel == i { ACCENT_BLUE_BRIGHT } else { col }, false).clicked() {
                         sel.selected_channel = i;
                     }
@@ -604,8 +596,8 @@ pub fn render_workspace_inputs(
             let ch_idx = sel.selected_channel;
             let ch = &mut state.channels[ch_idx];
             let is_loopback = ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 ui.label(RichText::new("COLOR:").monospace().size(8.5).color(TEXT_MUTED));
                 for &(tag, short, col) in &STRIP_PALETTE_COLORS {
                     if console_tactile_button(ui, short, ch.color_tag == tag, col, locked).clicked() {
@@ -625,17 +617,15 @@ pub fn render_workspace_inputs(
                         changed = true;
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let ord_lbl = if ch.dyn_pre_eq { "ORDER: DYN -> EQ" } else { "ORDER: EQ -> DYN" };
-                    if console_tactile_button(ui, ord_lbl, ch.dyn_pre_eq, ACCENT_AMBER, locked).clicked() {
-                        ch.dyn_pre_eq = !ch.dyn_pre_eq;
-                        changed = true;
-                    }
-                });
+                let ord_lbl = if ch.dyn_pre_eq { "ORDER: DYN -> EQ" } else { "ORDER: EQ -> DYN" };
+                if console_tactile_button(ui, ord_lbl, ch.dyn_pre_eq, ACCENT_AMBER, locked).clicked() {
+                    ch.dyn_pre_eq = !ch.dyn_pre_eq;
+                    changed = true;
+                }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 ui.label(RichText::new("1-CLICK PRESET:").monospace().size(8.5).color(ACCENT_TEAL));
                 for &(lbl, id) in &[
                     ("VOCAL", "vocal"),
@@ -885,31 +875,11 @@ pub fn render_workspace_inputs(
 
             ui.add_space(gap);
             console_panel(ui, total_w, bot_strip_h, Some(ACCENT_BLUE), |ui| {
-                let per_vca_page = 4usize;
-                let total_vca_pages = state.channels.len().div_ceil(per_vca_page).max(1);
-                if sel.vca_ch_bank >= total_vca_pages {
-                    sel.vca_ch_bank = 0;
-                }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("CHANNEL TO VCA ASSIGNMENT MATRIX").monospace().size(9.5).strong().color(ACCENT_BLUE_BRIGHT));
-                    if total_vca_pages > 1 {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            for p in (0..total_vca_pages).rev() {
-                                let s = p * per_vca_page + 1;
-                                let e = ((p + 1) * per_vca_page).min(state.channels.len());
-                                if console_tactile_button(ui, &format!("IN {s}-{e}"), sel.vca_ch_bank == p, ACCENT_BLUE, false).clicked() {
-                                    sel.vca_ch_bank = p;
-                                }
-                            }
-                        });
-                    }
-                });
+                ui.label(RichText::new("CHANNEL TO VCA ASSIGNMENT MATRIX").monospace().size(9.5).strong().color(ACCENT_BLUE_BRIGHT));
                 ui.add_space(4.0);
-                let c_start = sel.vca_ch_bank * per_vca_page;
-                let c_end = (c_start + per_vca_page).min(state.channels.len());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    for (ci, ch) in state.channels.iter_mut().enumerate().take(c_end).skip(c_start) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 5.0);
+                    for (ci, ch) in state.channels.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             ui.label(RichText::new(format!("IN{}:", ci + 1)).monospace().size(9.0).color(TEXT_SECONDARY));
@@ -931,7 +901,8 @@ pub fn render_workspace_inputs(
 
         // Sub-tab 3: 12-Pedal Hardware Insert Bay
         _ => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 ui.label(RichText::new("PATH:").monospace().size(9.0).color(TEXT_MUTED));
                 for (i, c) in state.channels.iter().enumerate() {
                     let lbl = format!("IN {} · {}", i + 1, short_name(&c.name, 16));
@@ -2002,52 +1973,53 @@ pub fn render_workspace_output_eq(
         sel.selected_zone = 0;
     }
 
-    ui.horizontal(|ui| {
-        render_rail_selector_row(ui, state, &mut sel.selected_zone);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let z = &mut state.zones[sel.selected_zone];
-            if console_tactile_button(ui, "FLATTEN", false, ACCENT_AMBER, locked).clicked() {
+    render_rail_selector_row(ui, state, &mut sel.selected_zone);
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let z = &mut state.zones[sel.selected_zone];
+        if console_led_switch(ui, &mut z.eq_enabled, ACCENT_BLUE, locked) {
+            changed = true;
+        }
+        ui.label(RichText::new("EQ").monospace().size(9.0).color(TEXT_MUTED));
+        ui.add_space(4.0);
+        for (vid, vlbl, vcol) in [
+            ("harman-live", "HARMAN", ACCENT_BLUE),
+            ("deep-sub-lift", "DEEP SUB", ACCENT_EMERALD),
+            ("warm-pa", "WARM", ACCENT_YELLOW),
+            ("vocal-presence", "VOCAL", ACCENT_TEAL),
+            ("de-mud", "DEMUD", ACCENT_AMBER),
+            ("airy-tops", "AIRY", ACCENT_BLUE_BRIGHT),
+        ] {
+            if console_tactile_button(ui, vlbl, false, vcol, locked).clicked() {
+                z.apply_eq_voicing_preset(vid);
+                changed = true;
+            }
+        }
+        let ab_lbl = if sel.eq_ab_is_b { "CURVE B" } else { "CURVE A" };
+        if console_tactile_button(ui, ab_lbl, sel.eq_ab_is_b, ACCENT_BLUE_BRIGHT, locked).clicked() {
+            let current = z.eq_bands.clone();
+            if let Some(other) = sel.eq_ab_store.insert(z.id.clone(), current) {
+                if other.len() == z.eq_bands.len() {
+                    z.eq_bands = other;
+                }
+            } else {
                 for b in &mut z.eq_bands {
                     b.gain_db = 0.0;
                 }
-                changed = true;
             }
-            if console_tactile_button(ui, "COPY A>B", false, ACCENT_TEAL, locked).clicked() {
-                sel.eq_ab_store.insert(z.id.clone(), z.eq_bands.clone());
+            sel.eq_ab_is_b = !sel.eq_ab_is_b;
+            changed = true;
+        }
+        if console_tactile_button(ui, "COPY A>B", false, ACCENT_TEAL, locked).clicked() {
+            sel.eq_ab_store.insert(z.id.clone(), z.eq_bands.clone());
+        }
+        if console_tactile_button(ui, "FLATTEN", false, ACCENT_AMBER, locked).clicked() {
+            for b in &mut z.eq_bands {
+                b.gain_db = 0.0;
             }
-            let ab_lbl = if sel.eq_ab_is_b { "CURVE B" } else { "CURVE A" };
-            if console_tactile_button(ui, ab_lbl, sel.eq_ab_is_b, ACCENT_BLUE_BRIGHT, locked).clicked() {
-                let current = z.eq_bands.clone();
-                if let Some(other) = sel.eq_ab_store.insert(z.id.clone(), current) {
-                    if other.len() == z.eq_bands.len() {
-                        z.eq_bands = other;
-                    }
-                } else {
-                    for b in &mut z.eq_bands {
-                        b.gain_db = 0.0;
-                    }
-                }
-                sel.eq_ab_is_b = !sel.eq_ab_is_b;
-                changed = true;
-            }
-            for (vid, vlbl, vcol) in [
-                ("airy-tops", "AIRY", ACCENT_BLUE_BRIGHT),
-                ("de-mud", "DEMUD", ACCENT_AMBER),
-                ("vocal-presence", "VOCAL", ACCENT_TEAL),
-                ("warm-pa", "WARM", ACCENT_YELLOW),
-                ("deep-sub-lift", "DEEP SUB", ACCENT_EMERALD),
-                ("harman-live", "HARMAN", ACCENT_BLUE),
-            ] {
-                if console_tactile_button(ui, vlbl, false, vcol, locked).clicked() {
-                    z.apply_eq_voicing_preset(vid);
-                    changed = true;
-                }
-            }
-            if console_led_switch(ui, &mut z.eq_enabled, ACCENT_BLUE, locked) {
-                changed = true;
-            }
-            ui.label(RichText::new("EQ").monospace().size(9.0).color(TEXT_MUTED));
-        });
+            changed = true;
+        }
     });
 
     ui.add_space(6.0);
@@ -2206,14 +2178,12 @@ pub fn render_workspace_crossover(
         sel.selected_zone = 0;
     }
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         render_rail_selector_row(ui, state, &mut sel.selected_zone);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if console_tactile_button(ui, "ALL OUTPUTS", sel.xover_show_all_outputs, ACCENT_EMERALD, false).clicked() {
-                sel.xover_show_all_outputs = !sel.xover_show_all_outputs;
-            }
-        });
+        if console_tactile_button(ui, "ALL OUTPUTS", sel.xover_show_all_outputs, ACCENT_EMERALD, false).clicked() {
+            sel.xover_show_all_outputs = !sel.xover_show_all_outputs;
+        }
     });
     ui.add_space(6.0);
 
@@ -2290,8 +2260,8 @@ pub fn render_workspace_crossover(
                         });
                     });
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                         ui.label(RichText::new("DRIVER:").monospace().size(8.0).color(TEXT_MUTED));
                         for &(lbl, id, col) in &[
                             ("18\" SUB", "sub-18", ACCENT_AMBER),
@@ -2642,62 +2612,49 @@ pub fn render_workspace_outputs(
         return false;
     }
 
-    let per_bank = 5usize;
-    let total_banks = state.zones.len().div_ceil(per_bank).max(1);
-    if sel.output_bank >= total_banks {
-        sel.output_bank = 0;
-    }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        if total_banks > 1 {
-            ui.label(RichText::new("SPEAKER BANK:").monospace().size(9.0).color(TEXT_MUTED));
-            for b in 0..total_banks {
-                let s = b * per_bank + 1;
-                let e = ((b + 1) * per_bank).min(state.zones.len());
-                if console_tactile_button(ui, &format!("SPK {s}-{e}"), sel.output_bank == b, ACCENT_BLUE, false).clicked() {
-                    sel.output_bank = b;
-                }
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if console_tactile_button(ui, "LIM ALL ON", false, ACCENT_EMERALD, locked).clicked() {
+    let total_zones = state.zones.len().max(1);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.label(RichText::new(format!("ALL {total_zones} SPEAKER RAILS:")).monospace().size(8.5).color(ACCENT_TEAL));
+        ui.add_space(4.0);
+        ui.label(RichText::new("PROTECTION:").monospace().size(8.5).color(TEXT_MUTED));
+        for &(lbl, ceil, col) in &[
+            ("SAFE PA -1dB", -1.0_f64, ACCENT_EMERALD),
+            ("BROADCAST -1dB", -1.0_f64, ACCENT_TEAL),
+            ("CLUB -0.5dB", -0.5_f64, ACCENT_AMBER),
+            ("STUDIO -2dB", -2.0_f64, ACCENT_BLUE),
+        ] {
+            if console_tactile_button(ui, lbl, false, col, locked).clicked() {
                 for z in &mut state.zones {
                     z.limiter_enabled = true;
+                    z.limiter_ceiling_db = ceil;
                 }
                 changed = true;
             }
-            for &(lbl, ceil, col) in &[
-                ("STUDIO -2dB", -2.0_f64, ACCENT_BLUE),
-                ("CLUB -0.5dB", -0.5_f64, ACCENT_AMBER),
-                ("BROADCAST -1dB", -1.0_f64, ACCENT_TEAL),
-                ("SAFE PA -1dB", -1.0_f64, ACCENT_EMERALD),
-            ] {
-                if console_tactile_button(ui, lbl, false, col, locked).clicked() {
-                    for z in &mut state.zones {
-                        z.limiter_enabled = true;
-                        z.limiter_ceiling_db = ceil;
-                    }
-                    changed = true;
-                }
+        }
+        if console_tactile_button(ui, "LIM ALL ON", false, ACCENT_EMERALD, locked).clicked() {
+            for z in &mut state.zones {
+                z.limiter_enabled = true;
             }
-            ui.label(RichText::new("PROTECTION:").monospace().size(8.5).color(TEXT_MUTED));
-        });
+            changed = true;
+        }
     });
     ui.add_space(5.0);
     let extra_h = 28.0_f32;
 
-    let start = sel.output_bank * per_bank;
-    let end = (start + per_bank).min(state.zones.len());
-    let count = (end - start).max(1);
+    let count = total_zones;
     let gap = 7.0_f32;
-    let col_w = ((total_w - gap * (count as f32 - 1.0)) / count as f32).max(138.0);
-    let card_h = (total_h - extra_h).max(330.0);
+    let col_w = ((total_w - gap * (count as f32 - 1.0)) / count as f32).clamp(192.0, 265.0);
+    let card_h = (total_h - extra_h).max(385.0);
     let primary_ep = state.output_endpoint_id.clone();
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (i, z) in state.zones.iter_mut().enumerate().take(end).skip(start) {
+    egui::ScrollArea::horizontal()
+        .id_salt("hkm_outputs_rail_bay_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (i, z) in state.zones.iter_mut().enumerate() {
             let is_primary = z.hardware_output_id == primary_ep;
             let active_route = is_primary || z.routed_enabled;
             let role_col = path_role_color(&z.role, is_primary, active_route);
@@ -2878,6 +2835,7 @@ pub fn render_workspace_outputs(
             });
         }
     });
+        });
 
     changed
 }
@@ -2914,7 +2872,7 @@ pub fn render_workspace_routing(
     rescan: &mut bool,
     save_now: &mut bool,
     trigger_sweep: &mut bool,
-    broadcast: BroadcastUiCtx<'_>,
+    mut broadcast: BroadcastUiCtx<'_>,
     navigate_to: &mut Option<ConsoleTab>,
     toast_out: &mut Option<String>,
 ) -> bool {
@@ -2941,268 +2899,60 @@ pub fn render_workspace_routing(
     let locked = sel.locked;
 
     match sel.routing_subtab {
-        // Sub-tab 0: Speaker Patchbay
+        // Sub-tab 0: Speaker Patchbay (responsive stacking + ALL speakers shown)
         0 => {
             let gap = 8.0_f32;
-            let left_w = ((total_w - gap) * 0.34).max(240.0);
-            let right_w = (total_w - gap - left_w).max(380.0);
+            let stacked = total_w < 880.0;
+            let left_w = if stacked { total_w } else { (total_w * 0.30).clamp(230.0, 280.0) };
+            let right_w = if stacked { total_w } else { (total_w - gap - left_w).max(520.0) };
+            let card_h = if stacked { 220.0 } else { total_h };
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-
-                console_panel(ui, left_w, total_h, Some(ACCENT_TEAL), |ui| {
-                    ui.label(RichText::new("AUDIO DRIVER & HARDWARE").monospace().size(10.5).strong().color(ACCENT_TEAL));
-                    ui.add_space(8.0);
-
-                    let n_in = state.channels.len();
-                    let n_out = state.zones.len();
-                    let n_routed = state
-                        .zones
-                        .iter()
-                        .filter(|z| z.routed_enabled || z.hardware_output_id == state.output_endpoint_id)
-                        .count();
-
-                    ui.label(RichText::new(format!("Inputs: {n_in} | Speakers: {n_out}")).monospace().size(9.5).color(ACCENT_EMERALD));
-                    ui.label(RichText::new(format!("Active Routed: {n_routed} / {n_out}")).monospace().size(9.5).color(ACCENT_BLUE_BRIGHT));
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if console_led_switch(ui, &mut state.exclusive_mode, ACCENT_AMBER, locked) {
-                            changed = true;
-                        }
-                        ui.label(RichText::new("WASAPI Exclusive (~2.7 ms)").size(10.0).color(TEXT_PRIMARY));
-                    });
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        if console_led_switch(ui, &mut state.isolation_enabled, ACCENT_BLUE, locked) {
-                            changed = true;
-                        }
-                        ui.label(RichText::new("Desktop Source Isolation").size(10.0).color(TEXT_PRIMARY));
-                    });
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui| {
-                        if console_led_switch(ui, &mut state.zero_latency_mode, ACCENT_EMERALD, locked) {
-                            changed = true;
-                        }
-                        ui.label(RichText::new("Zero-Latency (0.0 ms DSP)").size(10.0).color(ACCENT_EMERALD));
-                    });
-
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if console_tactile_button(ui, "RESCAN HARDWARE", true, ACCENT_TEAL, false).clicked() {
-                            *rescan = true;
-                        }
-                        if console_tactile_button(ui, "STORE", false, ACCENT_EMERALD, false).clicked() {
-                            *save_now = true;
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Only live Windows WASAPI & ASIO hardware endpoints appear. Toggle any secondary speaker ON for clock-locked multi-output routing.")
-                            .size(9.0)
-                            .color(TEXT_MUTED),
-                    );
-                });
-
-                console_panel(ui, right_w, total_h, Some(ACCENT_BLUE), |ui| {
-                    let has_multichannel_hw = devices.iter().any(|d| {
-                        d.direction == "render"
-                            && d.channels > 2
-                            && !crate::engine::graph::is_virtual_cable_label(&d.label)
-                    }) || state.zones.iter().any(|z| {
-                        z.hw_channels > 2 && !crate::engine::graph::is_virtual_cable_label(&z.name)
-                    });
-                    let pb_per = 6usize;
-                    let pb_banks = state.zones.len().div_ceil(pb_per).max(1);
-                    if sel.patchbay_zone_bank >= pb_banks {
-                        sel.patchbay_zone_bank = 0;
+            if stacked {
+                if render_patchbay_driver_panel(ui, left_w, card_h, state, locked, rescan, save_now) {
+                    changed = true;
+                }
+                ui.add_space(gap);
+                if render_patchbay_speakers_panel(
+                    ui,
+                    right_w,
+                    280.0,
+                    state,
+                    sel,
+                    devices,
+                    locked,
+                    rescan,
+                    navigate_to,
+                ) {
+                    changed = true;
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if render_patchbay_driver_panel(ui, left_w, total_h, state, locked, rescan, save_now) {
+                        changed = true;
                     }
-                    let pb_start = sel.patchbay_zone_bank * pb_per;
-                    let pb_end = (pb_start + pb_per).min(state.zones.len());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("LIVE SPEAKER PATCHBAY (MULTI-OUTPUT + MULTICHANNEL)")
-                                .monospace()
-                                .size(10.5)
-                                .strong()
-                                .color(ACCENT_BLUE_BRIGHT),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pb_banks > 1 {
-                                if console_tactile_button(ui, ">", false, ACCENT_BLUE, false).clicked() {
-                                    sel.patchbay_zone_bank = (sel.patchbay_zone_bank + 1) % pb_banks;
-                                }
-                                ui.label(
-                                    RichText::new(format!("SPK {}-{} / {}", pb_start + 1, pb_end, state.zones.len()))
-                                        .monospace()
-                                        .size(8.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                if console_tactile_button(ui, "<", false, ACCENT_BLUE, false).clicked() {
-                                    sel.patchbay_zone_bank = (sel.patchbay_zone_bank + pb_banks - 1) % pb_banks;
-                                }
-                            }
-                            if has_multichannel_hw {
-                                let mc_lbl = if state.multichannel_discrete_mode {
-                                    "5.1/7.1: DISCRETE"
-                                } else {
-                                    "5.1/7.1: PAIRS"
-                                };
-                                if console_tactile_button(
-                                    ui,
-                                    mc_lbl,
-                                    state.multichannel_discrete_mode,
-                                    ACCENT_TEAL,
-                                    locked,
-                                )
-                                .on_hover_text("Toggle real 5.1/7.1 hardware cards between discrete single outputs and stereo pairs")
-                                .clicked()
-                                {
-                                    state.multichannel_discrete_mode = !state.multichannel_discrete_mode;
-                                    *rescan = true;
-                                    changed = true;
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-
-                    if state.zones.is_empty() {
-                        ui.label(RichText::new("No output speakers detected. Click RESCAN HARDWARE.").size(10.5).color(TEXT_MUTED));
-                    } else {
-                        let mut promote_ep: Option<String> = None;
-                        let primary_ep = state.output_endpoint_id.clone();
-
-                        for (zi, z) in state.zones.iter_mut().enumerate().take(pb_end).skip(pb_start) {
-                            let is_primary = z.hardware_output_id == primary_ep;
-                            let active_route = is_primary || z.routed_enabled;
-                            let role_col = path_role_color(&z.role, is_primary, active_route);
-                            let row_w = ui.available_width();
-
-                            console_well(ui, row_w, 46.0, if is_primary { ACCENT_CRIMSON } else if active_route { role_col } else { BORDER_HAIRLINE }, |ui| {
-                                ui.horizontal(|ui| {
-                                    if is_primary {
-                                        ui.label(RichText::new("● MAIN").monospace().size(9.0).strong().color(ACCENT_CRIMSON));
-                                    } else {
-                                        if console_led_switch(ui, &mut z.routed_enabled, role_col, locked) {
-                                            changed = true;
-                                        }
-                                        if console_tactile_button(ui, "PRIMARY", false, ACCENT_TEAL, locked).clicked() {
-                                            promote_ep = Some(z.hardware_output_id.clone());
-                                        }
-                                    }
-
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(short_name(&z.name, 22))
-                                            .size(10.0)
-                                            .strong()
-                                            .color(if active_route { TEXT_PRIMARY } else { TEXT_MUTED }),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("({}ch·{}k)", z.hw_channels.max(2), z.hw_sample_rate.max(44_100) / 1000))
-                                            .monospace()
-                                            .size(8.0)
-                                            .color(TEXT_MUTED),
-                                    );
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if console_tactile_button(ui, "XOV", false, ACCENT_TEAL, false).clicked() {
-                                            sel.selected_zone = zi;
-                                            *navigate_to = Some(ConsoleTab::Crossover);
-                                        }
-                                        if console_tactile_button(ui, "EQ", false, ACCENT_BLUE, false).clicked() {
-                                            sel.selected_zone = zi;
-                                            *navigate_to = Some(ConsoleTab::OutputEq);
-                                        }
-
-                                        if let Some(prefix) = crate::state::discrete_channel_prefix(&z.output_channel_pair) {
-                                            let feed_lbl = if z.output_channel_pair.ends_with("-l") {
-                                                "FEED: L"
-                                            } else if z.output_channel_pair.ends_with("-r") {
-                                                "FEED: R"
-                                            } else {
-                                                "FEED: L+R"
-                                            };
-                                            if console_tactile_button(ui, feed_lbl, true, ACCENT_AMBER, locked)
-                                                .on_hover_text("Cycle mono hardware channel feed (L / R / L+R sum)")
-                                                .clicked()
-                                            {
-                                                let next_suffix = if z.output_channel_pair.ends_with("-l") {
-                                                    "r"
-                                                } else if z.output_channel_pair.ends_with("-r") {
-                                                    "sum"
-                                                } else {
-                                                    "l"
-                                                };
-                                                z.output_channel_pair = format!("{prefix}{next_suffix}");
-                                                changed = true;
-                                            }
-                                        } else {
-                                            let max_pairs = ((z.hw_channels.max(2)) / 2).clamp(1, 8);
-                                            if max_pairs > 1 {
-                                                let pair_lbl = if z.output_channel_pair.is_empty() {
-                                                    "Ch 1-2".to_string()
-                                                } else {
-                                                    z.output_channel_pair.replace("channels-", "Ch ")
-                                                };
-                                                egui::ComboBox::from_id_salt(("spk_pair_cb", zi))
-                                                    .selected_text(RichText::new(pair_lbl).monospace().size(8.5))
-                                                    .width(68.0)
-                                                    .show_ui(ui, |ui| {
-                                                        for p_idx in 0..max_pairs {
-                                                            let c0 = p_idx * 2;
-                                                            let c1 = c0 + 1;
-                                                            let code = if p_idx == 0 {
-                                                                String::new()
-                                                            } else {
-                                                                format!("channels-{c0}-{c1}")
-                                                            };
-                                                            let lbl = format!("Ch {}-{}", c0 + 1, c1 + 1);
-                                                            if ui.selectable_value(&mut z.output_channel_pair, code, lbl).clicked() {
-                                                                changed = true;
-                                                            }
-                                                        }
-                                                    });
-                                            }
-                                        }
-
-                                        egui::ComboBox::from_id_salt(("spk_role_cb", zi))
-                                            .selected_text(RichText::new(z.role.to_uppercase()).monospace().size(8.5))
-                                            .width(74.0)
-                                            .show_ui(ui, |ui| {
-                                                for (code, lbl) in [
-                                                    ("main-lr", "Main PA"),
-                                                    ("sub", "Subwoofer"),
-                                                    ("delay", "Delay Fill"),
-                                                    ("monitor", "Monitor"),
-                                                    ("livestream", "Stream"),
-                                                    ("aux", "Aux Out"),
-                                                ] {
-                                                    if ui.selectable_value(&mut z.role, code.to_string(), lbl).clicked() {
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                    });
-                                });
-                            });
-                            ui.add_space(4.0);
-                        }
-
-                        if let Some(ep) = promote_ep {
-                            state.set_primary_speaker(&ep);
-                            changed = true;
-                        }
+                    if render_patchbay_speakers_panel(
+                        ui,
+                        right_w,
+                        total_h,
+                        state,
+                        sel,
+                        devices,
+                        locked,
+                        rescan,
+                        navigate_to,
+                    ) {
+                        changed = true;
                     }
                 });
-            });
+            }
         }
 
-        // Sub-tab 1: True N x M Crosspoint Matrix & One-Click Mix-Minus (N-1)
+        // Sub-tab 1: True N x M Crosspoint Matrix & One-Click Mix-Minus (N-1) — ALL inputs & outputs!
         1 => {
             console_panel(ui, total_w, total_h, Some(ACCENT_BLUE), |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     ui.label(
                         RichText::new("N x M CROSSPOINT MATRIX & MIX-MINUS (N-1)")
                             .monospace()
@@ -3210,48 +2960,46 @@ pub fn render_workspace_routing(
                             .strong()
                             .color(ACCENT_BLUE_BRIGHT),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !state.zones.is_empty() && !state.channels.is_empty() {
-                            if sel.selected_zone >= state.zones.len() {
-                                sel.selected_zone = 0;
-                            }
-                            if sel.mix_minus_exclude_ch >= state.channels.len() {
-                                sel.mix_minus_exclude_ch = 0;
-                            }
-                            if console_tactile_button(ui, "APPLY N-1 CLEAN FEED", true, ACCENT_AMBER, locked).clicked() {
-                                let z = &mut state.zones[sel.selected_zone];
-                                let n_ch = state.channels.len().max(1);
-                                z.matrix_enabled = true;
-                                z.matrix_sends_db.resize(n_ch, 0.0);
-                                for (ci, s) in z.matrix_sends_db.iter_mut().enumerate() {
-                                    *s = if ci == sel.mix_minus_exclude_ch { -96.0 } else { 0.0 };
-                                }
-                                changed = true;
-                                *toast_out = Some(format!(
-                                    "Applied Mix-Minus (N-1 excluding IN {}) to {}",
-                                    sel.mix_minus_exclude_ch + 1,
-                                    z.name
-                                ));
-                            }
-                            egui::ComboBox::from_id_salt("mm_excl_ch_cb")
-                                .selected_text(RichText::new(format!("EXCL IN {}", sel.mix_minus_exclude_ch + 1)).monospace().size(8.5))
-                                .width(84.0)
-                                .show_ui(ui, |ui| {
-                                    for (ci, c) in state.channels.iter().enumerate() {
-                                        ui.selectable_value(&mut sel.mix_minus_exclude_ch, ci, format!("IN {}: {}", ci + 1, short_name(&c.name, 12)));
-                                    }
-                                });
-                            egui::ComboBox::from_id_salt("mm_dest_z_cb")
-                                .selected_text(RichText::new(short_name(&state.zones[sel.selected_zone].name, 14)).monospace().size(8.5))
-                                .width(116.0)
-                                .show_ui(ui, |ui| {
-                                    for (zi, z) in state.zones.iter().enumerate() {
-                                        ui.selectable_value(&mut sel.selected_zone, zi, &z.name);
-                                    }
-                                });
-                            ui.label(RichText::new("N-1:").monospace().size(8.5).color(TEXT_MUTED));
+                    if !state.zones.is_empty() && !state.channels.is_empty() {
+                        if sel.selected_zone >= state.zones.len() {
+                            sel.selected_zone = 0;
                         }
-                    });
+                        if sel.mix_minus_exclude_ch >= state.channels.len() {
+                            sel.mix_minus_exclude_ch = 0;
+                        }
+                        ui.label(RichText::new("N-1:").monospace().size(8.5).color(TEXT_MUTED));
+                        egui::ComboBox::from_id_salt("mm_dest_z_cb")
+                            .selected_text(RichText::new(short_name(&state.zones[sel.selected_zone].name, 14)).monospace().size(8.5))
+                            .width(116.0)
+                            .show_ui(ui, |ui| {
+                                for (zi, z) in state.zones.iter().enumerate() {
+                                    ui.selectable_value(&mut sel.selected_zone, zi, &z.name);
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("mm_excl_ch_cb")
+                            .selected_text(RichText::new(format!("EXCL IN {}", sel.mix_minus_exclude_ch + 1)).monospace().size(8.5))
+                            .width(84.0)
+                            .show_ui(ui, |ui| {
+                                for (ci, c) in state.channels.iter().enumerate() {
+                                    ui.selectable_value(&mut sel.mix_minus_exclude_ch, ci, format!("IN {}: {}", ci + 1, short_name(&c.name, 12)));
+                                }
+                            });
+                        if console_tactile_button(ui, "APPLY N-1 CLEAN FEED", true, ACCENT_AMBER, locked).clicked() {
+                            let z = &mut state.zones[sel.selected_zone];
+                            let n_ch = state.channels.len().max(1);
+                            z.matrix_enabled = true;
+                            z.matrix_sends_db.resize(n_ch, 0.0);
+                            for (ci, s) in z.matrix_sends_db.iter_mut().enumerate() {
+                                *s = if ci == sel.mix_minus_exclude_ch { -96.0 } else { 0.0 };
+                            }
+                            changed = true;
+                            *toast_out = Some(format!(
+                                "Applied Mix-Minus (N-1 excluding IN {}) to {}",
+                                sel.mix_minus_exclude_ch + 1,
+                                z.name
+                            ));
+                        }
+                    }
                 });
                 ui.add_space(6.0);
 
@@ -3259,134 +3007,93 @@ pub fn render_workspace_routing(
                     ui.label(RichText::new("Waiting for available inputs and speakers...").color(TEXT_MUTED));
                 } else {
                     let total_ch = state.channels.len();
-                    let ch_per = 4usize;
-                    let ch_banks = total_ch.div_ceil(ch_per).max(1);
-                    if sel.matrix_ch_bank >= ch_banks {
-                        sel.matrix_ch_bank = 0;
-                    }
-                    let ch_start = sel.matrix_ch_bank * ch_per;
-                    let ch_end = (ch_start + ch_per).min(total_ch);
-                    let n_vis_in = (ch_end - ch_start).max(1);
-
-                    let total_z = state.zones.len();
-                    let z_per = 6usize;
-                    let z_banks = total_z.div_ceil(z_per).max(1);
-                    if sel.matrix_zone_bank >= z_banks {
-                        sel.matrix_zone_bank = 0;
-                    }
-                    let z_start = sel.matrix_zone_bank * z_per;
-                    let z_end = (z_start + z_per).min(total_z);
-
-                    if ch_banks > 1 || z_banks > 1 {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if ch_banks > 1 {
-                                ui.label(RichText::new("INPUT BANK:").monospace().size(8.5).color(TEXT_MUTED));
-                                for b in 0..ch_banks {
-                                    let s = b * ch_per + 1;
-                                    let e = ((b + 1) * ch_per).min(total_ch);
-                                    if console_tactile_button(ui, &format!("IN {s}-{e}"), sel.matrix_ch_bank == b, ACCENT_TEAL, false).clicked() {
-                                        sel.matrix_ch_bank = b;
-                                    }
-                                }
-                            }
-                            if z_banks > 1 {
-                                ui.add_space(10.0);
-                                ui.label(RichText::new("SPEAKER BANK:").monospace().size(8.5).color(TEXT_MUTED));
-                                for b in 0..z_banks {
-                                    let s = b * z_per + 1;
-                                    let e = ((b + 1) * z_per).min(total_z);
-                                    if console_tactile_button(ui, &format!("SPK {s}-{e}"), sel.matrix_zone_bank == b, ACCENT_BLUE, false).clicked() {
-                                        sel.matrix_zone_bank = b;
-                                    }
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-
                     let iw = ui.available_width();
-                    let cell_w = ((iw - 230.0) / n_vis_in as f32).clamp(90.0, 185.0);
+                    let cell_w = ((iw - 230.0) / total_ch.max(1) as f32).clamp(108.0, 185.0);
 
-                    ui.horizontal(|ui| {
-                        ui.add_sized(Vec2::new(142.0, 20.0), egui::Label::new(RichText::new("SPEAKER").monospace().size(9.0).color(TEXT_MUTED)));
-                        ui.add_sized(Vec2::new(78.0, 20.0), egui::Label::new(RichText::new("BUS").monospace().size(9.0).color(TEXT_MUTED)));
-                        for (ci, ch) in state.channels.iter().enumerate().take(ch_end).skip(ch_start) {
-                            let ccol = strip_palette_color(&ch.color_tag);
-                            ui.add_sized(
-                                Vec2::new(cell_w, 20.0),
-                                egui::Label::new(
-                                    RichText::new(format!("IN {}: {}", ci + 1, short_name(&ch.name, 11)))
-                                        .monospace()
-                                        .size(8.5)
-                                        .color(ccol),
-                                ),
-                            );
-                        }
-                    });
-                    ui.separator();
-                    ui.add_space(4.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("hkm_matrix_grid_hscroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(Vec2::new(142.0, 20.0), egui::Label::new(RichText::new("SPEAKER").monospace().size(9.0).color(TEXT_MUTED)));
+                                ui.add_sized(Vec2::new(78.0, 20.0), egui::Label::new(RichText::new("BUS").monospace().size(9.0).color(TEXT_MUTED)));
+                                for (ci, ch) in state.channels.iter().enumerate() {
+                                    let ccol = strip_palette_color(&ch.color_tag);
+                                    ui.add_sized(
+                                        Vec2::new(cell_w, 20.0),
+                                        egui::Label::new(
+                                            RichText::new(format!("IN {}: {}", ci + 1, short_name(&ch.name, 11)))
+                                                .monospace()
+                                                .size(8.5)
+                                                .color(ccol),
+                                        ),
+                                    );
+                                }
+                            });
+                            ui.separator();
+                            ui.add_space(4.0);
 
-                    for z in state.zones.iter_mut().take(z_end).skip(z_start) {
-                        if z.matrix_sends_db.len() < total_ch {
-                            z.matrix_sends_db.resize(total_ch, -96.0);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                Vec2::new(142.0, 24.0),
-                                egui::Label::new(RichText::new(short_name(&z.name, 18)).size(9.5).strong().color(TEXT_PRIMARY)),
-                            );
-                            if console_tactile_button_sized(
-                                ui,
-                                if z.matrix_enabled { "MATRIX" } else { "MASTER" },
-                                z.matrix_enabled,
-                                ACCENT_BLUE,
-                                locked,
-                                Vec2::new(72.0, 22.0),
-                            )
-                            .clicked()
-                            {
-                                z.matrix_enabled = !z.matrix_enabled;
-                                changed = true;
-                            }
-                            ui.add_space(6.0);
-                            for send in z.matrix_sends_db.iter_mut().take(ch_end).skip(ch_start) {
-                                let is_on = *send > -79.0;
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(cell_w, 24.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        if console_tactile_button(
-                                            ui,
-                                            if is_on { "ON" } else { "OFF" },
-                                            is_on && z.matrix_enabled,
-                                            ACCENT_EMERALD,
-                                            locked || !z.matrix_enabled,
-                                        )
-                                        .clicked()
-                                        {
-                                            *send = if is_on { -96.0 } else { 0.0 };
-                                            changed = true;
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !locked && z.matrix_enabled,
-                                                egui::DragValue::new(send)
-                                                    .range(-96.0..=12.0)
-                                                    .speed(0.5)
-                                                    .suffix(" dB")
-                                                    .max_decimals(1),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    },
-                                );
+                            for z in state.zones.iter_mut() {
+                                if z.matrix_sends_db.len() < total_ch {
+                                    z.matrix_sends_db.resize(total_ch, -96.0);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        Vec2::new(142.0, 24.0),
+                                        egui::Label::new(RichText::new(short_name(&z.name, 18)).size(9.5).strong().color(TEXT_PRIMARY)),
+                                    );
+                                    if console_tactile_button_sized(
+                                        ui,
+                                        if z.matrix_enabled { "MATRIX" } else { "MASTER" },
+                                        z.matrix_enabled,
+                                        ACCENT_BLUE,
+                                        locked,
+                                        Vec2::new(72.0, 22.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        z.matrix_enabled = !z.matrix_enabled;
+                                        changed = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    for send in z.matrix_sends_db.iter_mut().take(total_ch) {
+                                        let is_on = *send > -79.0;
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(cell_w, 24.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if console_tactile_button(
+                                                    ui,
+                                                    if is_on { "ON" } else { "OFF" },
+                                                    is_on && z.matrix_enabled,
+                                                    ACCENT_EMERALD,
+                                                    locked || !z.matrix_enabled,
+                                                )
+                                                .clicked()
+                                                {
+                                                    *send = if is_on { -96.0 } else { 0.0 };
+                                                    changed = true;
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !locked && z.matrix_enabled,
+                                                        egui::DragValue::new(send)
+                                                            .range(-96.0..=12.0)
+                                                            .speed(0.5)
+                                                            .suffix(" dB")
+                                                            .max_decimals(1),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.add_space(5.0);
                             }
                         });
-                        ui.add_space(5.0);
-                    }
                 }
             });
         }
@@ -3622,398 +3329,728 @@ pub fn render_workspace_routing(
             });
         }
 
-        // Sub-tab 4: Broadcast Stream Bus, Studio Lossless WAV Recorder & OBS WebSocket v5 Remote
+        // Sub-tab 4: Broadcast Stream Bus, Studio Lossless Recorder (FLAC/WAV) & OBS WebSocket v5 Remote
         _ => {
             let gap = 8.0_f32;
-            let col_w = ((total_w - gap * 2.0) / 3.0).max(200.0);
+            let stacked = total_w < 860.0;
+            let col_w = if stacked {
+                total_w
+            } else {
+                ((total_w - gap * 2.0) / 3.0).max(270.0)
+            };
+            let col_min_h = if stacked { 340.0 } else { total_h.max(430.0) };
             let renders: Vec<&EngineDeviceInfo> =
                 devices.iter().filter(|d| d.direction == "render").collect();
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-
-                // Column 1: Dedicated Pre-Rail OBS Broadcast Stream Bus
-                console_panel(ui, col_w, total_h, Some(ACCENT_TEAL), |ui| {
-                    let iw = ui.available_width();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("BROADCAST STREAM BUS")
-                                .monospace()
-                                .size(10.0)
-                                .strong()
-                                .color(ACCENT_TEAL),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if console_led_switch(ui, &mut state.stream_enabled, ACCENT_EMERALD, locked) {
-                                changed = true;
-                            }
-                        });
-                    });
-                    ui.label(
-                        RichText::new("PRE-RAIL ISOLATED (PA MUTE SAFE)")
-                            .monospace()
-                            .size(8.0)
-                            .color(ACCENT_EMERALD),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("NATIVE OBS DIRECT PLUGIN").monospace().size(8.5).color(TEXT_MUTED));
-                    let (bridge_txt, bridge_col) = if broadcast.obs_bridge.obs_connected {
-                        (
-                            format!("● OBS DIRECT LINKED ({} Hz)", broadcast.obs_bridge.sample_rate),
-                            ACCENT_EMERALD,
-                        )
-                    } else if broadcast.obs_plugin.plugin_installed {
-                        (
-                            "● READY: Add 'HKM Audio Console' in OBS".to_string(),
-                            ACCENT_TEAL,
-                        )
-                    } else if broadcast.obs_plugin.bundled_dll_found {
-                        (
-                            "Plugin not installed — click below to add to OBS".to_string(),
-                            ACCENT_AMBER,
-                        )
-                    } else {
-                        (
-                            "Build src-obs-plugin to enable Native OBS Source".to_string(),
-                            TEXT_MUTED,
-                        )
-                    };
-                    ui.label(RichText::new(bridge_txt).monospace().size(8.5).color(bridge_col));
-                    let inst_lbl = if broadcast.obs_plugin.needs_update {
-                        "UPDATE NATIVE OBS PLUGIN"
-                    } else if broadcast.obs_plugin.plugin_installed {
-                        "REINSTALL NATIVE OBS PLUGIN"
-                    } else {
-                        "INSTALL NATIVE OBS PLUGIN"
-                    };
-                    if console_tactile_button(
+            if stacked {
+                if render_broadcast_stream_card(
+                    ui,
+                    col_w,
+                    col_min_h,
+                    state,
+                    devices,
+                    &renders,
+                    meters,
+                    locked,
+                    &mut broadcast,
+                    toast_out,
+                ) {
+                    changed = true;
+                }
+                ui.add_space(gap);
+                render_studio_recorder_card(ui, col_w, col_min_h, state, running, locked, &mut broadcast);
+                ui.add_space(gap);
+                render_obs_remote_card(ui, col_w, col_min_h, state, locked, &broadcast);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if render_broadcast_stream_card(
                         ui,
-                        inst_lbl,
-                        broadcast.obs_plugin.plugin_installed && !broadcast.obs_plugin.needs_update,
-                        if broadcast.obs_plugin.needs_update { ACCENT_AMBER } else { ACCENT_TEAL },
-                        !broadcast.obs_plugin.bundled_dll_found,
-                    )
-                    .clicked()
-                    {
-                        *broadcast.install_obs_plugin = true;
+                        col_w,
+                        col_min_h,
+                        state,
+                        devices,
+                        &renders,
+                        meters,
+                        locked,
+                        &mut broadcast,
+                        toast_out,
+                    ) {
+                        changed = true;
                     }
-
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("OPTIONAL VIRTUAL CABLE SINK").monospace().size(8.5).color(TEXT_MUTED));
-                    let cur_ep = state.stream_endpoint_id.as_deref().unwrap_or("");
-                    let ep_lbl = if cur_ep.is_empty() {
-                        "Direct OBS Plugin Only".to_string()
-                    } else {
-                        renders
-                            .iter()
-                            .find(|d| d.id == cur_ep)
-                            .map(|d| short_name(&d.label, 24))
-                            .unwrap_or_else(|| "Selected Output".into())
-                    };
-                    let loopback_risk = !cur_ep.is_empty()
-                        && renders
-                            .iter()
-                            .find(|d| d.id == cur_ep)
-                            .map(|d| state.is_virtual_cable_in_use_as_input(&d.label, devices))
-                            .unwrap_or(false);
-                    egui::ComboBox::from_id_salt("obs_stream_ep_cb")
-                        .selected_text(RichText::new(ep_lbl).monospace().size(9.0))
-                        .width(iw)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(state.stream_endpoint_id.is_none(), "Direct OBS Plugin Only (No Cable)").clicked() {
-                                state.stream_endpoint_id = None;
-                                changed = true;
-                            }
-                            for dev in &renders {
-                                if dev.id == state.output_endpoint_id {
-                                    continue;
-                                }
-                                let is_sel = state.stream_endpoint_id.as_deref() == Some(dev.id.as_str());
-                                let in_use_in = state.is_virtual_cable_in_use_as_input(&dev.label, devices);
-                                let opt_lbl = if in_use_in {
-                                    format!("{} [LOOPBACK RISK]", dev.label)
-                                } else {
-                                    dev.label.clone()
-                                };
-                                if ui.selectable_label(is_sel, opt_lbl).clicked() {
-                                    state.stream_endpoint_id = Some(dev.id.clone());
-                                    state.stream_enabled = true;
-                                    changed = true;
-                                }
-                            }
-                        });
-                    if loopback_risk {
-                        ui.label(
-                            RichText::new("WARN: Cable also assigned as HKM Input — use Direct OBS Plugin or a 2nd cable!")
-                                .size(8.0)
-                                .color(ACCENT_AMBER),
-                        );
-                    }
-                    ui.add_space(3.0);
-                    if console_tactile_button(ui, "AUTO-DETECT SPARE CABLE", false, ACCENT_TEAL, locked).clicked() {
-                        if let Some(lbl) = state.auto_select_obs_virtual_cable(devices) {
-                            changed = true;
-                            *toast_out = Some(format!("Broadcast stream routed to {lbl}"));
-                        } else {
-                            *toast_out = Some("No spare Virtual Cable found — use Direct OBS Plugin above (zero loopback)".into());
-                        }
-                    }
-
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if console_encoder(ui, "STREAM TRIM", &mut state.stream_gain_db, -36.0, 12.0, 0.0, "dB", ACCENT_TEAL, 30.0, locked) {
-                            changed = true;
-                        }
-                        if console_encoder(ui, "CEILING", &mut state.stream_limiter_ceiling_db, -12.0, -0.1, -1.0, "dB", ACCENT_CRIMSON, 30.0, locked) {
-                            changed = true;
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("BROADCAST OUTPUT LEVEL").monospace().size(8.5).color(TEXT_MUTED));
-                    console_horizontal_led_meter(ui, meters.stream_rms_db, meters.stream_peak_db, iw, 7.0, 16);
-                    ui.add_space(3.0);
-                    console_gr_bar(ui, "STREAM LIM GR", meters.stream_gr_db, iw);
+                    render_studio_recorder_card(ui, col_w, col_min_h, state, running, locked, &mut broadcast);
+                    render_obs_remote_card(ui, col_w, col_min_h, state, locked, &broadcast);
                 });
-
-                // Column 2: Studio Lossless Recorder (FLAC + WAV)
-                console_panel(ui, col_w, total_h, Some(ACCENT_CRIMSON), |ui| {
-                    let rec = broadcast.rec_status;
-                    let iw = ui.available_width();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("STUDIO LOSSLESS RECORDER")
-                                .monospace()
-                                .size(10.0)
-                                .strong()
-                                .color(if rec.active { ACCENT_CRIMSON } else { TEXT_PRIMARY }),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let st_txt = if rec.active && rec.paused {
-                                "PAUSED"
-                            } else if rec.active {
-                                "● REC"
-                            } else {
-                                "READY"
-                            };
-                            let st_col = if rec.active && !rec.paused {
-                                ACCENT_CRIMSON
-                            } else if rec.paused {
-                                ACCENT_AMBER
-                            } else {
-                                ACCENT_EMERALD
-                            };
-                            ui.label(RichText::new(st_txt).monospace().size(9.5).strong().color(st_col));
-                        });
-                    });
-                    ui.add_space(6.0);
-
-                    ui.add_enabled_ui(!rec.active, |ui| {
-                        ui.label(RichText::new("CAPTURE TAP SOURCE").monospace().size(8.5).color(TEXT_MUTED));
-                        egui::ComboBox::from_id_salt("rec_src_cb")
-                            .selected_text(RichText::new(state.record_source.label()).monospace().size(9.0))
-                            .width(iw)
-                            .show_ui(ui, |ui| {
-                                for s in [RecordSource::MasterMix, RecordSource::StreamBus, RecordSource::PreDspRaw] {
-                                    ui.selectable_value(&mut state.record_source, s, s.label());
-                                }
-                            });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("MASTER FILE FORMAT").monospace().size(8.5).color(TEXT_MUTED));
-                        egui::ComboBox::from_id_salt("rec_fmt_cb")
-                            .selected_text(RichText::new(state.record_format.label()).monospace().size(9.0))
-                            .width(iw)
-                            .show_ui(ui, |ui| {
-                                for f in [
-                                    RecordFormat::Flac24Bit,
-                                    RecordFormat::Flac16Bit,
-                                    RecordFormat::Wav24Bit,
-                                    RecordFormat::Wav32Float,
-                                    RecordFormat::Wav16Bit,
-                                ] {
-                                    ui.selectable_value(&mut state.record_format, f, f.label());
-                                }
-                            });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("OUTPUT FOLDER").monospace().size(8.5).color(TEXT_MUTED));
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut state.record_dir).desired_width((iw - 52.0).max(90.0)));
-                            if console_tactile_button(ui, "OPEN", false, ACCENT_TEAL, false).clicked() {
-                                *broadcast.open_rec_folder = true;
-                            }
-                        });
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if !rec.active {
-                            let start_lbl = if state.record_format.is_flac() {
-                                "● START RECORDING FLAC"
-                            } else {
-                                "● START RECORDING WAV"
-                            };
-                            if console_tactile_button_sized(
-                                ui,
-                                start_lbl,
-                                true,
-                                ACCENT_CRIMSON,
-                                locked || !running,
-                                Vec2::new(iw, 28.0),
-                            )
-                            .clicked()
-                            {
-                                *broadcast.start_rec = true;
-                            }
-                        } else {
-                            let bw = ((iw - 6.0) * 0.5).max(70.0);
-                            let p_lbl = if rec.paused { "RESUME" } else { "PAUSE" };
-                            if console_tactile_button_sized(ui, p_lbl, rec.paused, ACCENT_AMBER, false, Vec2::new(bw, 28.0)).clicked() {
-                                *broadcast.toggle_pause_rec = true;
-                            }
-                            if console_tactile_button_sized(ui, "■ STOP & SAVE", true, ACCENT_CRIMSON, false, Vec2::new(bw, 28.0)).clicked() {
-                                *broadcast.stop_rec = true;
-                            }
-                        }
-                    });
-                    if !running && !rec.active {
-                        ui.label(RichText::new("Engage LIVE AUDIO first to arm recorder.").size(8.5).color(ACCENT_AMBER));
-                    }
-
-                    ui.add_space(6.0);
-                    let total_s = rec.elapsed_sec.max(0.0) as u64;
-                    let hh = total_s / 3600;
-                    let mm = (total_s % 3600) / 60;
-                    let ss = total_s % 60;
-                    let mb = rec.bytes_written as f64 / (1024.0 * 1024.0);
-                    console_well(ui, iw, 74.0, BORDER_HAIRLINE, |ui| {
-                        ui.label(RichText::new(format!("TIME: {hh:02}:{mm:02}:{ss:02}   SIZE: {mb:.2} MB")).monospace().size(9.5).strong().color(TEXT_PRIMARY));
-                        ui.label(
-                            RichText::new(format!("DROPPED FRAMES: {}", rec.dropped_frames))
-                                .monospace()
-                                .size(9.0)
-                                .color(if rec.dropped_frames == 0 { ACCENT_EMERALD } else { ACCENT_CRIMSON }),
-                        );
-                        if !rec.file_path.is_empty() {
-                            let fname = Path::new(&rec.file_path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&rec.file_path);
-                            ui.label(RichText::new(short_name(fname, 30)).monospace().size(8.5).color(ACCENT_TEAL));
-                        }
-                        if let Some(err) = &rec.last_error {
-                            ui.label(RichText::new(short_name(err, 32)).size(8.5).color(ACCENT_CRIMSON));
-                        }
-                    });
-
-                    ui.add_space(5.0);
-                    ui.checkbox(&mut state.link_rec_with_obs, "Sync REC with OBS Record");
-                });
-
-                // Column 3: Native OBS WebSocket v5 Remote Control
-                console_panel(ui, col_w, total_h, Some(ACCENT_BLUE), |ui| {
-                    let obs = broadcast.obs_status;
-                    let iw = ui.available_width();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("OBS STUDIO REMOTE (WS v5)")
-                                .monospace()
-                                .size(10.0)
-                                .strong()
-                                .color(ACCENT_BLUE_BRIGHT),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (lbl, col) = if obs.connected {
-                                ("LINKED", ACCENT_EMERALD)
-                            } else if obs.connecting {
-                                ("SYNC...", ACCENT_AMBER)
-                            } else {
-                                ("OFFLINE", TEXT_MUTED)
-                            };
-                            ui.label(RichText::new(lbl).monospace().size(9.0).strong().color(col));
-                        });
-                    });
-                    ui.add_space(6.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("HOST").monospace().size(8.5).color(TEXT_MUTED));
-                        ui.add(egui::TextEdit::singleline(&mut state.obs_host).desired_width((iw - 118.0).max(70.0)));
-                        ui.label(RichText::new("PORT").monospace().size(8.5).color(TEXT_MUTED));
-                        ui.add(egui::DragValue::new(&mut state.obs_port).range(1..=65535));
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("PASS").monospace().size(8.5).color(TEXT_MUTED));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.obs_password)
-                                .password(true)
-                                .desired_width((iw - 122.0).max(70.0)),
-                        );
-                        let conn_lbl = if obs.connected { "DISCONNECT" } else { "CONNECT" };
-                        if console_tactile_button(ui, conn_lbl, obs.connected, if obs.connected { ACCENT_EMERALD } else { ACCENT_BLUE }, false).clicked() {
-                            if obs.connected {
-                                broadcast.obs_client.disconnect();
-                            } else {
-                                broadcast.obs_client.connect(&state.obs_host, state.obs_port, &state.obs_password);
-                            }
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    console_well(ui, iw, 54.0, BORDER_HAIRLINE, |ui| {
-                        if obs.connected {
-                            ui.label(RichText::new(format!("OBS v{}  |  SCENE: {}", obs.obs_version, obs.current_scene)).monospace().size(9.0).color(ACCENT_EMERALD));
-                            ui.label(RichText::new(format!("STR: {}  |  REC: {}", obs.stream_timecode, obs.record_timecode)).monospace().size(9.0).color(TEXT_PRIMARY));
-                        } else if let Some(err) = &obs.last_error {
-                            ui.label(RichText::new(short_name(err, 40)).size(8.5).color(ACCENT_CRIMSON));
-                        } else {
-                            ui.label(RichText::new("Enable Tools -> WebSocket Server Settings (port 4455) in OBS.").size(8.5).color(TEXT_MUTED));
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    let bw = ((iw - 6.0) * 0.5).max(70.0);
-                    ui.horizontal(|ui| {
-                        let s_lbl = if obs.streaming { "■ END STREAM" } else { "● GO LIVE OBS" };
-                        if console_tactile_button_sized(ui, s_lbl, obs.streaming, ACCENT_CRIMSON, !obs.connected || locked, Vec2::new(bw, 26.0)).clicked() {
-                            broadcast.obs_client.set_streaming(!obs.streaming);
-                        }
-                        let r_lbl = if obs.recording { "■ OBS REC STOP" } else { "● OBS REC" };
-                        if console_tactile_button_sized(ui, r_lbl, obs.recording, ACCENT_AMBER, !obs.connected || locked, Vec2::new(bw, 26.0)).clicked() {
-                            broadcast.obs_client.set_recording(!obs.recording);
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("OBS PROGRAM SCENES").monospace().size(8.5).color(TEXT_MUTED));
-                    ui.add_space(3.0);
-                    if obs.scenes.is_empty() {
-                        ui.label(RichText::new("Connect to OBS to switch live scenes.").size(8.5).color(TEXT_MUTED));
-                    } else {
-                        for chunk in obs.scenes.iter().take(6).collect::<Vec<_>>().chunks(2) {
-                            ui.horizontal(|ui| {
-                                for sname in chunk {
-                                    let active = obs.current_scene == **sname;
-                                    if console_tactile_button_sized(
-                                        ui,
-                                        &short_name(sname, 16),
-                                        active,
-                                        ACCENT_BLUE_BRIGHT,
-                                        locked,
-                                        Vec2::new(bw, 22.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        broadcast.obs_client.set_scene(sname);
-                                    }
-                                }
-                            });
-                            ui.add_space(2.0);
-                        }
-                    }
-                });
-            });
+            }
         }
     }
 
     changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_patchbay_driver_panel(
+    ui: &mut Ui,
+    w: f32,
+    h: f32,
+    state: &mut ConsoleState,
+    locked: bool,
+    rescan: &mut bool,
+    save_now: &mut bool,
+) -> bool {
+    let mut changed = false;
+    console_panel(ui, w, h, Some(ACCENT_TEAL), |ui| {
+        ui.label(RichText::new("AUDIO DRIVER & HARDWARE").monospace().size(10.5).strong().color(ACCENT_TEAL));
+        ui.add_space(8.0);
+
+        let n_in = state.channels.len();
+        let n_out = state.zones.len();
+        let n_routed = state
+            .zones
+            .iter()
+            .filter(|z| z.routed_enabled || z.hardware_output_id == state.output_endpoint_id)
+            .count();
+
+        ui.label(RichText::new(format!("Inputs: {n_in} | Speakers: {n_out}")).monospace().size(9.5).color(ACCENT_EMERALD));
+        ui.label(RichText::new(format!("Active Routed: {n_routed} / {n_out}")).monospace().size(9.5).color(ACCENT_BLUE_BRIGHT));
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if console_led_switch(ui, &mut state.exclusive_mode, ACCENT_AMBER, locked) {
+                changed = true;
+            }
+            ui.label(RichText::new("WASAPI Exclusive (~2.7 ms)").size(10.0).color(TEXT_PRIMARY));
+        });
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            if console_led_switch(ui, &mut state.isolation_enabled, ACCENT_BLUE, locked) {
+                changed = true;
+            }
+            ui.label(RichText::new("Desktop Source Isolation").size(10.0).color(TEXT_PRIMARY));
+        });
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            if console_led_switch(ui, &mut state.zero_latency_mode, ACCENT_EMERALD, locked) {
+                changed = true;
+            }
+            ui.label(RichText::new("Zero-Latency (0.0 ms DSP)").size(10.0).color(ACCENT_EMERALD));
+        });
+
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            if console_tactile_button(ui, "RESCAN HARDWARE", true, ACCENT_TEAL, false).clicked() {
+                *rescan = true;
+            }
+            if console_tactile_button(ui, "STORE", false, ACCENT_EMERALD, false).clicked() {
+                *save_now = true;
+            }
+        });
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Only live Windows WASAPI & ASIO hardware endpoints appear. Toggle any secondary speaker ON for clock-locked multi-output routing.")
+                .size(9.0)
+                .color(TEXT_MUTED),
+        );
+    });
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_patchbay_speakers_panel(
+    ui: &mut Ui,
+    w: f32,
+    h: f32,
+    state: &mut ConsoleState,
+    sel: &mut UiSelection,
+    devices: &[EngineDeviceInfo],
+    locked: bool,
+    rescan: &mut bool,
+    navigate_to: &mut Option<ConsoleTab>,
+) -> bool {
+    let mut changed = false;
+    console_panel(ui, w, h, Some(ACCENT_BLUE), |ui| {
+        let has_multichannel_hw = devices.iter().any(|d| {
+            d.direction == "render"
+                && d.channels > 2
+                && !crate::engine::graph::is_virtual_cable_label(&d.label)
+        }) || state.zones.iter().any(|z| {
+            z.hw_channels > 2 && !crate::engine::graph::is_virtual_cable_label(&z.name)
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.label(
+                RichText::new(format!(
+                    "LIVE SPEAKER PATCHBAY ({} OUTPUTS · MULTI-OUTPUT + MULTICHANNEL)",
+                    state.zones.len()
+                ))
+                .monospace()
+                .size(10.5)
+                .strong()
+                .color(ACCENT_BLUE_BRIGHT),
+            );
+            if has_multichannel_hw {
+                let mc_lbl = if state.multichannel_discrete_mode {
+                    "5.1/7.1: DISCRETE"
+                } else {
+                    "5.1/7.1: PAIRS"
+                };
+                if console_tactile_button(
+                    ui,
+                    mc_lbl,
+                    state.multichannel_discrete_mode,
+                    ACCENT_TEAL,
+                    locked,
+                )
+                .on_hover_text("Toggle real 5.1/7.1 hardware cards between discrete single outputs and stereo pairs")
+                .clicked()
+                {
+                    state.multichannel_discrete_mode = !state.multichannel_discrete_mode;
+                    *rescan = true;
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        if state.zones.is_empty() {
+            ui.label(RichText::new("No output speakers detected. Click RESCAN HARDWARE.").size(10.5).color(TEXT_MUTED));
+        } else {
+            let mut promote_ep: Option<String> = None;
+            let primary_ep = state.output_endpoint_id.clone();
+
+            for (zi, z) in state.zones.iter_mut().enumerate() {
+                let is_primary = z.hardware_output_id == primary_ep;
+                let active_route = is_primary || z.routed_enabled;
+                let role_col = path_role_color(&z.role, is_primary, active_route);
+                let row_w = ui.available_width();
+
+                console_well_auto(ui, row_w, 42.0, if is_primary { ACCENT_CRIMSON } else if active_route { role_col } else { BORDER_HAIRLINE }, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                        if is_primary {
+                            ui.label(RichText::new("● MAIN").monospace().size(9.0).strong().color(ACCENT_CRIMSON));
+                        } else {
+                            if console_led_switch(ui, &mut z.routed_enabled, role_col, locked) {
+                                changed = true;
+                            }
+                            if console_tactile_button(ui, "PRIMARY", false, ACCENT_TEAL, locked).clicked() {
+                                promote_ep = Some(z.hardware_output_id.clone());
+                            }
+                        }
+
+                        ui.label(
+                            RichText::new(short_name(&z.name, 24))
+                                .size(10.0)
+                                .strong()
+                                .color(if active_route { TEXT_PRIMARY } else { TEXT_MUTED }),
+                        );
+                        ui.label(
+                            RichText::new(format!("({}ch·{}k)", z.hw_channels.max(2), z.hw_sample_rate.max(44_100) / 1000))
+                                .monospace()
+                                .size(8.0)
+                                .color(TEXT_MUTED),
+                        );
+
+                        egui::ComboBox::from_id_salt(("spk_role_cb", zi))
+                            .selected_text(RichText::new(z.role.to_uppercase()).monospace().size(8.5))
+                            .width(74.0)
+                            .show_ui(ui, |ui| {
+                                for (code, lbl) in [
+                                    ("main-lr", "Main PA"),
+                                    ("sub", "Subwoofer"),
+                                    ("delay", "Delay Fill"),
+                                    ("monitor", "Monitor"),
+                                    ("livestream", "Stream"),
+                                    ("aux", "Aux Out"),
+                                ] {
+                                    if ui.selectable_value(&mut z.role, code.to_string(), lbl).clicked() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                        if let Some(prefix) = crate::state::discrete_channel_prefix(&z.output_channel_pair) {
+                            let feed_lbl = if z.output_channel_pair.ends_with("-l") {
+                                "FEED: L"
+                            } else if z.output_channel_pair.ends_with("-r") {
+                                "FEED: R"
+                            } else {
+                                "FEED: L+R"
+                            };
+                            if console_tactile_button(ui, feed_lbl, true, ACCENT_AMBER, locked)
+                                .on_hover_text("Cycle mono hardware channel feed (L / R / L+R sum)")
+                                .clicked()
+                            {
+                                let next_suffix = if z.output_channel_pair.ends_with("-l") {
+                                    "r"
+                                } else if z.output_channel_pair.ends_with("-r") {
+                                    "sum"
+                                } else {
+                                    "l"
+                                };
+                                z.output_channel_pair = format!("{prefix}{next_suffix}");
+                                changed = true;
+                            }
+                        } else {
+                            let max_pairs = ((z.hw_channels.max(2)) / 2).clamp(1, 8);
+                            if max_pairs > 1 {
+                                let pair_lbl = if z.output_channel_pair.is_empty() {
+                                    "Ch 1-2".to_string()
+                                } else {
+                                    z.output_channel_pair.replace("channels-", "Ch ")
+                                };
+                                egui::ComboBox::from_id_salt(("spk_pair_cb", zi))
+                                    .selected_text(RichText::new(pair_lbl).monospace().size(8.5))
+                                    .width(68.0)
+                                    .show_ui(ui, |ui| {
+                                        for p_idx in 0..max_pairs {
+                                            let c0 = p_idx * 2;
+                                            let c1 = c0 + 1;
+                                            let code = if p_idx == 0 {
+                                                String::new()
+                                            } else {
+                                                format!("channels-{c0}-{c1}")
+                                            };
+                                            let lbl = format!("Ch {}-{}", c0 + 1, c1 + 1);
+                                            if ui.selectable_value(&mut z.output_channel_pair, code, lbl).clicked() {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+
+                        if console_tactile_button(ui, "EQ", false, ACCENT_BLUE, false).clicked() {
+                            sel.selected_zone = zi;
+                            *navigate_to = Some(ConsoleTab::OutputEq);
+                        }
+                        if console_tactile_button(ui, "XOV", false, ACCENT_TEAL, false).clicked() {
+                            sel.selected_zone = zi;
+                            *navigate_to = Some(ConsoleTab::Crossover);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+
+            if let Some(ep) = promote_ep {
+                state.set_primary_speaker(&ep);
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_broadcast_stream_card(
+    ui: &mut Ui,
+    w: f32,
+    min_h: f32,
+    state: &mut ConsoleState,
+    devices: &[EngineDeviceInfo],
+    renders: &[&EngineDeviceInfo],
+    meters: &FastMeters,
+    locked: bool,
+    broadcast: &mut BroadcastUiCtx<'_>,
+    toast_out: &mut Option<String>,
+) -> bool {
+    let mut changed = false;
+    console_panel(ui, w, min_h, Some(ACCENT_TEAL), |ui| {
+        let iw = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("BROADCAST STREAM BUS")
+                    .monospace()
+                    .size(10.0)
+                    .strong()
+                    .color(ACCENT_TEAL),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if console_led_switch(ui, &mut state.stream_enabled, ACCENT_EMERALD, locked) {
+                    changed = true;
+                }
+            });
+        });
+        ui.label(
+            RichText::new("PRE-RAIL ISOLATED (PA MUTE SAFE)")
+                .monospace()
+                .size(8.0)
+                .color(ACCENT_EMERALD),
+        );
+        ui.add_space(4.0);
+        ui.label(RichText::new("NATIVE OBS DIRECT PLUGIN").monospace().size(8.5).color(TEXT_MUTED));
+        let (bridge_txt, bridge_col) = if broadcast.obs_bridge.obs_connected {
+            (
+                format!("● OBS DIRECT LINKED ({} Hz)", broadcast.obs_bridge.sample_rate),
+                ACCENT_EMERALD,
+            )
+        } else if broadcast.obs_plugin.plugin_installed {
+            (
+                "● READY: Add 'HKM Audio Console' in OBS".to_string(),
+                ACCENT_TEAL,
+            )
+        } else if broadcast.obs_plugin.bundled_dll_found {
+            (
+                "Plugin not installed — click below to add to OBS".to_string(),
+                ACCENT_AMBER,
+            )
+        } else {
+            (
+                "Build src-obs-plugin to enable Native OBS Source".to_string(),
+                TEXT_MUTED,
+            )
+        };
+        ui.label(RichText::new(bridge_txt).monospace().size(8.5).color(bridge_col));
+        let inst_lbl = if broadcast.obs_plugin.needs_update {
+            "UPDATE NATIVE OBS PLUGIN"
+        } else if broadcast.obs_plugin.plugin_installed {
+            "REINSTALL NATIVE OBS PLUGIN"
+        } else {
+            "INSTALL NATIVE OBS PLUGIN"
+        };
+        if console_tactile_button(
+            ui,
+            inst_lbl,
+            broadcast.obs_plugin.plugin_installed && !broadcast.obs_plugin.needs_update,
+            if broadcast.obs_plugin.needs_update { ACCENT_AMBER } else { ACCENT_TEAL },
+            !broadcast.obs_plugin.bundled_dll_found,
+        )
+        .clicked()
+        {
+            *broadcast.install_obs_plugin = true;
+        }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("OPTIONAL VIRTUAL CABLE SINK").monospace().size(8.5).color(TEXT_MUTED));
+        let cur_ep = state.stream_endpoint_id.as_deref().unwrap_or("");
+        let ep_lbl = if cur_ep.is_empty() {
+            "Direct OBS Plugin Only".to_string()
+        } else {
+            renders
+                .iter()
+                .find(|d| d.id == cur_ep)
+                .map(|d| short_name(&d.label, 24))
+                .unwrap_or_else(|| "Selected Output".into())
+        };
+        let loopback_risk = !cur_ep.is_empty()
+            && renders
+                .iter()
+                .find(|d| d.id == cur_ep)
+                .map(|d| state.is_virtual_cable_in_use_as_input(&d.label, devices))
+                .unwrap_or(false);
+        egui::ComboBox::from_id_salt("obs_stream_ep_cb")
+            .selected_text(RichText::new(ep_lbl).monospace().size(9.0))
+            .width(iw)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(state.stream_endpoint_id.is_none(), "Direct OBS Plugin Only (No Cable)").clicked() {
+                    state.stream_endpoint_id = None;
+                    changed = true;
+                }
+                for dev in renders {
+                    if dev.id == state.output_endpoint_id {
+                        continue;
+                    }
+                    let is_sel = state.stream_endpoint_id.as_deref() == Some(dev.id.as_str());
+                    let in_use_in = state.is_virtual_cable_in_use_as_input(&dev.label, devices);
+                    let opt_lbl = if in_use_in {
+                        format!("{} [LOOPBACK RISK]", dev.label)
+                    } else {
+                        dev.label.clone()
+                    };
+                    if ui.selectable_label(is_sel, opt_lbl).clicked() {
+                        state.stream_endpoint_id = Some(dev.id.clone());
+                        state.stream_enabled = true;
+                        changed = true;
+                    }
+                }
+            });
+        if loopback_risk {
+            ui.label(
+                RichText::new("WARN: Cable also assigned as HKM Input — use Direct OBS Plugin or a 2nd cable!")
+                    .size(8.0)
+                    .color(ACCENT_AMBER),
+            );
+        }
+        ui.add_space(3.0);
+        if console_tactile_button(ui, "AUTO-DETECT SPARE CABLE", false, ACCENT_TEAL, locked).clicked() {
+            if let Some(lbl) = state.auto_select_obs_virtual_cable(devices) {
+                changed = true;
+                *toast_out = Some(format!("Broadcast stream routed to {lbl}"));
+            } else {
+                *toast_out = Some("No spare Virtual Cable found — use Direct OBS Plugin above (zero loopback)".into());
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if console_encoder(ui, "STREAM TRIM", &mut state.stream_gain_db, -36.0, 12.0, 0.0, "dB", ACCENT_TEAL, 30.0, locked) {
+                changed = true;
+            }
+            if console_encoder(ui, "CEILING", &mut state.stream_limiter_ceiling_db, -12.0, -0.1, -1.0, "dB", ACCENT_CRIMSON, 30.0, locked) {
+                changed = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("BROADCAST OUTPUT LEVEL").monospace().size(8.5).color(TEXT_MUTED));
+        console_horizontal_led_meter(ui, meters.stream_rms_db, meters.stream_peak_db, iw, 7.0, 16);
+        ui.add_space(3.0);
+        console_gr_bar(ui, "STREAM LIM GR", meters.stream_gr_db, iw);
+    });
+    changed
+}
+
+fn render_studio_recorder_card(
+    ui: &mut Ui,
+    w: f32,
+    min_h: f32,
+    state: &mut ConsoleState,
+    running: bool,
+    locked: bool,
+    broadcast: &mut BroadcastUiCtx<'_>,
+) {
+    console_panel(ui, w, min_h, Some(ACCENT_CRIMSON), |ui| {
+        let rec = broadcast.rec_status;
+        let iw = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("STUDIO LOSSLESS RECORDER")
+                    .monospace()
+                    .size(10.0)
+                    .strong()
+                    .color(if rec.active { ACCENT_CRIMSON } else { TEXT_PRIMARY }),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let st_txt = if rec.active && rec.paused {
+                    "PAUSED"
+                } else if rec.active {
+                    "● REC"
+                } else {
+                    "READY"
+                };
+                let st_col = if rec.active && !rec.paused {
+                    ACCENT_CRIMSON
+                } else if rec.paused {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_EMERALD
+                };
+                ui.label(RichText::new(st_txt).monospace().size(9.5).strong().color(st_col));
+            });
+        });
+        ui.add_space(6.0);
+
+        ui.add_enabled_ui(!rec.active, |ui| {
+            ui.label(RichText::new("CAPTURE TAP SOURCE").monospace().size(8.5).color(TEXT_MUTED));
+            egui::ComboBox::from_id_salt("rec_src_cb")
+                .selected_text(RichText::new(state.record_source.label()).monospace().size(9.0))
+                .width(iw)
+                .show_ui(ui, |ui| {
+                    for s in [RecordSource::MasterMix, RecordSource::StreamBus, RecordSource::PreDspRaw] {
+                        ui.selectable_value(&mut state.record_source, s, s.label());
+                    }
+                });
+            ui.add_space(4.0);
+            ui.label(RichText::new("MASTER FILE FORMAT").monospace().size(8.5).color(TEXT_MUTED));
+            egui::ComboBox::from_id_salt("rec_fmt_cb")
+                .selected_text(RichText::new(state.record_format.label()).monospace().size(9.0))
+                .width(iw)
+                .show_ui(ui, |ui| {
+                    for f in [
+                        RecordFormat::Flac24Bit,
+                        RecordFormat::Flac16Bit,
+                        RecordFormat::Wav24Bit,
+                        RecordFormat::Wav32Float,
+                        RecordFormat::Wav16Bit,
+                    ] {
+                        ui.selectable_value(&mut state.record_format, f, f.label());
+                    }
+                });
+            ui.add_space(4.0);
+            ui.label(RichText::new("OUTPUT FOLDER").monospace().size(8.5).color(TEXT_MUTED));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut state.record_dir).desired_width((iw - 52.0).max(90.0)));
+                if console_tactile_button(ui, "OPEN", false, ACCENT_TEAL, false).clicked() {
+                    *broadcast.open_rec_folder = true;
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if !rec.active {
+                let start_lbl = if state.record_format.is_flac() {
+                    "● START RECORDING FLAC"
+                } else {
+                    "● START RECORDING WAV"
+                };
+                if console_tactile_button_sized(
+                    ui,
+                    start_lbl,
+                    true,
+                    ACCENT_CRIMSON,
+                    locked || !running,
+                    Vec2::new(iw, 28.0),
+                )
+                .clicked()
+                {
+                    *broadcast.start_rec = true;
+                }
+            } else {
+                let bw = ((iw - 6.0) * 0.5).max(70.0);
+                let p_lbl = if rec.paused { "RESUME" } else { "PAUSE" };
+                if console_tactile_button_sized(ui, p_lbl, rec.paused, ACCENT_AMBER, false, Vec2::new(bw, 28.0)).clicked() {
+                    *broadcast.toggle_pause_rec = true;
+                }
+                if console_tactile_button_sized(ui, "■ STOP & SAVE", true, ACCENT_CRIMSON, false, Vec2::new(bw, 28.0)).clicked() {
+                    *broadcast.stop_rec = true;
+                }
+            }
+        });
+        if !running && !rec.active {
+            ui.label(RichText::new("Engage LIVE AUDIO first to arm recorder.").size(8.5).color(ACCENT_AMBER));
+        }
+
+        ui.add_space(6.0);
+        let total_s = rec.elapsed_sec.max(0.0) as u64;
+        let hh = total_s / 3600;
+        let mm = (total_s % 3600) / 60;
+        let ss = total_s % 60;
+        let mb = rec.bytes_written as f64 / (1024.0 * 1024.0);
+        console_well(ui, iw, 74.0, BORDER_HAIRLINE, |ui| {
+            ui.label(RichText::new(format!("TIME: {hh:02}:{mm:02}:{ss:02}   SIZE: {mb:.2} MB")).monospace().size(9.5).strong().color(TEXT_PRIMARY));
+            ui.label(
+                RichText::new(format!("DROPPED FRAMES: {}", rec.dropped_frames))
+                    .monospace()
+                    .size(9.0)
+                    .color(if rec.dropped_frames == 0 { ACCENT_EMERALD } else { ACCENT_CRIMSON }),
+            );
+            if !rec.file_path.is_empty() {
+                let fname = Path::new(&rec.file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&rec.file_path);
+                ui.label(RichText::new(short_name(fname, 30)).monospace().size(8.5).color(ACCENT_TEAL));
+            }
+            if let Some(err) = &rec.last_error {
+                ui.label(RichText::new(short_name(err, 32)).size(8.5).color(ACCENT_CRIMSON));
+            }
+        });
+
+        ui.add_space(5.0);
+        ui.checkbox(&mut state.link_rec_with_obs, "Sync REC with OBS Record");
+    });
+}
+
+fn render_obs_remote_card(
+    ui: &mut Ui,
+    w: f32,
+    min_h: f32,
+    state: &mut ConsoleState,
+    locked: bool,
+    broadcast: &BroadcastUiCtx<'_>,
+) {
+    console_panel(ui, w, min_h, Some(ACCENT_BLUE), |ui| {
+        let obs = broadcast.obs_status;
+        let iw = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("OBS STUDIO REMOTE (WS v5)")
+                    .monospace()
+                    .size(10.0)
+                    .strong()
+                    .color(ACCENT_BLUE_BRIGHT),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (lbl, col) = if obs.connected {
+                    ("LINKED", ACCENT_EMERALD)
+                } else if obs.connecting {
+                    ("SYNC...", ACCENT_AMBER)
+                } else {
+                    ("OFFLINE", TEXT_MUTED)
+                };
+                ui.label(RichText::new(lbl).monospace().size(9.0).strong().color(col));
+            });
+        });
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("HOST").monospace().size(8.5).color(TEXT_MUTED));
+            ui.add(egui::TextEdit::singleline(&mut state.obs_host).desired_width((iw - 118.0).max(70.0)));
+            ui.label(RichText::new("PORT").monospace().size(8.5).color(TEXT_MUTED));
+            ui.add(egui::DragValue::new(&mut state.obs_port).range(1..=65535));
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PASS").monospace().size(8.5).color(TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.obs_password)
+                    .password(true)
+                    .desired_width((iw - 122.0).max(70.0)),
+            );
+            let conn_lbl = if obs.connected { "DISCONNECT" } else { "CONNECT" };
+            if console_tactile_button(ui, conn_lbl, obs.connected, if obs.connected { ACCENT_EMERALD } else { ACCENT_BLUE }, false).clicked() {
+                if obs.connected {
+                    broadcast.obs_client.disconnect();
+                } else {
+                    broadcast.obs_client.connect(&state.obs_host, state.obs_port, &state.obs_password);
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        console_well(ui, iw, 54.0, BORDER_HAIRLINE, |ui| {
+            if obs.connected {
+                ui.label(RichText::new(format!("OBS v{}  |  SCENE: {}", obs.obs_version, obs.current_scene)).monospace().size(9.0).color(ACCENT_EMERALD));
+                ui.label(RichText::new(format!("STR: {}  |  REC: {}", obs.stream_timecode, obs.record_timecode)).monospace().size(9.0).color(TEXT_PRIMARY));
+            } else if let Some(err) = &obs.last_error {
+                ui.label(RichText::new(short_name(err, 40)).size(8.5).color(ACCENT_CRIMSON));
+            } else {
+                ui.label(RichText::new("Enable Tools -> WebSocket Server Settings (port 4455) in OBS.").size(8.5).color(TEXT_MUTED));
+            }
+        });
+
+        ui.add_space(6.0);
+        let bw = ((iw - 6.0) * 0.5).max(70.0);
+        ui.horizontal(|ui| {
+            let s_lbl = if obs.streaming { "■ END STREAM" } else { "● GO LIVE OBS" };
+            if console_tactile_button_sized(ui, s_lbl, obs.streaming, ACCENT_CRIMSON, !obs.connected || locked, Vec2::new(bw, 26.0)).clicked() {
+                broadcast.obs_client.set_streaming(!obs.streaming);
+            }
+            let r_lbl = if obs.recording { "■ OBS REC STOP" } else { "● OBS REC" };
+            if console_tactile_button_sized(ui, r_lbl, obs.recording, ACCENT_AMBER, !obs.connected || locked, Vec2::new(bw, 26.0)).clicked() {
+                broadcast.obs_client.set_recording(!obs.recording);
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("OBS PROGRAM SCENES").monospace().size(8.5).color(TEXT_MUTED));
+        ui.add_space(3.0);
+        if obs.scenes.is_empty() {
+            ui.label(RichText::new("Connect to OBS to switch live scenes.").size(8.5).color(TEXT_MUTED));
+        } else {
+            for chunk in obs.scenes.iter().take(6).collect::<Vec<_>>().chunks(2) {
+                ui.horizontal(|ui| {
+                    for sname in chunk {
+                        let active = obs.current_scene == **sname;
+                        if console_tactile_button_sized(
+                            ui,
+                            &short_name(sname, 16),
+                            active,
+                            ACCENT_BLUE_BRIGHT,
+                            locked,
+                            Vec2::new(bw, 22.0),
+                        )
+                        .clicked()
+                        {
+                            broadcast.obs_client.set_scene(sname);
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+            }
+        }
+    });
 }

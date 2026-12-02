@@ -822,13 +822,13 @@ impl eframe::App for HkmNativeConsoleApp {
                 self.set_toast("UI Zoom: 100%");
             } else if zoom_delta.abs() > 1e-4 {
                 self.state.ui_zoom = ((self.state.ui_zoom + zoom_delta) * 20.0).round() / 20.0;
-                self.state.ui_zoom = self.state.ui_zoom.clamp(0.85, 1.50);
+                self.state.ui_zoom = self.state.ui_zoom.clamp(0.70, 1.50);
                 let _ = self.state.save_to_disk();
                 self.set_toast(format!("UI Zoom: {:.0}%", self.state.ui_zoom * 100.0));
             }
         }
         let active_zoom = if self.state.ui_zoom.is_finite() {
-            self.state.ui_zoom.clamp(0.85, 1.50)
+            self.state.ui_zoom.clamp(0.70, 1.50)
         } else {
             1.0
         };
@@ -875,6 +875,8 @@ impl eframe::App for HkmNativeConsoleApp {
         // -------------------------------------------------------------------
         // 1. TOP BROADCAST STATUS BAR (`46 px`)
         // -------------------------------------------------------------------
+        let screen_w = ctx.screen_rect().width();
+        let compact_topbar = screen_w < 1120.0;
         let mut menu_exit = false;
         egui::TopBottomPanel::top("hkm_console_topbar")
             .exact_height(46.0)
@@ -882,18 +884,22 @@ impl eframe::App for HkmNativeConsoleApp {
                 egui::Frame::new()
                     .fill(BG_BEZEL)
                     .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .inner_margin(egui::Margin::symmetric(if compact_topbar { 6 } else { 10 }, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
+                    ui.spacing_mut().item_spacing.x = if compact_topbar { 4.0 } else { 7.0 };
 
                     console_brand_badge(ui);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new("HKM AUDIO").monospace().size(11.5).strong().color(TEXT_PRIMARY));
-                        ui.label(RichText::new("PRO BROADCAST").monospace().size(8.0).color(ACCENT_BLUE_BRIGHT));
-                    });
+                    if !compact_topbar {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(RichText::new("HKM AUDIO").monospace().size(11.5).strong().color(TEXT_PRIMARY));
+                            ui.label(RichText::new("PRO BROADCAST").monospace().size(8.0).color(ACCENT_BLUE_BRIGHT));
+                        });
+                    } else {
+                        ui.label(RichText::new("HKM").monospace().size(11.0).strong().color(TEXT_PRIMARY));
+                    }
                     ui.separator();
 
                     ui.menu_button(RichText::new("File").size(10.5).color(TEXT_SECONDARY), |ui| {
@@ -952,7 +958,8 @@ impl eframe::App for HkmNativeConsoleApp {
                         ui.separator();
                         ui.menu_button("UI Zoom / Scale", |ui| {
                             for (pct, z) in [
-                                ("85% Compact", 0.85_f32),
+                                ("75% Mini-Fit", 0.75_f32),
+                                ("85% Compact", 0.85),
                                 ("100% Default", 1.00),
                                 ("115% Large", 1.15),
                                 ("125% Broadcast", 1.25),
@@ -1077,7 +1084,7 @@ impl eframe::App for HkmNativeConsoleApp {
 
                         // Compact UI Zoom Stepper (- | 100% | +)
                         if console_tactile_button(ui, "+", false, ACCENT_TEAL, false).clicked() {
-                            self.state.ui_zoom = (self.state.ui_zoom + 0.10).clamp(0.85, 1.50);
+                            self.state.ui_zoom = (self.state.ui_zoom + 0.10).clamp(0.70, 1.50);
                             let _ = self.state.save_to_disk();
                             self.set_toast(format!("UI Zoom: {:.0}%", self.state.ui_zoom * 100.0));
                         }
@@ -1089,7 +1096,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             self.set_toast("UI Zoom: 100%");
                         }
                         if console_tactile_button(ui, "-", false, ACCENT_TEAL, false).clicked() {
-                            self.state.ui_zoom = (self.state.ui_zoom - 0.10).clamp(0.85, 1.50);
+                            self.state.ui_zoom = (self.state.ui_zoom - 0.10).clamp(0.70, 1.50);
                             let _ = self.state.save_to_disk();
                             self.set_toast(format!("UI Zoom: {:.0}%", self.state.ui_zoom * 100.0));
                         }
@@ -1280,19 +1287,21 @@ impl eframe::App for HkmNativeConsoleApp {
                     if self.state.test_tone_enabled {
                         ui.label(RichText::new("TONE ON").monospace().size(8.5).strong().color(ACCENT_AMBER));
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("CTRL +/-: ZOOM  |  SHIFT: FINE  |  DBL-CLICK: UNITY  |  WHEEL: TRIM")
-                                .monospace()
-                                .size(8.0)
-                                .color(TEXT_MUTED),
-                        );
-                    });
+                    if screen_w >= 960.0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("CTRL +/-: ZOOM  |  SHIFT: FINE  |  DBL-CLICK: UNITY  |  WHEEL: TRIM")
+                                    .monospace()
+                                    .size(8.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    }
                 });
             });
 
         // -------------------------------------------------------------------
-        // 3. LEFT CONSOLE BEZEL NAVIGATION SPINE (`76 px` fixed)
+        // 3. LEFT CONSOLE BEZEL NAVIGATION SPINE (`76 px` fixed, vertical scroll on compact screens)
         // -------------------------------------------------------------------
         let mut open_cal_shortcut = false;
         egui::SidePanel::left("hkm_console_nav_spine")
@@ -1305,7 +1314,12 @@ impl eframe::App for HkmNativeConsoleApp {
                     .inner_margin(egui::Margin::symmetric(5, 4)),
             )
             .show(ctx, |ui| {
-                console_nav_spine(ui, &mut self.tab, &mut open_cal_shortcut, &mut self.sel.locked);
+                egui::ScrollArea::vertical()
+                    .id_salt("hkm_nav_spine_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        console_nav_spine(ui, &mut self.tab, &mut open_cal_shortcut, &mut self.sel.locked);
+                    });
             });
         if open_cal_shortcut {
             self.tab = ConsoleTab::Routing;
@@ -1313,11 +1327,12 @@ impl eframe::App for HkmNativeConsoleApp {
         }
 
         // -------------------------------------------------------------------
-        // 4. RIGHT PERSISTENT `CONTROL ROOM DESK` (`256 px` fixed, collapsible)
+        // 4. RIGHT PERSISTENT `CONTROL ROOM DESK` (responsive width, always scrollable)
         // -------------------------------------------------------------------
         if self.show_control_room {
+            let desk_w = if screen_w < 1120.0 { 228.0 } else { 256.0 };
             egui::SidePanel::right("hkm_console_control_room")
-                .exact_width(256.0)
+                .exact_width(desk_w)
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
@@ -1326,16 +1341,12 @@ impl eframe::App for HkmNativeConsoleApp {
                         .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ctx, |ui| {
-                    if self.state.ui_zoom > 1.02 || ui.available_height() < 560.0 {
-                        egui::ScrollArea::vertical()
-                            .id_salt("hkm_ctrl_room_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                self.render_control_room_sidebar(ui);
-                            });
-                    } else {
-                        self.render_control_room_sidebar(ui);
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("hkm_ctrl_room_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_control_room_sidebar(ui);
+                        });
                 });
         }
 
@@ -1368,9 +1379,6 @@ impl eframe::App for HkmNativeConsoleApp {
                 }
 
                 let avail_size = ui.available_size();
-                let need_scroll = self.state.ui_zoom > 1.02
-                    || avail_size.x < 980.0
-                    || avail_size.y < 560.0;
 
                 let mut changed = false;
                 let mut render_body = |ui: &mut egui::Ui| {
@@ -1525,20 +1533,14 @@ impl eframe::App for HkmNativeConsoleApp {
                     };
                 };
 
-                if need_scroll {
-                    egui::ScrollArea::both()
-                        .id_salt("hkm_center_zoom_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let min_w = avail_size.x.max(980.0);
-                            let min_h = avail_size.y.max(580.0);
-                            ui.allocate_ui(Vec2::new(min_w, min_h), |ui| {
-                                render_body(ui);
-                            });
-                        });
-                } else {
-                    render_body(ui);
-                }
+                egui::ScrollArea::both()
+                    .id_salt("hkm_center_workspace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(avail_size.x.max(660.0));
+                        ui.set_min_height(avail_size.y.max(400.0));
+                        render_body(ui);
+                    });
 
                 if let Some(target) = navigate_to {
                     self.tab = target;
@@ -1804,8 +1806,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("HKM Audio System v2.0 — Broadcast Master Audio Console")
-        .with_inner_size([1360.0, 820.0])
-        .with_min_inner_size([1120.0, 680.0]);
+        .with_inner_size([1280.0, 760.0])
+        .with_min_inner_size([840.0, 520.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }

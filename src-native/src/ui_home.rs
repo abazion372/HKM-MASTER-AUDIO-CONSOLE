@@ -481,8 +481,8 @@ pub fn render_overview_dashboard(
             );
 
             ui.add_space(4.0);
-            let n_ch = state.channels.len().min(4);
-            let strip_h = (bot_h - 48.0).max(70.0);
+            let n_ch = state.channels.len();
+            let strip_h = (bot_h - 48.0).max(76.0);
             if n_ch == 0 {
                 ui.centered_and_justified(|ui| {
                     ui.label(
@@ -492,10 +492,14 @@ pub fn render_overview_dashboard(
                     );
                 });
             } else {
-                let strip_w = ((iw - (n_ch as f32 - 1.0) * 7.0) / n_ch as f32).max(100.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    for (idx, ch) in state.channels.iter_mut().enumerate().take(n_ch) {
+                let strip_w = ((iw - (n_ch as f32 - 1.0) * 7.0) / n_ch as f32).clamp(142.0, 220.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("hkm_overview_inputs_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            for (idx, ch) in state.channels.iter_mut().enumerate() {
                         let ch_col = strip_palette_color(&ch.color_tag);
                         let ch_rms = if engine_running && !ch.mute {
                             meters.channel_rms_db.get(idx).copied().unwrap_or(meters.pre_rms_db)
@@ -563,6 +567,7 @@ pub fn render_overview_dashboard(
                         });
                     }
                 });
+                    });
             }
         });
 
