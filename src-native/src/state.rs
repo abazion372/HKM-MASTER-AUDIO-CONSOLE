@@ -3,14 +3,16 @@
 //! Serializes cleanly to `%APPDATA%\HKM Audio System\console-v2.json` and maps
 //! 1:1 into `crate::engine::params::EngineConfig` with ZERO HTTP / ZERO IPC!
 
+use crate::engine::afs::AfsTelemetry;
 use crate::engine::fir::FirKernel;
 use crate::engine::params::{
-    ActiveCrossoverConfig, AllPassPhaseBand, ClarityConfig, CleanStandbyConfig, CompressorConfig,
-    CrossoverBandConfig, DeEsserConfig, DspConfig, EngineConfig, EngineDeviceInfo, EqBand,
-    EqFilterType, FxRackState, FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config,
-    InputChannel, LimiterConfig, MonitorParams, OutputAmpConfig, OutputCrossoverConfig,
-    OutputCrossoverSlope, QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig,
-    SpeakerZone, SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
+    ActiveCrossoverConfig, AfsConfig, AfsFilterKind, AfsFilterMode, AfsFilterSpec,
+    AllPassPhaseBand, ClarityConfig, CleanStandbyConfig, CompressorConfig, CrossoverBandConfig,
+    DeEsserConfig, DspConfig, EngineConfig, EngineDeviceInfo, EqBand, EqFilterType, FxRackState,
+    FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config, InputChannel, LimiterConfig,
+    MonitorParams, OutputAmpConfig, OutputCrossoverConfig, OutputCrossoverSlope,
+    QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig, SpeakerZone,
+    SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -953,6 +955,143 @@ impl Default for RecallScope {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AfsModel {
+    pub enabled: bool,
+    pub bypass: bool,
+    pub ring_out_mode: bool,
+    pub freeze_detect: bool,
+    pub mode: AfsFilterMode,
+    pub fixed_count: u8,
+    pub sensitivity_pct: f64,
+    pub max_depth_db: f64,
+    pub live_lift_enabled: bool,
+    pub live_lift_sec: f64,
+    pub fixed_filters: Vec<AfsFilterSpec>,
+    #[serde(skip)]
+    pub clear_live_seq: u64,
+    #[serde(skip)]
+    pub clear_all_seq: u64,
+    #[serde(skip)]
+    pub lock_live_to_fixed_seq: u64,
+}
+
+impl Default for AfsModel {
+    fn default() -> Self {
+        AfsModel {
+            enabled: false,
+            bypass: false,
+            ring_out_mode: false,
+            freeze_detect: false,
+            mode: AfsFilterMode::MusicLow,
+            fixed_count: 12,
+            sensitivity_pct: 60.0,
+            max_depth_db: -18.0,
+            live_lift_enabled: true,
+            live_lift_sec: 60.0,
+            fixed_filters: Vec::new(),
+            clear_live_seq: 0,
+            clear_all_seq: 0,
+            lock_live_to_fixed_seq: 0,
+        }
+    }
+}
+
+impl AfsModel {
+    pub fn to_engine_config(&self) -> AfsConfig {
+        AfsConfig {
+            enabled: self.enabled,
+            bypass: self.bypass,
+            ring_out_mode: self.ring_out_mode,
+            freeze_detect: self.freeze_detect,
+            mode: self.mode,
+            fixed_count: self.fixed_count.min(24),
+            sensitivity_pct: self.sensitivity_pct.clamp(0.0, 100.0) as f32,
+            max_depth_db: self.max_depth_db.clamp(-24.0, -3.0) as f32,
+            live_lift_enabled: self.live_lift_enabled,
+            live_lift_sec: self.live_lift_sec.clamp(5.0, 600.0) as f32,
+            fixed_filters: self.fixed_filters.clone(),
+            clear_live_seq: self.clear_live_seq,
+            clear_all_seq: self.clear_all_seq,
+            lock_live_to_fixed_seq: self.lock_live_to_fixed_seq,
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset_id: &str) {
+        self.bypass = false;
+        self.ring_out_mode = false;
+        self.freeze_detect = false;
+        match preset_id {
+            "speech" => {
+                self.enabled = true;
+                self.mode = AfsFilterMode::Speech;
+                self.fixed_count = 12;
+                self.sensitivity_pct = 75.0;
+                self.max_depth_db = -18.0;
+                self.live_lift_enabled = true;
+                self.live_lift_sec = 45.0;
+            }
+            "live-band" => {
+                self.enabled = true;
+                self.mode = AfsFilterMode::MusicMed;
+                self.fixed_count = 12;
+                self.sensitivity_pct = 55.0;
+                self.max_depth_db = -15.0;
+                self.live_lift_enabled = true;
+                self.live_lift_sec = 30.0;
+            }
+            "worship" => {
+                self.enabled = true;
+                self.mode = AfsFilterMode::MusicLow;
+                self.fixed_count = 14;
+                self.sensitivity_pct = 62.0;
+                self.max_depth_db = -16.0;
+                self.live_lift_enabled = true;
+                self.live_lift_sec = 45.0;
+            }
+            "acoustic" => {
+                self.enabled = true;
+                self.mode = AfsFilterMode::MusicHigh;
+                self.fixed_count = 16;
+                self.sensitivity_pct = 50.0;
+                self.max_depth_db = -12.0;
+                self.live_lift_enabled = true;
+                self.live_lift_sec = 20.0;
+            }
+            "wedge" => {
+                self.enabled = true;
+                self.mode = AfsFilterMode::MusicLow;
+                self.fixed_count = 18;
+                self.sensitivity_pct = 82.0;
+                self.max_depth_db = -21.0;
+                self.live_lift_enabled = true;
+                self.live_lift_sec = 90.0;
+            }
+            _ => {
+                self.enabled = false;
+            }
+        }
+    }
+
+    pub fn sync_fixed_from_telemetry(&mut self, tel: &AfsTelemetry) {
+        let next: Vec<AfsFilterSpec> = tel
+            .filters
+            .iter()
+            .filter(|s| s.kind == AfsFilterKind::Fixed && s.cut_db < -0.05)
+            .map(|s| AfsFilterSpec {
+                freq_hz: s.freq_hz,
+                cut_db: s.cut_db,
+                q: s.q,
+                kind: AfsFilterKind::Fixed,
+                locked: true,
+                bypassed: s.bypassed,
+            })
+            .collect();
+        self.fixed_filters = next;
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShowMemory {
     pub name: String,
     pub notes: String,
@@ -968,6 +1107,8 @@ pub struct ShowMemory {
     pub mains_hum_notch: String,
     pub dc_blocker_enabled: bool,
     pub clarity: ClarityModel,
+    #[serde(default)]
+    pub afs: AfsModel,
     pub gate_enabled: bool,
     pub gate_threshold_db: f64,
     pub gate_range_db: f64,
@@ -1002,6 +1143,8 @@ pub struct ConsoleState {
     pub mains_hum_notch: String,
     pub dc_blocker_enabled: bool,
     pub clarity: ClarityModel,
+    #[serde(default)]
+    pub afs: AfsModel,
     pub gate_enabled: bool,
     pub gate_threshold_db: f64,
     pub gate_range_db: f64,
@@ -1151,6 +1294,7 @@ impl Default for ConsoleState {
             loudness_target_preset: 0,
             ui_zoom: 1.0,
             spectrum_mode: 0,
+            afs: AfsModel::default(),
         }
     }
 }
@@ -1280,6 +1424,7 @@ impl ConsoleState {
             mains_hum_notch: self.mains_hum_notch.clone(),
             dc_blocker_enabled: self.dc_blocker_enabled,
             clarity: self.clarity.clone(),
+            afs: self.afs.clone(),
             gate_enabled: self.gate_enabled,
             gate_threshold_db: self.gate_threshold_db,
             gate_range_db: self.gate_range_db,
@@ -1349,6 +1494,7 @@ impl ConsoleState {
             self.mains_hum_notch = mem.mains_hum_notch.clone();
             self.dc_blocker_enabled = mem.dc_blocker_enabled;
             self.clarity = mem.clarity.clone();
+            self.afs = mem.afs.clone();
             self.gate_enabled = mem.gate_enabled;
             self.gate_threshold_db = mem.gate_threshold_db;
             self.gate_range_db = mem.gate_range_db;
@@ -1890,6 +2036,7 @@ impl ConsoleState {
                     small_speaker_guard: self.clarity.small_speaker_guard,
                     auto_loudness_match: self.clarity.auto_loudness_match,
                 },
+                afs: self.afs.to_engine_config(),
             },
             zones,
             verified_output_jack_ids,

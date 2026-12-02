@@ -8,11 +8,15 @@
 //! 5. `Outputs`: Real per-speaker metering + Limiter GR + Alignment Delay + Acoustic Summary
 //! 6. `Routing`: Speaker Patchbay, N x M Matrix & Mix-Minus (N-1), Room Auto-Calibration (ATM), Engine Diagnostics.
 
+use crate::engine::afs::AfsLiveSlot;
 use crate::engine::analyzer::SignalTelemetry;
 use crate::engine::calibrate::{MicCalibration, RoomCalibrationResult, TargetCurvePreset};
 use crate::engine::dsp::{eval_biquad_complex, BiquadKind};
 use crate::engine::fir::{design_linear_phase_crossover, design_room_eq_fir, load_impulse_file};
-use crate::engine::params::{CallbackStats, EngineDeviceInfo, OutputCrossoverSlope};
+use crate::engine::params::{
+    AfsFilterKind, AfsFilterMode, AfsFilterSpec, CallbackStats, EngineDeviceInfo,
+    OutputCrossoverSlope,
+};
 use crate::engine::FastMeters;
 use crate::state::{
     ClarityModel, ConsoleState, ConsoleTab, EqBandModel, RecallScope, ShowMemory, ZoneModel,
@@ -75,6 +79,8 @@ pub struct UiSelection {
     pub matrix_ch_bank: usize,
     pub matrix_zone_bank: usize,
     pub patchbay_zone_bank: usize,
+    pub selected_afs_slot: usize,
+    pub afs_manual_hz: f64,
     pub fir_taps_choice: usize,
     pub fir_import_path: String,
     pub fir_status: Option<String>,
@@ -108,6 +114,8 @@ impl Default for UiSelection {
             matrix_ch_bank: 0,
             matrix_zone_bank: 0,
             patchbay_zone_bank: 0,
+            selected_afs_slot: 0,
+            afs_manual_hz: 1000.0,
             fir_taps_choice: 1025,
             fir_import_path: String::new(),
             fir_status: None,
@@ -1038,6 +1046,7 @@ pub fn render_workspace_inputs(
 // ===========================================================================
 // 2. DSP WORKSPACE (`Clarity Kitchen` | `Bus Dynamics & Delay` | `31-Band GEQ` | `Broadcast Protection`)
 // ===========================================================================
+#[allow(clippy::too_many_arguments)]
 pub fn render_workspace_dsp(
     ui: &mut Ui,
     state: &mut ConsoleState,
@@ -1046,15 +1055,22 @@ pub fn render_workspace_dsp(
     telemetry: &SignalTelemetry,
     spectrum: &SpectrumData,
     running: bool,
+    sample_rate: u32,
 ) -> bool {
     let mut changed = false;
     render_workspace_header(
         ui,
         "MASTER DSP ENGINE",
-        "Clarity Kitchen, Bus Dynamics with live transfer curve, 31-Band GEQ & Broadcast Protection",
+        "Clarity Kitchen, Bus Dynamics with live transfer curve, 31-Band GEQ, Broadcast Protection & AFS Pro",
         Some((
             &mut sel.dsp_subtab,
-            &["Clarity Kitchen", "Bus Dynamics & Delay", "31-Band GEQ", "Broadcast Protection"],
+            &[
+                "Clarity Kitchen",
+                "Bus Dynamics & Delay",
+                "31-Band GEQ",
+                "Broadcast Protection",
+                "Feedback AFS",
+            ],
         )),
     );
 
@@ -1448,7 +1464,7 @@ pub fn render_workspace_dsp(
         }
 
         // Sub-tab 3: Broadcast Protection Suite (Smart AGC, Clean Standby, Quality Gate, Alignment Oscillator)
-        _ => {
+        3 => {
             let gap = 8.0_f32;
             let col_w = ((total_w - gap * 2.0) / 3.0).max(195.0);
             ui.horizontal(|ui| {
@@ -1569,6 +1585,372 @@ pub fn render_workspace_dsp(
                         for (db, lbl) in [(-20.0, "-20 dBFS"), (-18.0, "-18 dBFS"), (-12.0, "-12 dBFS")] {
                             if console_tactile_button(ui, lbl, (state.test_tone_db - db).abs() < 0.2, ACCENT_TEAL, locked).clicked() {
                                 state.test_tone_db = db;
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+        }
+
+        // Sub-tab 4: HKM AFS PRO (24-Filter Fixed + Live Acoustic Feedback Suppressor)
+        _ => {
+            // Top Action Bar: Enable, Bypass, Ring-Out Wizard, Freeze, Lock Live->Fixed, Clear Live, Clear All
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if console_led_switch(ui, &mut state.afs.enabled, ACCENT_EMERALD, locked) {
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new("AFS PRO")
+                        .monospace()
+                        .size(10.0)
+                        .strong()
+                        .color(if state.afs.enabled { ACCENT_EMERALD } else { TEXT_MUTED }),
+                );
+                if console_tactile_button(ui, "BYPASS", state.afs.bypass, ACCENT_AMBER, locked).clicked() {
+                    state.afs.bypass = !state.afs.bypass;
+                    changed = true;
+                }
+                if console_tactile_button(
+                    ui,
+                    if state.afs.ring_out_mode { "● RING-OUT ACTIVE" } else { "RING-OUT WIZARD" },
+                    state.afs.ring_out_mode,
+                    ACCENT_CRIMSON,
+                    locked,
+                )
+                .clicked()
+                {
+                    if state.afs.ring_out_mode {
+                        state.afs.sync_fixed_from_telemetry(&telemetry.afs);
+                        state.afs.ring_out_mode = false;
+                    } else {
+                        state.afs.enabled = true;
+                        state.afs.bypass = false;
+                        state.afs.freeze_detect = false;
+                        state.afs.ring_out_mode = true;
+                    }
+                    changed = true;
+                }
+                if console_tactile_button(ui, "FREEZE", state.afs.freeze_detect, ACCENT_BLUE_BRIGHT, locked).clicked() {
+                    state.afs.freeze_detect = !state.afs.freeze_detect;
+                    changed = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if console_tactile_button(ui, "CLR ALL", false, ACCENT_CRIMSON, locked).clicked() {
+                        state.afs.fixed_filters.clear();
+                        state.afs.clear_all_seq = state.afs.clear_all_seq.wrapping_add(1);
+                        state.afs.ring_out_mode = false;
+                        changed = true;
+                    }
+                    if console_tactile_button(ui, "CLR LIVE", false, ACCENT_AMBER, locked).clicked() {
+                        state.afs.clear_live_seq = state.afs.clear_live_seq.wrapping_add(1);
+                        changed = true;
+                    }
+                    if console_tactile_button(ui, "LOCK LIVE > FIX", false, ACCENT_TEAL, locked).clicked() {
+                        state.afs.sync_fixed_from_telemetry(&telemetry.afs);
+                        state.afs.lock_live_to_fixed_seq = state.afs.lock_live_to_fixed_seq.wrapping_add(1);
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            // 1-Click AFS Scenario Presets Row
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("AFS PRESET:").monospace().size(8.5).color(ACCENT_TEAL));
+                for &(lbl, id, col) in &[
+                    ("PODIUM / SPEECH", "speech", ACCENT_TEAL),
+                    ("LIVE BAND PA", "live-band", ACCENT_BLUE_BRIGHT),
+                    ("WORSHIP / STAGE", "worship", ACCENT_EMERALD),
+                    ("ACOUSTIC / STUDIO", "acoustic", ACCENT_BLUE),
+                    ("MONITOR WEDGE", "wedge", ACCENT_AMBER),
+                    ("OFF", "off", TEXT_SECONDARY),
+                ] {
+                    if console_tactile_button(ui, lbl, false, col, locked).clicked() {
+                        state.afs.apply_preset(id);
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(5.0);
+
+            let plot_h = (total_h * 0.36).clamp(115.0, 178.0);
+            let bot_h = (total_h - plot_h - 56.0).max(175.0);
+
+            if let Some(clicked_hz) = console_afs_rta_graph(
+                ui,
+                plot_h,
+                &spectrum.frequencies,
+                &spectrum.post_db,
+                &telemetry.afs,
+                sample_rate,
+                sel.selected_afs_slot,
+                telemetry.feedback_risk.frequency_hz,
+                "AFS PRO — LIVE RTA & 24-NOTCH RESPONSE (CLICK SPECTRUM TO SELECT / DROP FIXED NOTCH)",
+            ) {
+                if let Some(hit) = telemetry.afs.filters.iter().find(|s| {
+                    s.kind != AfsFilterKind::Empty
+                        && s.cut_db < -0.05
+                        && ((s.freq_hz / clicked_hz.max(20.0)).ln().abs() < 0.12)
+                }) {
+                    sel.selected_afs_slot = hit.index;
+                    sel.afs_manual_hz = hit.freq_hz as f64;
+                } else if !locked {
+                    let cap = (state.afs.fixed_count as usize).clamp(1, 24);
+                    if state.afs.fixed_filters.len() < cap {
+                        state.afs.fixed_filters.push(AfsFilterSpec {
+                            freq_hz: clicked_hz.clamp(60.0, 16_000.0),
+                            cut_db: -6.0,
+                            q: state.afs.mode.default_q(),
+                            kind: AfsFilterKind::Fixed,
+                            locked: true,
+                            bypassed: false,
+                        });
+                        state.afs.enabled = true;
+                        state.afs.bypass = false;
+                        sel.selected_afs_slot = state.afs.fixed_filters.len() - 1;
+                        sel.afs_manual_hz = clicked_hz.clamp(60.0, 16_000.0) as f64;
+                        changed = true;
+                    }
+                }
+            }
+            ui.add_space(6.0);
+
+            let gap = 8.0_f32;
+            let left_w = ((total_w - gap) * 0.43).max(280.0);
+            let right_w = (total_w - gap - left_w).max(360.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+
+                // Left Deck: Precision Width Modes + Encoders + OLED GBF Telemetry
+                console_panel(ui, left_w, bot_h, Some(ACCENT_TEAL), |ui| {
+                    let iw = ui.available_width();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new("WIDTH:").monospace().size(8.5).color(TEXT_MUTED));
+                        for m in AfsFilterMode::ALL {
+                            if console_tactile_button(
+                                ui,
+                                m.short_label(),
+                                state.afs.mode == m,
+                                ACCENT_TEAL,
+                                locked,
+                            )
+                            .clicked()
+                            {
+                                state.afs.mode = m;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(5.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut fixed_f = state.afs.fixed_count as f64;
+                        if console_encoder(ui, "FIXED", &mut fixed_f, 0.0, 24.0, 12.0, "", ACCENT_TEAL, 31.0, locked) {
+                            state.afs.fixed_count = fixed_f.round().clamp(0.0, 24.0) as u8;
+                            changed = true;
+                        }
+                        if console_encoder(ui, "SENS", &mut state.afs.sensitivity_pct, 0.0, 100.0, 60.0, "%", ACCENT_BLUE_BRIGHT, 31.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "MAX CUT", &mut state.afs.max_depth_db, -24.0, -3.0, -18.0, "dB", ACCENT_AMBER, 31.0, locked) {
+                            changed = true;
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                if console_led_switch(ui, &mut state.afs.live_lift_enabled, ACCENT_EMERALD, locked) {
+                                    changed = true;
+                                }
+                                ui.label(RichText::new("LIFT").monospace().size(8.0).color(ACCENT_EMERALD));
+                            });
+                            if console_encoder(ui, "LIFT SEC", &mut state.afs.live_lift_sec, 5.0, 300.0, 60.0, "s", ACCENT_EMERALD, 28.0, locked) {
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(5.0);
+
+                    let mw = ((iw - 12.0) * 0.25).max(58.0);
+                    let ring_txt = telemetry
+                        .afs
+                        .last_caught_hz
+                        .map(|h| {
+                            if h >= 1000.0 {
+                                format!("{:.2}k", h / 1000.0)
+                            } else {
+                                format!("{:.0}Hz", h)
+                            }
+                        })
+                        .unwrap_or_else(|| "---".into());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        console_metric_well(
+                            ui,
+                            "FIXED",
+                            &format!("{}/{}", telemetry.afs.active_fixed, state.afs.fixed_count),
+                            "",
+                            ACCENT_TEAL,
+                            mw,
+                            34.0,
+                        );
+                        console_metric_well(
+                            ui,
+                            "LIVE",
+                            &format!("{}/{}", telemetry.afs.active_live, 24u8.saturating_sub(state.afs.fixed_count)),
+                            "",
+                            ACCENT_AMBER,
+                            mw,
+                            34.0,
+                        );
+                        console_metric_well(
+                            ui,
+                            "EST GBF",
+                            &format!("+{:.1}", telemetry.afs.estimated_gbf_db),
+                            "dB",
+                            ACCENT_EMERALD,
+                            mw,
+                            34.0,
+                        );
+                        console_metric_well(
+                            ui,
+                            "CAUGHT",
+                            &ring_txt,
+                            "",
+                            if telemetry.afs.last_caught_hz.is_some() { ACCENT_CRIMSON } else { TEXT_MUTED },
+                            mw,
+                            34.0,
+                        );
+                    });
+                });
+
+                // Right Deck: 4x6 OLED Matrix of all 24 AFS Filters + Selected Slot Micro-Editor
+                console_panel(ui, right_w, bot_h, Some(ACCENT_BLUE), |ui| {
+                    let iw = ui.available_width();
+                    let fixed_cap = (state.afs.fixed_count as usize).min(24);
+                    let cell_w = ((iw - 20.0) / 6.0).max(54.0);
+                    let cell_h = ((bot_h - 60.0) / 4.0).clamp(24.0, 36.0);
+
+                    if sel.selected_afs_slot >= 24 {
+                        sel.selected_afs_slot = 0;
+                    }
+
+                    for row in 0..4usize {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for col in 0..6usize {
+                                let idx = row * 6 + col;
+                                let live_slot: Option<&AfsLiveSlot> = telemetry.afs.filters.get(idx);
+                                let cfg_slot: Option<&AfsFilterSpec> = if idx < fixed_cap {
+                                    state.afs.fixed_filters.get(idx)
+                                } else {
+                                    None
+                                };
+                                let (kind, freq_hz, cut_db, bypassed) = if let Some(cs) = cfg_slot {
+                                    (AfsFilterKind::Fixed, cs.freq_hz, cs.cut_db, cs.bypassed)
+                                } else if let Some(ls) = live_slot {
+                                    (ls.kind, ls.freq_hz, ls.cut_db, ls.bypassed)
+                                } else {
+                                    (AfsFilterKind::Empty, 0.0, 0.0, false)
+                                };
+
+                                let prefix = if idx < fixed_cap { "F" } else { "L" };
+                                let is_active = kind != AfsFilterKind::Empty && cut_db < -0.05;
+                                let is_sel = sel.selected_afs_slot == idx;
+                                let accent = if is_sel {
+                                    ACCENT_BLUE_BRIGHT
+                                } else if is_active && !bypassed {
+                                    if kind == AfsFilterKind::Fixed { ACCENT_TEAL } else { ACCENT_AMBER }
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                let lbl = if is_active {
+                                    let ftxt = if freq_hz >= 1000.0 {
+                                        format!("{:.1}k", freq_hz / 1000.0)
+                                    } else {
+                                        format!("{:.0}", freq_hz)
+                                    };
+                                    format!("{prefix}{:02} {ftxt}\n{:.0}dB", idx + 1, cut_db)
+                                } else {
+                                    format!("{prefix}{:02}\n---", idx + 1)
+                                };
+                                if console_tactile_button_sized(
+                                    ui,
+                                    &lbl,
+                                    is_sel || (is_active && !bypassed),
+                                    accent,
+                                    false,
+                                    Vec2::new(cell_w, cell_h),
+                                )
+                                .clicked()
+                                {
+                                    sel.selected_afs_slot = idx;
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let si = sel.selected_afs_slot;
+                        if si < state.afs.fixed_filters.len() && si < fixed_cap {
+                            let spec = &mut state.afs.fixed_filters[si];
+                            ui.label(RichText::new(format!("F{:02}:", si + 1)).monospace().size(9.0).strong().color(ACCENT_TEAL));
+                            if ui.add_enabled(!locked, egui::DragValue::new(&mut spec.freq_hz).range(60.0..=16000.0).speed(5.0).suffix(" Hz")).changed() {
+                                changed = true;
+                            }
+                            if ui.add_enabled(!locked, egui::DragValue::new(&mut spec.cut_db).range(-24.0..=-0.5).speed(0.25).suffix(" dB").max_decimals(1)).changed() {
+                                changed = true;
+                            }
+                            if ui.add_enabled(!locked, egui::DragValue::new(&mut spec.q).range(4.0..=140.0).speed(0.5).prefix("Q").max_decimals(1)).changed() {
+                                changed = true;
+                            }
+                            if console_tactile_button(ui, "BYP", spec.bypassed, ACCENT_AMBER, locked).clicked() {
+                                spec.bypassed = !spec.bypassed;
+                                changed = true;
+                            }
+                            if console_tactile_button(ui, "DEL", false, ACCENT_CRIMSON, locked).clicked() {
+                                state.afs.fixed_filters.remove(si);
+                                changed = true;
+                            }
+                        } else if let Some(ls) = telemetry.afs.filters.get(si).filter(|s| s.kind == AfsFilterKind::Live && s.cut_db < -0.05) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "L{:02}: {:.0}Hz {:.1}dB Q{:.0} (Lift {:.0}s)",
+                                    si + 1, ls.freq_hz, ls.cut_db, ls.q, ls.lift_remaining_sec
+                                ))
+                                .monospace()
+                                .size(8.5)
+                                .color(ACCENT_AMBER),
+                            );
+                            if console_tactile_button(ui, "LOCK ALL > FIX", false, ACCENT_TEAL, locked).clicked() {
+                                state.afs.sync_fixed_from_telemetry(&telemetry.afs);
+                                state.afs.lock_live_to_fixed_seq = state.afs.lock_live_to_fixed_seq.wrapping_add(1);
+                                changed = true;
+                            }
+                        } else {
+                            ui.label(RichText::new("MANUAL NOTCH:").monospace().size(8.5).color(TEXT_MUTED));
+                            ui.add_enabled(!locked, egui::DragValue::new(&mut sel.afs_manual_hz).range(60.0..=16000.0).speed(5.0).suffix(" Hz"));
+                            let can_add = state.afs.fixed_filters.len() < fixed_cap.max(1);
+                            if console_tactile_button(ui, "+ ADD FIXED", false, ACCENT_TEAL, locked || !can_add).clicked() {
+                                state.afs.fixed_filters.push(AfsFilterSpec {
+                                    freq_hz: sel.afs_manual_hz as f32,
+                                    cut_db: -6.0,
+                                    q: state.afs.mode.default_q(),
+                                    kind: AfsFilterKind::Fixed,
+                                    locked: true,
+                                    bypassed: false,
+                                });
+                                state.afs.enabled = true;
+                                state.afs.bypass = false;
+                                sel.selected_afs_slot = state.afs.fixed_filters.len() - 1;
                                 changed = true;
                             }
                         }

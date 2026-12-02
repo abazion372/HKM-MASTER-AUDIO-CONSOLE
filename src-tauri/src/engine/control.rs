@@ -295,6 +295,9 @@ pub struct AdaptiveState {
     pub mud_cut_db: AtomicU32,
     pub notch_freq_hz: [AtomicU32; 4],
     pub notch_cut_db: [AtomicU32; 4],
+    pub afs_freq_hz: [AtomicU32; super::afs::AFS_MAX_FILTERS],
+    pub afs_cut_db: [AtomicU32; super::afs::AFS_MAX_FILTERS],
+    pub afs_q: [AtomicU32; super::afs::AFS_MAX_FILTERS],
     pub quality_attenuation_db: AtomicU32,
     /// Fail-open request (e.g. watchdog stalled) → gates released.
     pub fail_open: AtomicBool,
@@ -311,6 +314,9 @@ impl AdaptiveState {
             mud_cut_db: AtomicU32::new(0),
             notch_freq_hz: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(1000.0))),
             notch_cut_db: std::array::from_fn(|_| AtomicU32::new(0)),
+            afs_freq_hz: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(1000.0))),
+            afs_cut_db: std::array::from_fn(|_| AtomicU32::new(0)),
+            afs_q: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(28.8))),
             quality_attenuation_db: AtomicU32::new(0),
             fail_open: AtomicBool::new(false),
         }
@@ -327,11 +333,19 @@ impl AdaptiveState {
             mud_cut_db: f(&self.mud_cut_db),
             notch_freq_hz: [0.0; 4],
             notch_cut_db: [0.0; 4],
+            afs_freq_hz: [1000.0; super::afs::AFS_MAX_FILTERS],
+            afs_cut_db: [0.0; super::afs::AFS_MAX_FILTERS],
+            afs_q: [28.8; super::afs::AFS_MAX_FILTERS],
             quality_attenuation_db: f(&self.quality_attenuation_db),
         };
         for i in 0..4 {
             t.notch_freq_hz[i] = f(&self.notch_freq_hz[i]);
             t.notch_cut_db[i] = f(&self.notch_cut_db[i]);
+        }
+        for i in 0..super::afs::AFS_MAX_FILTERS {
+            t.afs_freq_hz[i] = f(&self.afs_freq_hz[i]);
+            t.afs_cut_db[i] = f(&self.afs_cut_db[i]);
+            t.afs_q[i] = f(&self.afs_q[i]);
         }
         if self.fail_open.load(Ordering::Relaxed) {
             t.gate_gain = 1.0;

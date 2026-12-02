@@ -490,6 +490,13 @@ impl HkmNativeConsoleApp {
             if self.last_telemetry_at.elapsed() >= Duration::from_millis(120) {
                 self.last_telemetry_at = Instant::now();
                 self.telemetry = self.engine.telemetry();
+                if self.state.afs.ring_out_mode
+                    || (self.state.afs.lock_live_to_fixed_seq > 0
+                        && !self.config_dirty
+                        && self.telemetry.afs.active_fixed > self.state.afs.fixed_filters.len())
+                {
+                    self.state.afs.sync_fixed_from_telemetry(&self.telemetry.afs);
+                }
                 if matches!(
                     self.tab,
                     ConsoleTab::Overview
@@ -960,6 +967,11 @@ impl eframe::App for HkmNativeConsoleApp {
                             self.sel.routing_subtab = 1;
                             ui.close_menu();
                         }
+                        if ui.button("Feedback Suppression (AFS Pro)").clicked() {
+                            self.tab = ConsoleTab::Dsp;
+                            self.sel.dsp_subtab = 4;
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui.button("Check for Updates...").clicked() {
                             self.updater.check_async();
@@ -1083,7 +1095,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             self.toggle_engine();
                         }
 
-                        // Global Talkback Dim & Alignment Tone Tallies
+                        // Global Talkback Dim, Alignment Tone & AFS Feedback Suppressor Tallies
                         if console_tactile_button(ui, "TB", self.state.talkback_active, ACCENT_AMBER, self.sel.locked).clicked() {
                             self.state.talkback_active = !self.state.talkback_active;
                             self.config_dirty = true;
@@ -1091,6 +1103,21 @@ impl eframe::App for HkmNativeConsoleApp {
                         if console_tactile_button(ui, "TONE", self.state.test_tone_enabled, ACCENT_AMBER, self.sel.locked).clicked() {
                             self.state.test_tone_enabled = !self.state.test_tone_enabled;
                             self.config_dirty = true;
+                        }
+                        let afs_tot = self.telemetry.afs.active_fixed + self.telemetry.afs.active_live;
+                        let (afs_lbl, afs_act, afs_col) = if let Some(rhz) = self.telemetry.feedback_risk.frequency_hz.filter(|_| self.telemetry.feedback_risk.detected && self.running) {
+                            let ft = if rhz >= 1000.0 { format!("{:.1}k", rhz / 1000.0) } else { format!("{:.0}", rhz) };
+                            (format!("RING {ft}"), true, ACCENT_CRIMSON)
+                        } else if self.state.afs.ring_out_mode {
+                            (format!("RING-OUT {afs_tot}"), true, ACCENT_CRIMSON)
+                        } else if self.state.afs.enabled && !self.state.afs.bypass {
+                            (format!("AFS {afs_tot}/24"), true, ACCENT_EMERALD)
+                        } else {
+                            ("AFS OFF".to_string(), false, TEXT_MUTED)
+                        };
+                        if console_tactile_button(ui, &afs_lbl, afs_act, afs_col, false).clicked() {
+                            self.tab = ConsoleTab::Dsp;
+                            self.sel.dsp_subtab = 4;
                         }
                         if self.state.channels.iter().any(|c| c.solo)
                             && console_tactile_button(ui, "PFL CLR", true, ACCENT_AMBER, self.sel.locked).clicked()
@@ -1366,6 +1393,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             &self.telemetry,
                             &self.spectrum,
                             self.running,
+                            self.sample_rate,
                         ),
                         ConsoleTab::OutputEq => render_workspace_output_eq(
                             ui,

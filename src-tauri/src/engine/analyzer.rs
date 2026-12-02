@@ -9,9 +9,10 @@
 //! output quality normalizer. Publishes the same `SignalTelemetry` JSON the
 //! webview always consumed.
 
+use super::afs::{AfsEngine, AfsTelemetry, AFS_MAX_FILTERS};
 use super::control::{ControlPlane, ANALYSIS_FRAMES};
 use super::dsp::{db_to_gain_f32, gain_to_db_f32, KWeightedLoudnessMeter, TruePeakMeter};
-use super::params::EngineConfig;
+use super::params::{AfsFilterKind, EngineConfig};
 use rustfft::num_complex::Complex;
 use serde::Serialize;
 use std::f32::consts::PI;
@@ -101,6 +102,8 @@ pub struct SignalTelemetry {
     pub noise_floor_db: f32,
     pub channel_levels: Vec<ChannelLevel>,
     pub feedback_risk: FeedbackRisk,
+    #[serde(default)]
+    pub afs: AfsTelemetry,
     pub hum_risk: HumRisk,
     pub mud_risk: MudRisk,
     pub clipping_events: u64,
@@ -127,6 +130,8 @@ pub struct Analyzer {
     clipping_count: u64,
     noise_floor_db: f32,
     notch_meta: [(f32, f32, f32); 4], // (freq, cut_db, hold_sec)
+    afs: AfsEngine,
+    last_tick_at: Option<std::time::Instant>,
     channel_noise_floor: Vec<f32>,
     last_telemetry: Mutex<SignalTelemetry>,
     last_spectrum: Mutex<(Vec<f32>, Vec<f32>)>, // (preDb, postDb)
@@ -163,6 +168,8 @@ impl Analyzer {
             clipping_count: 0,
             noise_floor_db: -96.0,
             notch_meta: [(0.0, 0.0, 0.0); 4],
+            afs: AfsEngine::new(),
+            last_tick_at: None,
             channel_noise_floor: Vec::new(),
             last_telemetry: Mutex::new(Self::idle_telemetry(fs)),
             last_spectrum: Mutex::new((vec![-96.0; BIN_COUNT], vec![-96.0; BIN_COUNT])),
@@ -218,6 +225,7 @@ impl Analyzer {
             noise_floor_db: -96.0,
             channel_levels: Vec::new(),
             feedback_risk: FeedbackRisk::default(),
+            afs: AfsTelemetry::default(),
             hum_risk: HumRisk {
                 detected: false,
                 fundamental_hz: None,
@@ -250,7 +258,7 @@ impl Analyzer {
             .clone()
     }
 
-    /// One analyzer tick. Safely handles ANY input slice length (0..∞) without panicking!
+    /// One analyzer tick measuring wall-clock delta automatically.
     pub fn tick(
         &mut self,
         plane: &ControlPlane,
@@ -259,6 +267,27 @@ impl Analyzer {
         pre: &[f32],
         post: &[f32],
         active_input_label: Option<&str>,
+    ) {
+        let now = std::time::Instant::now();
+        let delta_sec = self
+            .last_tick_at
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.02, 0.50))
+            .unwrap_or(0.20);
+        self.last_tick_at = Some(now);
+        self.tick_with_dt(plane, cfg, fs, pre, post, active_input_label, delta_sec);
+    }
+
+    /// Deterministic analyzer tick with explicit `delta_sec` step. Safely handles ANY input slice length.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_dt(
+        &mut self,
+        plane: &ControlPlane,
+        cfg: &EngineConfig,
+        fs: u32,
+        pre: &[f32],
+        post: &[f32],
+        active_input_label: Option<&str>,
+        delta_sec: f32,
     ) {
         let sr = fs.max(8000);
         if sr != self.last_fs {
@@ -277,7 +306,7 @@ impl Analyzer {
                 .unwrap_or_else(|e| e.into_inner()) = Self::idle_telemetry(sr);
             return;
         }
-        let delta_sec = 0.2f32;
+        let delta_sec = delta_sec.clamp(0.005, 1.0);
         let bin_hz = sr as f32 / FFT_SIZE as f32;
 
         // FIXED: safe right-aligned copy with zero-padding when pre.len()/post.len() < FFT_SIZE
@@ -578,6 +607,31 @@ impl Analyzer {
             }
         }
 
+        // 7B. HKM AFS PRO — 24-Filter Fixed + Live Acoustic Feedback Suppressor
+        let mut afs_cfg = dsp.afs.clone();
+        if bypassed {
+            afs_cfg.bypass = true;
+        }
+        let (afs_tel, afs_freqs, afs_cuts, afs_qs) =
+            self.afs.process_spectrum(&self.post_spec, sr, delta_sec, &afs_cfg);
+        for i in 0..AFS_MAX_FILTERS {
+            set_f(&adaptive.afs_freq_hz[i], afs_freqs[i]);
+            set_f(&adaptive.afs_cut_db[i], afs_cuts[i]);
+            set_f(&adaptive.afs_q[i], afs_qs[i]);
+        }
+        for s in afs_tel
+            .filters
+            .iter()
+            .filter(|s| s.cut_db < -0.05 && !s.bypassed)
+            .take(6)
+        {
+            let tag = match s.kind {
+                AfsFilterKind::Fixed => "FIX",
+                _ => "LIVE",
+            };
+            active_filters.push(format!("AFS {tag} {:.0} Hz ({:.0} dB)", s.freq_hz, s.cut_db));
+        }
+
         // quality score
         let mut quality = 100.0f32;
         let mut quality_reason: Option<String> = None;
@@ -708,6 +762,7 @@ impl Analyzer {
                     0.0
                 },
             },
+            afs: afs_tel,
             hum_risk: HumRisk {
                 detected: hum_detected,
                 fundamental_hz: if hum50 {

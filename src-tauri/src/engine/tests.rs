@@ -2333,8 +2333,8 @@ fn multi_output_sink_resampler_locks_clock_drift_and_48k_to_44k1_without_drops()
     let mut rs = super::io::SinkResampler::new();
     let mut phase = 0.0_f64;
 
-    // Pre-fill 8 ms (384 frames @ 48 kHz) matching ultra-low-latency live target
-    for _ in 0..384 {
+    // Pre-fill 20 ms (960 frames @ 48 kHz) matching jitter-resilient multi-output target
+    for _ in 0..960 {
         let v = 0.4 * (2.0 * PI * 440.0 * phase / 48_000.0).sin() as f32;
         phase += 1.0;
         let _ = prod.push((v, v));
@@ -2363,7 +2363,7 @@ fn multi_output_sink_resampler_locks_clock_drift_and_48k_to_44k1_without_drops()
     }
     let final_fill = cons.slots();
     assert!(
-        (160..=760).contains(&final_fill),
+        (480..=1440).contains(&final_fill),
         "24/7 PLL ring fill drifted out of bounds: {final_fill} frames"
     );
     assert!(
@@ -3699,3 +3699,197 @@ fn audit_presets_superbass_and_mode_switches_zero_clicks_or_clips() {
         "Glitch/scratch step detected during live mode/SuperBass switches (max_step={max_step:.4})"
     );
 }
+
+#[test]
+fn audit_afs_feedback_suppression_detects_notches_and_ignores_music() {
+    use super::analyzer::Analyzer;
+    use super::master::MasterChain;
+    use super::params::{AfsConfig, AfsFilterKind, AfsFilterMode, EngineConfig};
+    use std::f64::consts::PI;
+
+    let sr = 48_000u32;
+    super::dsp::set_nominal_fs(sr as f32);
+
+    // 1) Harmonic musical chord (440 + 880 + 1320 + 1760 Hz) must NOT be falsely notched in MusicMed
+    let plane = super::control::ControlPlane::new();
+    let mut cfg = EngineConfig::default();
+    cfg.dsp.afs = AfsConfig {
+        enabled: true,
+        mode: AfsFilterMode::MusicMed,
+        fixed_count: 12,
+        sensitivity_pct: 60.0,
+        max_depth_db: -18.0,
+        live_lift_enabled: true,
+        live_lift_sec: 10.0,
+        ..AfsConfig::default()
+    };
+    plane.store_config(cfg.clone());
+
+    let mut analyzer = Analyzer::new(sr);
+    let n_fft = 4096usize;
+    let chord: Vec<f32> = (0..n_fft)
+        .map(|i| {
+            let t = i as f64 / sr as f64;
+            (0.18 * (2.0 * PI * 440.0 * t).sin()
+                + 0.16 * (2.0 * PI * 880.0 * t).sin()
+                + 0.12 * (2.0 * PI * 1320.0 * t).sin()
+                + 0.09 * (2.0 * PI * 1760.0 * t).sin()) as f32
+        })
+        .collect();
+    for _ in 0..8 {
+        analyzer.tick_with_dt(&plane, &cfg, sr, &chord, &chord, None, 0.2);
+    }
+    let tel_music = analyzer.telemetry();
+    assert_eq!(
+        tel_music.afs.active_live + tel_music.afs.active_fixed,
+        0,
+        "Harmonic chord falsely triggered AFS filters: {:?}",
+        tel_music.afs.active_live
+    );
+
+    // 2) Pure 2450 Hz feedback howl must be caught sub-bin & deeply attenuated through MasterChain
+    let mut master = MasterChain::new();
+    master.apply(&cfg.dsp);
+    let mut phase = 0usize;
+    let mut initial_rms = 0.0_f64;
+    let mut final_rms = 0.0_f64;
+
+    for iter in 0..24 {
+        let mut block = Vec::with_capacity(n_fft);
+        for _ in 0..n_fft {
+            let t = phase as f64 / sr as f64;
+            phase += 1;
+            let tone = (0.28 * (2.0 * PI * 2450.0 * t).sin()) as f32;
+            block.push((tone, tone));
+        }
+        let targets = plane.adaptive.snapshot();
+        let mut out_block = vec![(0.0_f32, 0.0_f32); n_fft];
+        for off in (0..n_fft).step_by(128) {
+            master.process(
+                &block[off..off + 128],
+                &mut out_block[off..off + 128],
+                128.0 / sr as f32,
+                &targets,
+                false,
+            );
+        }
+        let rms = (out_block
+            .iter()
+            .map(|&(l, _)| (l as f64) * (l as f64))
+            .sum::<f64>()
+            / n_fft as f64)
+            .sqrt();
+        if iter == 0 {
+            initial_rms = rms;
+        }
+        final_rms = rms;
+
+        let post_mono: Vec<f32> = out_block.iter().map(|&(l, r)| 0.5 * (l + r)).collect();
+        analyzer.tick_with_dt(&plane, &cfg, sr, &post_mono, &post_mono, None, 0.2);
+    }
+
+    let tel_howl = analyzer.telemetry();
+    assert!(
+        tel_howl.afs.active_live >= 1,
+        "Expected >=1 Live AFS notch on 2450 Hz howl, got 0"
+    );
+    let slot = tel_howl
+        .afs
+        .filters
+        .iter()
+        .find(|s| s.kind == AfsFilterKind::Live && s.cut_db < -0.5)
+        .expect("Missing active Live AFS slot");
+    assert!(
+        (slot.freq_hz - 2450.0).abs() <= 6.0,
+        "Parabolic AFS notch missed 2450 Hz target: got {} Hz",
+        slot.freq_hz
+    );
+    let atten_db = 20.0 * (final_rms / initial_rms.max(1e-9)).log10();
+    assert!(
+        atten_db <= -10.0,
+        "Expected >=10 dB feedback attenuation through MasterChain, got {atten_db:.2} dB"
+    );
+
+    // 3) Live Filter Lift must release the temporary notch after quiet period
+    let quiet = vec![0.0_f32; n_fft];
+    for _ in 0..80 {
+        analyzer.tick_with_dt(&plane, &cfg, sr, &quiet, &quiet, None, 0.25);
+    }
+    let tel_lifted = analyzer.telemetry();
+    assert_eq!(
+        tel_lifted.afs.active_live, 0,
+        "Expected Live Filter Lift to release temporary notch after quiet room"
+    );
+
+    // 4) Ring-Out mode must lock filters into Fixed slots, and bypass must zero all cuts
+    cfg.dsp.afs.ring_out_mode = true;
+    plane.store_config(cfg.clone());
+    let howl_raw: Vec<f32> = (0..n_fft)
+        .map(|i| (0.25 * (2.0 * PI * 3180.0 * (i as f64) / sr as f64).sin()) as f32)
+        .collect();
+    for _ in 0..8 {
+        analyzer.tick_with_dt(&plane, &cfg, sr, &howl_raw, &howl_raw, None, 0.2);
+    }
+    let tel_ring = analyzer.telemetry();
+    assert!(
+        tel_ring.afs.active_fixed >= 1,
+        "Expected Ring-Out mode to capture into Fixed bank"
+    );
+    cfg.dsp.afs.bypass = true;
+    analyzer.tick_with_dt(&plane, &cfg, sr, &howl_raw, &howl_raw, None, 0.2);
+    let snap_byp = plane.adaptive.snapshot();
+    assert!(
+        snap_byp.afs_cut_db.iter().all(|&c| c.abs() < 1e-6),
+        "Bypassed AFS must output 0.0 dB cuts"
+    );
+}
+
+#[test]
+fn audit_delay_growth_and_live_sweeps_have_zero_step_glitches() {
+    use super::dsp::DelayLine;
+    use std::f64::consts::PI;
+
+    let sr = 48_000.0_f32;
+    super::dsp::set_nominal_fs(sr);
+
+    // Test lazy DelayLine starting from 16-sample stub (used in OutputRail)
+    let mut delay = DelayLine::new(sr, 2.0);
+    let blk = 128usize;
+    let schedule_ms: [f32; 8] = [0.0, 2.5, 35.0, 120.0, 400.0, 1000.0, 1800.0, 0.0];
+
+    let mut prev_l = 0.0_f32;
+    let mut prev_r = 0.0_f32;
+    let mut max_step = 0.0_f32;
+    let mut phase = 0usize;
+
+    for (seg, &ms) in schedule_ms.iter().enumerate() {
+        delay.set_delay_sec(ms / 1000.0, 0.04);
+        // Run 40 blocks per target step so crossfade & freshly grown edge transitions get exercised
+        for b in 0..40usize {
+            let mut block = Vec::with_capacity(blk);
+            for _ in 0..blk {
+                let s = 0.5 * (2.0 * PI * 440.0 * (phase as f64) / sr as f64).sin() as f32;
+                phase += 1;
+                block.push((s, s));
+            }
+            delay.process_block(&mut block);
+            for (i, &(l, r)) in block.iter().enumerate() {
+                assert!(
+                    l.is_finite() && r.is_finite() && l.abs() <= 0.55 && r.abs() <= 0.55,
+                    "Out-of-bounds/NaN sample at seg={seg} b={b} i={i}: ({l}, {r})"
+                );
+                if !(seg == 0 && b == 0 && i == 0) {
+                    max_step = max_step.max((l - prev_l).abs()).max((r - prev_r).abs());
+                }
+                prev_l = l;
+                prev_r = r;
+            }
+        }
+    }
+
+    assert!(
+        max_step < 0.08,
+        "Step discontinuity / pop detected during live delay growth/sweep: max_step={max_step:.4}"
+    );
+}
+

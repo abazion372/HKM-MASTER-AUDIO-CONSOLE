@@ -10,7 +10,9 @@
 //! - Mini-TFT channel scribble strips (`console_strip_oled`)
 //! - Interactive Parametric EQ, Dynamics Transfer Curve, Crossover Mag/Phase & Spectrum Bridge.
 
+use crate::engine::afs::AfsTelemetry;
 use crate::engine::dsp::{eval_biquad_complex, BiquadKind};
+use crate::engine::params::AfsFilterKind;
 use crate::state::{ConsoleTab, EqBandModel};
 use crate::theme::*;
 use egui::{
@@ -2026,6 +2028,245 @@ pub fn console_xover_mag_phase_graph(
         }
     }
     p.text(Pos2::new(rect.right() - 10.0, rect.top() + 11.0), Align2::RIGHT_CENTER, "MAG | PHASE", FontId::monospace(8.0), phase_color);
+}
+
+/// Interactive 24-Filter Fixed + Live Acoustic Feedback Suppressor RTA & Notch Graph.
+/// Returns `Some(clicked_hz)` when the operator clicks inside the plot area.
+#[allow(clippy::too_many_arguments)]
+pub fn console_afs_rta_graph(
+    ui: &mut Ui,
+    height: f32,
+    rta_freqs: &[f32],
+    rta_post_db: &[f32],
+    afs_tel: &AfsTelemetry,
+    sample_rate: u32,
+    selected_slot: usize,
+    ring_hz: Option<f32>,
+    title: &str,
+) -> Option<f32> {
+    let w = ui.available_width().max(320.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height.max(115.0)), Sense::click());
+    let p = ui.painter();
+
+    p.rect_filled(rect, CornerRadius::same(4), BG_OLED_WELL);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, BORDER_HAIRLINE),
+        egui::StrokeKind::Inside,
+    );
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 34.0, rect.top() + 20.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 20.0),
+    );
+    let f_min = 20.0_f64.ln();
+    let f_max = 20_000.0_f64.ln();
+    let hz_to_x = |hz: f64| -> f32 {
+        let t = ((hz.clamp(20.0, 20_000.0).ln() - f_min) / (f_max - f_min)).clamp(0.0, 1.0);
+        plot.left() + (t as f32) * plot.width()
+    };
+    let rta_y = |db: f32| -> f32 {
+        let norm = ((db.clamp(-90.0, 0.0) + 90.0) / 90.0).clamp(0.0, 1.0);
+        plot.bottom() - norm * plot.height()
+    };
+    let notch_top = plot.top() + 4.0;
+    let notch_bot = plot.top() + plot.height() * 0.68;
+    let notch_y = |db: f32| -> f32 {
+        let t = ((-db).clamp(0.0, 24.0) / 24.0).clamp(0.0, 1.0);
+        notch_top + t * (notch_bot - notch_top)
+    };
+
+    for hz in [30.0, 60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0] {
+        let x = hz_to_x(hz);
+        p.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.0_f32, GRID_LINE),
+        );
+        let lbl = if hz >= 1000.0 {
+            format!("{}k", (hz / 1000.0) as u32)
+        } else {
+            format!("{}", hz as u32)
+        };
+        p.text(
+            Pos2::new(x, rect.bottom() - 9.0),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::monospace(8.0),
+            TEXT_MUTED,
+        );
+    }
+    for db in [0.0_f32, -12.0, -24.0, -48.0, -72.0] {
+        let y = rta_y(db);
+        p.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0_f32, GRID_LINE),
+        );
+        p.text(
+            Pos2::new(rect.left() + 17.0, y),
+            Align2::CENTER_CENTER,
+            format!("{:.0}", db),
+            FontId::monospace(7.5),
+            TEXT_MUTED,
+        );
+    }
+    p.line_segment(
+        [Pos2::new(plot.left(), notch_top), Pos2::new(plot.right(), notch_top)],
+        Stroke::new(1.0_f32, BORDER_SPECULAR),
+    );
+
+    // Live Post Spectrum RTA curve (-90..0 dB)
+    if rta_freqs.len() == rta_post_db.len() && rta_freqs.len() > 8 {
+        let mut rta_pts: Vec<Pos2> = Vec::with_capacity(140);
+        let step = 140usize;
+        for i in 0..step {
+            let t = i as f64 / (step - 1) as f64;
+            let f = (f_min + t * (f_max - f_min)).exp() as f32;
+            let idx = rta_freqs
+                .partition_point(|&rf| rf < f)
+                .min(rta_post_db.len() - 1);
+            let db = rta_post_db[idx];
+            rta_pts.push(Pos2::new(hz_to_x(f as f64), rta_y(db)));
+        }
+        paint_curve_area_fill(
+            p,
+            &rta_pts,
+            plot.bottom(),
+            Color32::from_rgba_unmultiplied(ACCENT_TEAL.r(), ACCENT_TEAL.g(), ACCENT_TEAL.b(), 30),
+        );
+        p.add(Shape::line(
+            rta_pts,
+            Stroke::new(
+                1.3_f32,
+                Color32::from_rgba_unmultiplied(ACCENT_TEAL.r(), ACCENT_TEAL.g(), ACCENT_TEAL.b(), 150),
+            ),
+        ));
+    }
+
+    // Combined 24-Notch Transfer Response
+    let sr = sample_rate.max(8000) as f64;
+    let active_notches: Vec<&crate::engine::afs::AfsLiveSlot> = afs_tel
+        .filters
+        .iter()
+        .filter(|s| s.kind != AfsFilterKind::Empty && s.cut_db < -0.05 && !s.bypassed)
+        .collect();
+
+    let n_pts = 160usize;
+    let mut curve_pts = Vec::with_capacity(n_pts);
+    for i in 0..n_pts {
+        let t = i as f64 / (n_pts - 1) as f64;
+        let f = (f_min + t * (f_max - f_min)).exp();
+        let mut total_db = 0.0_f64;
+        if afs_tel.enabled && !afs_tel.bypassed {
+            for s in &active_notches {
+                let (re, im) = eval_biquad_complex(
+                    BiquadKind::Peaking,
+                    f,
+                    sr,
+                    (s.freq_hz as f64).clamp(20.0, sr * 0.48),
+                    (s.q as f64).clamp(2.0, 140.0),
+                    (s.cut_db as f64).clamp(-24.0, 0.0),
+                );
+                let mag = (re * re + im * im).sqrt();
+                total_db += 20.0 * mag.max(1e-6).log10();
+            }
+        }
+        curve_pts.push(Pos2::new(hz_to_x(f), notch_y(total_db as f32)));
+    }
+    p.add(Shape::line(curve_pts, Stroke::new(2.1_f32, ACCENT_BLUE_BRIGHT)));
+
+    // Individual Notch Pins + Pills
+    for s in &afs_tel.filters {
+        if s.kind == AfsFilterKind::Empty || s.cut_db >= -0.05 {
+            continue;
+        }
+        let x = hz_to_x(s.freq_hz as f64);
+        let y = notch_y(s.cut_db);
+        let is_sel = s.index == selected_slot;
+        let base_col = if s.bypassed {
+            TEXT_MUTED
+        } else if s.kind == AfsFilterKind::Fixed {
+            if is_sel { ACCENT_BLUE_BRIGHT } else { ACCENT_TEAL }
+        } else if is_sel {
+            ACCENT_YELLOW
+        } else {
+            ACCENT_AMBER
+        };
+        p.line_segment(
+            [Pos2::new(x, notch_top), Pos2::new(x, y)],
+            Stroke::new(if is_sel { 2.0_f32 } else { 1.2_f32 }, base_col),
+        );
+        p.circle_filled(Pos2::new(x, y), if is_sel { 4.2 } else { 3.0 }, base_col);
+        if is_sel || active_notches.len() <= 12 {
+            let tag = match s.kind {
+                AfsFilterKind::Fixed => format!("F{}", s.index + 1),
+                AfsFilterKind::Live => format!("L{}", s.index + 1),
+                AfsFilterKind::Empty => String::new(),
+            };
+            p.text(
+                Pos2::new(x, (y + 9.0).min(plot.bottom() - 8.0)),
+                Align2::CENTER_CENTER,
+                tag,
+                FontId::monospace(7.0),
+                base_col,
+            );
+        }
+    }
+
+    // Active detected feedback howl marker
+    if let Some(rhz) = ring_hz {
+        if rhz >= 60.0 {
+            let rx = hz_to_x(rhz as f64);
+            p.line_segment(
+                [Pos2::new(rx, plot.top()), Pos2::new(rx, plot.bottom())],
+                Stroke::new(1.5_f32, ACCENT_CRIMSON),
+            );
+            let lbl = if rhz >= 1000.0 {
+                format!("RING {:.2}k", rhz / 1000.0)
+            } else {
+                format!("RING {:.0}", rhz)
+            };
+            p.text(
+                Pos2::new((rx + 4.0).min(plot.right() - 52.0), plot.top() + 10.0),
+                Align2::LEFT_CENTER,
+                lbl,
+                FontId::monospace(8.0),
+                ACCENT_CRIMSON,
+            );
+        }
+    }
+
+    p.text(
+        Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::monospace(9.0),
+        ACCENT_BLUE_BRIGHT,
+    );
+    p.text(
+        Pos2::new(rect.right() - 10.0, rect.top() + 10.0),
+        Align2::RIGHT_CENTER,
+        &afs_tel.status_label,
+        FontId::monospace(8.0),
+        if afs_tel.ring_out_active {
+            ACCENT_AMBER
+        } else if afs_tel.enabled && !afs_tel.bypassed {
+            ACCENT_EMERALD
+        } else {
+            TEXT_MUTED
+        },
+    );
+
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if plot.contains(pos) {
+                let norm_x = ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0) as f64;
+                let clicked_hz = (f_min + norm_x * (f_max - f_min)).exp() as f32;
+                return Some(clicked_hz);
+            }
+        }
+    }
+    None
 }
 
 /// Room Calibration Response Graph (Measured = Amber, Target = Steel Gray, TuneEQ Predicted = Emerald).

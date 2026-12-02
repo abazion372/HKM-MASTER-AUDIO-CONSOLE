@@ -1849,6 +1849,7 @@ impl Default for WidthMatrix {
 pub struct DelayLine {
     buffer: Vec<(f32, f32)>,
     write: usize,
+    valid_samples: usize,
     max_sec: f32,
     fs: f32,
     cur_delay_sec: f64,
@@ -1862,11 +1863,11 @@ impl DelayLine {
     pub fn new(fs: f32, max_sec: f32) -> Self {
         let sr = fs.max(8000.0);
         // Zero-RAM idle footprint: keep a 16-sample stub (128 B) while delay == 0 ms,
-        // allocating the full ring buffer lazily the first time a non-zero delay is set.
-        // Saves ~24.6 MB @ 48 kHz (~98 MB @ 192 kHz) across 32 pre-allocated output rails!
+        // allocating the full ring buffer once when a non-zero delay is engaged.
         DelayLine {
             buffer: vec![(0.0, 0.0); 16],
             write: 0,
+            valid_samples: 0,
             max_sec: max_sec.max(0.001),
             fs: sr,
             cur_delay_sec: 0.0,
@@ -1877,8 +1878,28 @@ impl DelayLine {
         }
     }
 
-    /// Grow the delay ring cleanly while preserving all warm audio history right
-    /// behind `self.write` so first-time delay engagement NEVER causes a silence gap!
+    /// Preallocate the full max-delay ring up front (used on MasterChain so delay adjustments
+    /// NEVER allocate on the real-time audio thread).
+    pub fn new_preallocated(fs: f32, max_sec: f32) -> Self {
+        let sr = fs.max(8000.0);
+        let max_s = max_sec.max(0.001);
+        let cap = (max_s * sr).ceil() as usize + 8;
+        DelayLine {
+            buffer: vec![(0.0, 0.0); cap],
+            write: 0,
+            valid_samples: 0,
+            max_sec: max_s,
+            fs: sr,
+            cur_delay_sec: 0.0,
+            next_delay_sec: 0.0,
+            target_delay_sec: 0.0,
+            xfade_pos: 0,
+            xfade_len: 0,
+        }
+    }
+
+    /// Grow the delay ring cleanly while preserving all valid audio history right
+    /// behind `self.write` so delay growth NEVER causes a silence gap or step click!
     fn grow_ring_preserving_history(&mut self, new_len: usize) {
         let old_len = self.buffer.len();
         if new_len <= old_len {
@@ -1886,7 +1907,7 @@ impl DelayLine {
         }
         let mut next = vec![(0.0_f32, 0.0_f32); new_len];
         // Copy the `old_len` most recent samples in chronological order into `next[0..old_len]`
-        // and place `self.write = old_len % new_len` so delay = 0..old_len reads seamlessly!
+        // and place `self.write = old_len % new_len` so delay = 0..valid_samples reads seamlessly!
         let mut src = self.write;
         for slot in next.iter_mut().take(old_len) {
             *slot = self.buffer[src];
@@ -1897,6 +1918,7 @@ impl DelayLine {
         }
         self.buffer = next;
         self.write = old_len % new_len;
+        self.valid_samples = self.valid_samples.min(old_len.saturating_sub(1));
     }
 
     pub fn set_delay_sec(&mut self, sec: f32, _tau: f32) {
@@ -1911,12 +1933,8 @@ impl DelayLine {
             let full_max = (self.max_sec as f64 * live_fs as f64).ceil() as usize + 8;
             let req = (s * live_fs as f64).ceil() as usize + 8;
             if self.buffer.len() < req {
-                // Grow in bounded headroom steps (min 0.25 s, 1.5x current target, capped at full_max)
-                // so small live delay tweaks allocate < 100 KB (< 25 µs) with zero audio glitch!
-                let stepped = (((s.max(0.25) * 1.5).min(self.max_sec as f64)) * live_fs as f64)
-                    .ceil() as usize
-                    + 8;
-                let grow_to = stepped.max(req).min(full_max);
+                // Single-shot growth to full capacity so dragging 0..2000 ms never reallocates repeatedly.
+                let grow_to = full_max.max(req);
                 self.grow_ring_preserving_history(grow_to);
             }
         }
@@ -1942,11 +1960,15 @@ impl DelayLine {
             return;
         }
         let n = self.buffer.len();
+        let max_valid = n.saturating_sub(1);
         for &(l, r) in block {
             self.buffer[self.write] = (sanitize_f32(l), sanitize_f32(r));
             self.write += 1;
             if self.write >= n {
                 self.write = 0;
+            }
+            if self.valid_samples < max_valid {
+                self.valid_samples += 1;
             }
         }
         self.snap_to_target();
@@ -1959,6 +1981,10 @@ impl DelayLine {
         if d < 1e-6 {
             return self.buffer[self.write];
         }
+        let valid = self.valid_samples as f64;
+        if d >= valid {
+            return (0.0, 0.0);
+        }
         let read_pos = self.write as f64 - d;
         let idx = read_pos.floor();
         let frac = (read_pos - idx) as f32;
@@ -1966,7 +1992,15 @@ impl DelayLine {
         let i1 = if i0 + 1 >= n { 0 } else { i0 + 1 };
         let s0 = self.buffer[i0];
         let s1 = self.buffer[i1];
-        (s0.0 + (s1.0 - s0.0) * frac, s0.1 + (s1.1 - s0.1) * frac)
+        let mut out_l = s0.0 + (s1.0 - s0.0) * frac;
+        let mut out_r = s0.1 + (s1.1 - s0.1) * frac;
+        let rem = valid - d;
+        if rem < 256.0 {
+            let env = (0.5 * (1.0 - (PI64 * (rem / 256.0)).cos())) as f32;
+            out_l *= env;
+            out_r *= env;
+        }
+        (out_l, out_r)
     }
 
     #[inline]
@@ -1974,35 +2008,37 @@ impl DelayLine {
         if block.is_empty() {
             return;
         }
-        let live_fs = nominal_fs();
+        let live_fs = nominal_fs().max(8000.0);
         if (self.fs - live_fs).abs() > 0.5 {
             self.fs = live_fs;
             if self.buffer.len() > 16 || self.target_delay_sec > 1e-6 || self.cur_delay_sec > 1e-6 {
                 let needed = (self.max_sec * live_fs).ceil() as usize + 8;
                 if needed > self.buffer.len() {
-                    self.buffer.resize(needed, (0.0, 0.0));
-                    self.buffer.fill((0.0, 0.0));
-                    self.write = 0;
+                    self.grow_ring_preserving_history(needed);
                 }
             }
         }
 
         let fs64 = self.fs as f64;
-        // Start a clean 30 ms cosine crossfade if delay target moved (ZERO pitch-zip!)
+        // Start a smooth 40 ms cosine crossfade if delay target moved (ZERO pitch-zip or step!)
         if self.xfade_len == 0 && (self.target_delay_sec - self.cur_delay_sec).abs() * fs64 > 0.25 {
             self.next_delay_sec = self.target_delay_sec;
             self.xfade_pos = 0;
-            self.xfade_len = ((0.030 * fs64).round() as usize).clamp(128, 4096);
+            self.xfade_len = ((0.040 * fs64).round() as usize).clamp(128, 4096);
         }
 
         // Exact 0-sample bit-transparent passthrough when settled at 0 ms!
         let n = self.buffer.len();
+        let max_valid = n.saturating_sub(1);
         if self.xfade_len == 0 && self.cur_delay_sec < 1e-6 {
             for &(l, r) in block.iter() {
-                self.buffer[self.write] = (l, r);
+                self.buffer[self.write] = (sanitize_f32(l), sanitize_f32(r));
                 self.write += 1;
                 if self.write >= n {
                     self.write = 0;
+                }
+                if self.valid_samples < max_valid {
+                    self.valid_samples += 1;
                 }
             }
             return;
@@ -2010,7 +2046,10 @@ impl DelayLine {
 
         let max_d = (n.saturating_sub(2)) as f64;
         for (l, r) in block.iter_mut() {
-            self.buffer[self.write] = (*l, *r);
+            self.buffer[self.write] = (sanitize_f32(*l), sanitize_f32(*r));
+            if self.valid_samples < max_valid {
+                self.valid_samples += 1;
+            }
             if self.xfade_len > 0 {
                 let tap_a = self.read_tap(self.cur_delay_sec * fs64, max_d);
                 let tap_b = self.read_tap(self.next_delay_sec * fs64, max_d);
@@ -2024,7 +2063,7 @@ impl DelayLine {
                     self.xfade_pos = 0;
                     if (self.target_delay_sec - self.cur_delay_sec).abs() * fs64 > 0.25 {
                         self.next_delay_sec = self.target_delay_sec;
-                        self.xfade_len = ((0.030 * fs64).round() as usize).clamp(128, 4096);
+                        self.xfade_len = ((0.040 * fs64).round() as usize).clamp(128, 4096);
                     } else {
                         self.xfade_len = 0;
                     }
@@ -2044,6 +2083,7 @@ impl DelayLine {
     pub fn reset(&mut self) {
         self.buffer.fill((0.0, 0.0));
         self.write = 0;
+        self.valid_samples = 0;
         self.snap_to_target();
     }
 

@@ -12,6 +12,7 @@
 //!          so we NEVER double- or triple-limit!)
 //!       ─▶ Smooth 10 ms True Wire Bypass crossfade ─▶ [post meters]
 
+use super::afs::AFS_MAX_FILTERS;
 use super::clarity::ClarityKitchen;
 use super::dsp::*;
 use super::params::{DspConfig, EqFilterType};
@@ -37,6 +38,9 @@ pub struct AdaptiveTargets {
     pub mud_cut_db: f32,
     pub notch_freq_hz: [f32; 4],
     pub notch_cut_db: [f32; 4],
+    pub afs_freq_hz: [f32; AFS_MAX_FILTERS],
+    pub afs_cut_db: [f32; AFS_MAX_FILTERS],
+    pub afs_q: [f32; AFS_MAX_FILTERS],
     /// Quality-gate master attenuation (dB, <= 0).
     pub quality_attenuation_db: f32,
 }
@@ -52,6 +56,9 @@ impl Default for AdaptiveTargets {
             mud_cut_db: 0.0,
             notch_freq_hz: [1000.0; 4],
             notch_cut_db: [0.0; 4],
+            afs_freq_hz: [1000.0; AFS_MAX_FILTERS],
+            afs_cut_db: [0.0; AFS_MAX_FILTERS],
+            afs_q: [28.8; AFS_MAX_FILTERS],
             quality_attenuation_db: 0.0,
         }
     }
@@ -79,6 +86,7 @@ pub struct MasterChain {
     auto_rumble: SmoothBiquad,
     auto_mud: SmoothBiquad,
     surgical: Vec<SmoothBiquad>,
+    afs_notches: Vec<SmoothBiquad>,
     // HKM Clarity Kitchen (64-bit studio & broadcast enhancer)
     clarity: ClarityKitchen,
     // dynamics
@@ -169,11 +177,14 @@ impl MasterChain {
             surgical: (0..4)
                 .map(|_| mk(BiquadKind::Peaking, 1000.0, 14.0, 0.0, false))
                 .collect(),
+            afs_notches: (0..AFS_MAX_FILTERS)
+                .map(|_| mk(BiquadKind::Peaking, 1000.0, 28.8, 0.0, false))
+                .collect(),
             clarity: ClarityKitchen::new(fs),
             // 80 Hz sidechain HPF prevents sub-bass from pumping midrange vocals
             comp: Compressor::new_with_sidechain_hpf(fs, Some(80.0)),
             makeup: Smoother::new(1.0, GAIN_TAU),
-            master_delay: DelayLine::new(fs, 2.0),
+            master_delay: DelayLine::new_preallocated(fs, 2.0),
             width: WidthMatrix::new(),
             eq31: ISO_31_FREQUENCIES
                 .iter()
@@ -562,6 +573,12 @@ impl MasterChain {
             let hz = adaptive.notch_freq_hz[i].clamp(180.0, nominal_fs() * 0.45);
             s.set(hz, 14.0, cut, 0.035);
         }
+        for (i, s) in self.afs_notches.iter_mut().enumerate() {
+            let cut = adaptive.afs_cut_db[i].clamp(-24.0, 0.0);
+            let hz = adaptive.afs_freq_hz[i].clamp(60.0, nominal_fs() * 0.45);
+            let q = adaptive.afs_q[i].clamp(4.0, 140.0);
+            s.set(hz, q, cut, 0.025);
+        }
         self.comp.tick(dt);
         self.master_out.set_target(
             self.base_master_gain * db_to_gain_f32(adaptive.quality_attenuation_db.clamp(-6.0, 0.0)),
@@ -596,6 +613,9 @@ impl MasterChain {
         self.auto_rumble.process_block(&mut self.wet);
         self.auto_mud.process_block(&mut self.wet);
         for s in self.surgical.iter_mut() {
+            s.process_block(&mut self.wet);
+        }
+        for s in self.afs_notches.iter_mut() {
             s.process_block(&mut self.wet);
         }
 
@@ -688,6 +708,9 @@ impl MasterChain {
         self.auto_rumble.reset_and_snap();
         self.auto_mud.reset_and_snap();
         for s in self.surgical.iter_mut() {
+            s.reset_and_snap();
+        }
+        for s in self.afs_notches.iter_mut() {
             s.reset_and_snap();
         }
         self.clarity.reset_state();

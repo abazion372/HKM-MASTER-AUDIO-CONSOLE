@@ -1523,12 +1523,19 @@ pub fn start_primary(
                         out.primary.resize(max_chunk_frames * channels, 0.0);
                     }
 
-                    // Ultra-low-latency startup sync (3 ms prebuffer, 4 ms target, 22 ms overrun trim):
-                    // Slashes inbuilt ring delay by 4x while Win11 HIGH_PRIORITY + EcoQoS OFF
-                    // + MMCSS Pro Audio + 1ms timer prevents glitches with ZERO excess lag!
-                    let min_prebuffer = (rate as usize * 3 / 1000).max(96);
-                    let target_fill = (rate as usize * 4 / 1000).max(128);
-                    let hard_overrun = (rate as usize * 22 / 1000).max(target_fill * 4);
+                    // Match consumer buffering to ResamplerFeed's 16 ms target / [8..24 ms] deadband
+                    // (shared mode) or ultra-tight exclusive mode so OS jitter NEVER triggers crackles!
+                    let (min_prebuffer, target_fill, hard_overrun) = if is_exclusive {
+                        let min_p = (rate as usize * 6 / 1000).max(192);
+                        let tgt = (rate as usize * 8 / 1000).max(256);
+                        let ovr = (rate as usize * 48 / 1000).max(tgt * 4);
+                        (min_p, tgt, ovr)
+                    } else {
+                        let min_p = (rate as usize * 14 / 1000).max(480);
+                        let tgt = (rate as usize * 16 / 1000).max(512);
+                        let ovr = (rate as usize * 64 / 1000).max(tgt * 3);
+                        (min_p, tgt, ovr)
+                    };
 
                     // Flush any stale capture backlog accumulated while the render stream was opening
                     // so sample #0 at startup is 100% synced with the live input signal (0 ms stale lag)!
@@ -1977,8 +1984,8 @@ impl SinkResampler {
         let src_sr = src_rate.max(8000) as f64;
         let dst_sr = dst_rate.max(8000) as f64;
         let base_step = src_sr / dst_sr;
-        let target = (src_sr * 0.008).round() as usize; // 8 ms ultra-tight lock center
-        let deadband = (src_sr * 0.004).round() as usize; // [4 ms, 12 ms] 1:1 deadband
+        let target = (src_sr * 0.020).round() as usize; // 20 ms clock-jitter resilient lock center
+        let deadband = (src_sr * 0.008).round() as usize; // [12 ms, 28 ms] 1:1 deadband
 
         // Prime 4-sample Cubic Hermite history once on startup
         if !self.primed {
@@ -2141,9 +2148,9 @@ pub fn start_sink(
                     };
                     let sink_sr = stream.format.sample_rate.max(8000);
                     let src_sr_init = plane.target_engine_rate.load(Ordering::Relaxed).max(8000) as usize;
-                    let min_prebuf = (src_sr_init * 6 / 1000).max(192);
-                    let target_fill = (src_sr_init * 8 / 1000).max(256);
-                    let hard_overrun = (src_sr_init * 36 / 1000).max(target_fill * 4);
+                    let min_prebuf = (src_sr_init * 16 / 1000).max(480);
+                    let target_fill = (src_sr_init * 20 / 1000).max(512);
+                    let hard_overrun = (src_sr_init * 80 / 1000).max(target_fill * 3);
                     // Flush stale sink frames before starting so aux/stream sinks stay 100% in sync!
                     let stale = cons.slots();
                     if stale > target_fill {

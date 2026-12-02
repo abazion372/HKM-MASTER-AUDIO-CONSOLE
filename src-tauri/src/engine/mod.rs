@@ -13,6 +13,7 @@
 //!   and join the per-session watchdog thread (zero leaked threads).
 //! - Every Mutex lock is poison-safe (`unwrap_or_else(|e| e.into_inner())`).
 
+pub mod afs;
 pub mod analyzer;
 pub mod asio;
 pub mod backend;
@@ -987,8 +988,13 @@ impl NativeEngine {
                     let (lock, cvar) = &*watchdog_stop2;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*guard {
+                        let poll_ms = if watchdog_plane.load_config().dsp.afs.enabled {
+                            50
+                        } else {
+                            200
+                        };
                         let (g, _) = cvar
-                            .wait_timeout(guard, Duration::from_millis(200))
+                            .wait_timeout(guard, Duration::from_millis(poll_ms))
                             .unwrap_or_else(|e| e.into_inner());
                         guard = g;
                         if *guard {

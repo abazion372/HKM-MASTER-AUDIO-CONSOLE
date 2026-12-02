@@ -448,6 +448,127 @@ impl Default for ClarityConfig {
     }
 }
 
+/// Bandwidth & discrimination profile for the 24-Filter Acoustic Feedback Suppressor (AFS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AfsFilterMode {
+    Speech,
+    #[default]
+    MusicLow,
+    MusicMed,
+    MusicHigh,
+}
+
+impl AfsFilterMode {
+    pub const ALL: [AfsFilterMode; 4] = [
+        AfsFilterMode::Speech,
+        AfsFilterMode::MusicLow,
+        AfsFilterMode::MusicMed,
+        AfsFilterMode::MusicHigh,
+    ];
+
+    /// Biquad peaking Q matched to pro 1/10 – 1/80 octave surgical notch widths.
+    pub fn default_q(self) -> f32 {
+        match self {
+            AfsFilterMode::Speech => 14.4,    // ~1/10 oct
+            AfsFilterMode::MusicLow => 28.8,  // ~1/20 oct
+            AfsFilterMode::MusicMed => 57.7,  // ~1/40 oct
+            AfsFilterMode::MusicHigh => 115.4, // ~1/80 oct
+        }
+    }
+
+    pub fn bandwidth_label(self) -> &'static str {
+        match self {
+            AfsFilterMode::Speech => "1/10 oct",
+            AfsFilterMode::MusicLow => "1/20 oct",
+            AfsFilterMode::MusicMed => "1/40 oct",
+            AfsFilterMode::MusicHigh => "1/80 oct",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            AfsFilterMode::Speech => "SPEECH 1/10",
+            AfsFilterMode::MusicLow => "MUS LO 1/20",
+            AfsFilterMode::MusicMed => "MUS MD 1/40",
+            AfsFilterMode::MusicHigh => "MUS HI 1/80",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AfsFilterKind {
+    #[default]
+    Empty,
+    Fixed,
+    Live,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AfsFilterSpec {
+    pub freq_hz: f32,
+    pub cut_db: f32,
+    pub q: f32,
+    pub kind: AfsFilterKind,
+    pub locked: bool,
+    pub bypassed: bool,
+}
+
+impl Default for AfsFilterSpec {
+    fn default() -> Self {
+        AfsFilterSpec {
+            freq_hz: 1000.0,
+            cut_db: 0.0,
+            q: 28.8,
+            kind: AfsFilterKind::Empty,
+            locked: false,
+            bypassed: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AfsConfig {
+    pub enabled: bool,
+    pub bypass: bool,
+    pub ring_out_mode: bool,
+    pub freeze_detect: bool,
+    pub mode: AfsFilterMode,
+    pub fixed_count: u8,
+    pub sensitivity_pct: f32,
+    pub max_depth_db: f32,
+    pub live_lift_enabled: bool,
+    pub live_lift_sec: f32,
+    pub fixed_filters: Vec<AfsFilterSpec>,
+    pub clear_live_seq: u64,
+    pub clear_all_seq: u64,
+    pub lock_live_to_fixed_seq: u64,
+}
+
+impl Default for AfsConfig {
+    fn default() -> Self {
+        AfsConfig {
+            enabled: false,
+            bypass: false,
+            ring_out_mode: false,
+            freeze_detect: false,
+            mode: AfsFilterMode::MusicLow,
+            fixed_count: 12,
+            sensitivity_pct: 60.0,
+            max_depth_db: -18.0,
+            live_lift_enabled: true,
+            live_lift_sec: 60.0,
+            fixed_filters: Vec::new(),
+            clear_live_seq: 0,
+            clear_all_seq: 0,
+            lock_live_to_fixed_seq: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DspConfig {
@@ -472,6 +593,7 @@ pub struct DspConfig {
     pub crossover: ActiveCrossoverConfig,
     pub clean_standby: CleanStandbyConfig,
     pub clarity: ClarityConfig,
+    pub afs: AfsConfig,
 }
 
 impl Default for DspConfig {
@@ -498,6 +620,7 @@ impl Default for DspConfig {
             crossover: ActiveCrossoverConfig::default(),
             clean_standby: CleanStandbyConfig::default(),
             clarity: ClarityConfig::default(),
+            afs: AfsConfig::default(),
         }
     }
 }
