@@ -928,6 +928,14 @@ pub struct RawOutputConfig {
     pub exclusive: bool,
 }
 
+fn default_true_mon() -> bool {
+    true
+}
+
+fn default_stream_ceiling_db() -> f64 {
+    -1.0
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MonitorParams {
@@ -940,6 +948,15 @@ pub struct MonitorParams {
     pub output_endpoint_id: Option<String>,
     /// OBS/stream render endpoint (None = disabled).
     pub stream_endpoint_id: Option<String>,
+    /// Dedicated broadcast stream bus active gate (independent of PA mute).
+    #[serde(default = "default_true_mon")]
+    pub stream_enabled: bool,
+    /// Dedicated broadcast stream bus trim (-36..+12 dB).
+    #[serde(default)]
+    pub stream_gain_db: f64,
+    /// Dedicated broadcast stream bus True-Peak ceiling (-12..-0.1 dBTP).
+    #[serde(default = "default_stream_ceiling_db")]
+    pub stream_limiter_ceiling_db: f64,
     /// Single-speaker / raw native path override.
     pub raw_output: RawOutputConfig,
     /// Broadcast alignment test tone oscillator.
@@ -957,6 +974,9 @@ impl Default for MonitorParams {
             emergency_mute: false,
             output_endpoint_id: None,
             stream_endpoint_id: None,
+            stream_enabled: true,
+            stream_gain_db: 0.0,
+            stream_limiter_ceiling_db: -1.0,
             raw_output: RawOutputConfig::default(),
             test_tone_enabled: false,
             test_tone_hz: 1000.0,

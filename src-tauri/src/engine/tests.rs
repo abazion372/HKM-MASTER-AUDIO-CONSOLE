@@ -215,6 +215,7 @@ fn wire_bypass_is_clean_even_with_hot_gains_eq_and_crossover() {
         primary_channels: 2,
         aux: vec![Vec::new()],
         stream: Vec::new(),
+        ..Default::default()
     };
     let silence = vec![(0.0_f32, 0.0_f32); 128];
     let mut filled = [false; MAX_STRIPS];
@@ -312,6 +313,7 @@ fn live_fader_and_eq_sweeps_have_zero_clicks_or_dropouts() {
         primary_channels: 2,
         aux: vec![Vec::new()],
         stream: Vec::new(),
+        ..Default::default()
     };
     let silence = vec![(0.0_f32, 0.0_f32); 128];
     let mut filled = [false; MAX_STRIPS];
@@ -674,6 +676,7 @@ fn dsp_bypass_toggle_and_full_reset_have_zero_clicks_or_scratches() {
         primary_channels: 2,
         aux: vec![Vec::new()],
         stream: Vec::new(),
+        ..Default::default()
     };
     let silence = vec![(0.0_f32, 0.0_f32); 128];
     let mut filled = [false; MAX_STRIPS];
@@ -1876,6 +1879,7 @@ fn efficiency_digital_silence_zero_noise_and_near_zero_cpu() {
         primary_channels: 2,
         aux: Vec::new(),
         stream: Vec::with_capacity(blk),
+        ..Default::default()
     };
 
     // Measure ACTIVE audio CPU time (200 blocks = ~533 ms of live audio)
@@ -2533,6 +2537,7 @@ fn live_setting_changes_never_disconnect_or_stall_audio() {
         primary_channels: 2,
         aux: (0..4).map(|_| Vec::with_capacity(128)).collect(),
         stream: Vec::with_capacity(128),
+        ..Default::default()
     };
     let silence = vec![(0.0_f32, 0.0_f32); 128];
     let mut filled = [false; MAX_STRIPS];
@@ -3043,6 +3048,7 @@ fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
         primary_channels: 2,
         aux: Vec::new(),
         stream: Vec::new(),
+        ..Default::default()
     };
     for _ in 0..64 {
         out.primary.fill(0.0);
@@ -3180,6 +3186,7 @@ fn audit_h1_bypass_preserves_crossover_and_limiter_protection() {
         primary_channels: 2,
         aux: Vec::new(),
         stream: Vec::new(),
+        ..Default::default()
     };
 
     // Part A: Feed 100 Hz @ -6 dBFS (0.5 amp) -> 2 kHz LR24 HPF must attenuate >= 40 dB even under bypass!
@@ -3340,6 +3347,7 @@ fn audit_m1_stream_bus_and_aux_rails_always_limited() {
         primary_channels: 2,
         aux: vec![Vec::with_capacity(blk)],
         stream: Vec::with_capacity(blk),
+        ..Default::default()
     };
 
     let ceil_lin = db_to_gain_f64(-1.0) as f32;
@@ -3454,6 +3462,7 @@ fn audit_m2_center_lfe_sums_both_channels() {
             primary_channels: 4,
             aux: Vec::new(),
             stream: Vec::new(),
+            ..Default::default()
         };
 
         let mut peak = 0.0_f64;
@@ -3577,6 +3586,7 @@ fn audit_presets_superbass_and_mode_switches_zero_clicks_or_clips() {
         primary_channels: 2,
         aux: Vec::new(),
         stream: Vec::new(),
+        ..Default::default()
     };
 
     let ceil_lin = db_to_gain_f64(-1.0) as f32;
@@ -3892,4 +3902,346 @@ fn audit_delay_growth_and_live_sweeps_have_zero_step_glitches() {
         "Step discontinuity / pop detected during live delay growth/sweep: max_step={max_step:.4}"
     );
 }
+
+#[test]
+fn audit_sink_resampler_pi_pll_locks_stage_delay_within_half_ms() {
+    use std::f64::consts::PI;
+
+    let (mut prod, mut cons) = rtrb::RingBuffer::new(48_000 * 2);
+    let mut rs = super::io::SinkResampler::new();
+    let mut phase = 0.0_f64;
+
+    // Pre-fill exact 20.0 ms (960 frames @ 48 kHz)
+    for _ in 0..960 {
+        let v = 0.35 * (2.0 * PI * 440.0 * phase / 48_000.0).sin() as f32;
+        phase += 1.0;
+        let _ = prod.push((v, v));
+    }
+
+    // Simulate +300 ppm DAC clock skew over 40 seconds (4,000 x 10 ms periods = 12 ms uncompensated drift!)
+    let mut out = Vec::with_capacity(512);
+    let mut pull_frac = 0.0_f64;
+    let mut prev = 0.0_f32;
+    let mut max_step = 0.0_f32;
+    let mut max_steady_err_frames = 0_usize;
+
+    for p in 0..4_000 {
+        for _ in 0..480 {
+            let v = 0.35 * (2.0 * PI * 440.0 * phase / 48_000.0).sin() as f32;
+            phase += 1.0;
+            let _ = prod.push((v, v));
+        }
+        pull_frac += 480.0 * 1.00030;
+        let pull_n = pull_frac.floor() as usize;
+        pull_frac -= pull_n as f64;
+
+        out.clear();
+        let got = rs.pull(&mut cons, 48_000, 48_000, pull_n, &mut out);
+        assert_eq!(got, pull_n, "Stage sink underran under +300 ppm clock skew at period {p}");
+        for (i, &(l, r)) in out.iter().enumerate() {
+            assert!(l.is_finite() && r.is_finite());
+            if p > 0 || i > 0 {
+                max_step = max_step.max((l - prev).abs());
+            }
+            prev = l;
+        }
+        if p >= 2_500 {
+            let err = cons.slots().abs_diff(960);
+            max_steady_err_frames = max_steady_err_frames.max(err);
+        }
+    }
+
+    assert!(
+        max_steady_err_frames <= 24,
+        "PI-PLL drifted outside +-0.5 ms steady stage lock: max_err={max_steady_err_frames} frames ({:.2} ms)",
+        max_steady_err_frames as f64 / 48.0
+    );
+    assert!(
+        max_step < 0.08,
+        "PI-PLL introduced audible step discontinuity: max_step={max_step:.4}"
+    );
+}
+
+#[test]
+fn audit_pcie_51_discrete_6_channel_routing_isolated() {
+    use std::f64::consts::PI;
+
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let mk_zone = |idx: usize, slot: &str, role: &str, ch0_db: f64, ch1_db: f64, mute: bool| {
+        let jack = format!("pci-51::jack::{slot}");
+        SpeakerZone {
+            id: format!("out-{idx}"),
+            role: role.into(),
+            mute,
+            matrix_enabled: true,
+            matrix_sends_db: vec![ch0_db, ch1_db],
+            hardware_output_id: Some("pci-51".into()),
+            output_jack_id: Some(jack),
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: true,
+                limiter_ceiling_db: -1.0,
+            }),
+            ..Default::default()
+        }
+    };
+
+    let zones = vec![
+        mk_zone(1, "ch-1-l", "main-lr", 0.0, -96.0, false),
+        mk_zone(2, "ch-2-r", "main-lr", -96.0, 0.0, false),
+        mk_zone(3, "ch-3-sum", "center", 0.0, -96.0, false),
+        mk_zone(4, "ch-4-sum", "sub", 0.0, 0.0, true), // muted Sub
+        mk_zone(5, "ch-5-l", "aux", -96.0, -96.0, false), // no sends
+        mk_zone(6, "ch-6-r", "aux", -96.0, 0.0, false),
+    ];
+    let verified: Vec<String> = zones
+        .iter()
+        .filter_map(|z| z.output_jack_id.clone())
+        .collect();
+
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![
+            InputChannel {
+                id: "ch-1".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                hardware_input_id: Some("in-1".into()),
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch-2".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                hardware_input_id: Some("in-2".into()),
+                ..Default::default()
+            },
+        ],
+        dsp: DspConfig {
+            bypassed: false,
+            clean_standby: CleanStandbyConfig {
+                dc_blocker_enabled: false,
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        zones,
+        verified_output_jack_ids: verified,
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            output_endpoint_id: Some("pci-51".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("pci-51".into()),
+        primary_channels: 6,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    filled[1] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 6],
+        primary_channels: 6,
+        aux: Vec::new(),
+        stream: Vec::new(),
+        ..Default::default()
+    };
+
+    let mut ch_peaks = [0.0_f32; 6];
+    for b in 0..85 {
+        inp[0].clear();
+        inp[1].clear();
+        for i in 0..blk {
+            let t = (b * blk + i) as f64 / sr as f64;
+            let s0 = 0.5 * (2.0 * PI * 300.0 * t).sin() as f32;
+            let s1 = 0.4 * (2.0 * PI * 1200.0 * t).sin() as f32;
+            inp[0].push((s0, s0));
+            inp[1].push((s1, s1));
+        }
+        out.primary.fill(0.0);
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        if b >= 65 {
+            for i in 0..blk {
+                for ch in 0..6 {
+                    ch_peaks[ch] = ch_peaks[ch].max(out.primary[i * 6 + ch].abs());
+                }
+            }
+        }
+    }
+
+    assert!(ch_peaks[0] > 0.35, "Front L inactive: {:.4}", ch_peaks[0]);
+    assert!(ch_peaks[1] > 0.25, "Front R inactive: {:.4}", ch_peaks[1]);
+    assert!(ch_peaks[2] > 0.35, "Center inactive: {:.4}", ch_peaks[2]);
+    assert!(ch_peaks[3] < 1e-4, "Muted Sub/LFE leaked signal: {:.4}", ch_peaks[3]);
+    assert!(ch_peaks[4] < 1e-4, "Unpatched Rear L leaked signal: {:.4}", ch_peaks[4]);
+    assert!(ch_peaks[5] > 0.25, "Rear R inactive: {:.4}", ch_peaks[5]);
+}
+
+#[test]
+fn audit_recorder_writes_valid_24bit_and_32float_wav_zero_drops() {
+    use super::recorder::{AudioRecorder, RecordFormat, RecordSource};
+
+    let dir = std::env::temp_dir().join(format!("hkm_rec_audit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (fmt, expected_tag, expected_bits) in [
+        (RecordFormat::Wav24Bit, 1u16, 24u16),
+        (RecordFormat::Wav32Float, 3u16, 32u16),
+    ] {
+        let (rec, mut tap) =
+            AudioRecorder::start(&dir, fmt, RecordSource::MasterMix, 48_000).unwrap();
+        let blk: Vec<(f32, f32)> = (0..256)
+            .map(|i| {
+                let s = 0.25 * (i as f32 * 0.05).sin();
+                (s, -s)
+            })
+            .collect();
+        for _ in 0..20 {
+            tap.push_block(&blk);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(tap);
+        let status = rec.stop();
+        assert_eq!(status.dropped_frames, 0, "Recorder dropped frames in {fmt:?}");
+        assert!(status.last_error.is_none(), "Recorder error: {:?}", status.last_error);
+
+        let data = std::fs::read(&status.file_path).expect("WAV file readable");
+        assert!(data.len() > 44, "WAV file missing audio payload");
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WAVE");
+        assert_eq!(&data[12..16], b"fmt ");
+        let tag = u16::from_le_bytes([data[20], data[21]]);
+        let bits = u16::from_le_bytes([data[34], data[35]]);
+        assert_eq!(tag, expected_tag, "Unexpected WAV format tag for {fmt:?}");
+        assert_eq!(bits, expected_bits, "Unexpected WAV bit depth for {fmt:?}");
+        let data_sz = u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize;
+        assert_eq!(data_sz, data.len() - 44, "WAV data chunk header mismatch");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_obs_stream_bus_independent_level_and_limiter() {
+    use std::f64::consts::PI;
+
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0,
+            fader_db: 0.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        dsp: DspConfig {
+            bypassed: false,
+            limiter: LimiterConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            clean_standby: CleanStandbyConfig {
+                dc_blocker_enabled: true,
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-main".into(),
+            role: "main-lr".into(),
+            hardware_output_id: Some("dac-main".into()),
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: false,
+                limiter_ceiling_db: -1.0,
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: false, // Room PA MUTED!
+            level_db: -48.0,
+            emergency_mute: false,
+            output_endpoint_id: Some("dac-main".into()),
+            stream_enabled: true,
+            stream_gain_db: 0.0,
+            stream_limiter_ceiling_db: -1.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dac-main".into()),
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    inp[0] = silence.clone();
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: Vec::new(),
+        stream: Vec::with_capacity(blk),
+        ..Default::default()
+    };
+
+    let ceil_lin = db_to_gain_f64(-1.0) as f32;
+    let mut pa_peak = 0.0_f32;
+    let mut stream_peak = 0.0_f32;
+    for b in 0..40 {
+        for (i, sample) in inp[0].iter_mut().enumerate() {
+            let s = 2.0 * (2.0 * PI * 440.0 * (b * blk + i) as f64 / sr as f64).sin() as f32;
+            *sample = (s, s);
+        }
+        out.primary.fill(0.0);
+        out.stream.clear();
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        if b >= 15 {
+            for &v in &out.primary {
+                pa_peak = pa_peak.max(v.abs());
+            }
+            for &(l, r) in &out.stream {
+                stream_peak = stream_peak.max(l.abs()).max(r.abs());
+            }
+        }
+    }
+
+    assert!(pa_peak < 1e-4, "PA should be muted cleanly, got {pa_peak:.4}");
+    assert!(
+        stream_peak > 0.35 && stream_peak <= ceil_lin + 0.015,
+        "OBS stream bus must stay live & limited below ceiling {ceil_lin:.4}, got {stream_peak:.4}"
+    );
+}
+
 

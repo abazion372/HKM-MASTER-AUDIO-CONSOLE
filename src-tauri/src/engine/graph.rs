@@ -20,6 +20,13 @@ use std::sync::Arc;
 
 pub const CHUNK: usize = 128;
 
+#[derive(Clone, Copy, Debug)]
+enum MonoFeed {
+    Left,
+    Right,
+    Sum,
+}
+
 /// How one zone's rail feeds the physical world.
 #[derive(Clone, Debug)]
 enum ZoneRoute {
@@ -27,6 +34,8 @@ enum ZoneRoute {
     PrimaryStereo,
     /// Discrete jack pair (start_ch, start_ch+1) on the primary N-ch device.
     Jack { start_ch: usize },
+    /// Single discrete hardware channel (e.g. 5.1/7.1 PCIe Front L/R/C/LFE/Rear/Side).
+    MonoChannel { ch: usize, feed: MonoFeed },
     /// Center/LFE split on the orange jack: center zones -> FC, sub zones -> LFE.
     JackCenterLfe { is_sub: bool },
     /// Separate physical endpoint (aux zone sink).
@@ -53,6 +62,7 @@ pub fn is_virtual_cable_label(label: &str) -> bool {
         || l.contains("voicemeeter")
 }
 
+#[derive(Default)]
 pub struct GraphOutputs {
     /// Interleaved primary render buffer (channels * frames).
     pub primary: Vec<f32>,
@@ -61,6 +71,10 @@ pub struct GraphOutputs {
     pub aux: Vec<Vec<(f32, f32)>>,
     /// Stream/OBS bus.
     pub stream: Vec<(f32, f32)>,
+    /// Populated ONLY when a studio WAV recording session is active (zero overhead when idle).
+    pub record_tap_enabled: bool,
+    pub pre_tap: Vec<(f32, f32)>,
+    pub post_tap: Vec<(f32, f32)>,
 }
 
 pub struct EngineGraph {
@@ -81,6 +95,7 @@ pub struct EngineGraph {
     stream_gain: Smoother,
     /// Dedicated broadcast True-Peak Limiter for the pre-rail OBS/Stream bus (M-1).
     stream_limiter: TruePeakLimiter,
+    stream_meter: Meter,
     // routing state
     primary_channels: usize,
     source_mode: String,
@@ -139,6 +154,7 @@ impl EngineGraph {
             monitor_gain: Smoother::new(0.0, 0.015),
             stream_gain: Smoother::new(0.0, 0.015),
             stream_limiter: TruePeakLimiter::new(fs),
+            stream_meter: Meter::new(),
             primary_channels: 2,
             source_mode,
             self_loopback_blocked: false,
@@ -226,7 +242,9 @@ impl EngineGraph {
         self.stream_limiter.set_zero_latency(cfg.dsp.limiter.zero_latency);
         self.stream_limiter.configure(
             true,
-            cfg.dsp.limiter.ceiling_db.clamp(-24.0, -0.3) as f32,
+            cfg.monitor
+                .stream_limiter_ceiling_db
+                .clamp(-12.0, -0.1) as f32,
             cfg.dsp.limiter.release_ms.clamp(40.0, 500.0) as f32,
         );
 
@@ -311,6 +329,20 @@ impl EngineGraph {
                             {
                                 Some(start_ch) if start_ch + 1 < ch_n => ZoneRoute::Jack { start_ch },
                                 _ => ZoneRoute::Virtual,
+                            }
+                        }
+                        s if discrete_channel_slot(s).is_some() => {
+                            if let Some((ch, feed)) = discrete_channel_slot(s) {
+                                if ch < ch_n {
+                                    if ch == 0 && self.primary_rail_idx.is_none() {
+                                        self.primary_rail_idx = Some(i);
+                                    }
+                                    ZoneRoute::MonoChannel { ch, feed }
+                                } else {
+                                    ZoneRoute::Virtual
+                                }
+                            } else {
+                                ZoneRoute::Virtual
                             }
                         }
                         s if channel_pair_start(s).is_some() => {
@@ -518,7 +550,11 @@ impl EngineGraph {
             defer_limiter_to_zone,
         );
 
-        // Push Pre/Post waveform taps to lock-free analysis rings
+        // Push Pre/Post waveform taps to lock-free analysis rings & active studio recorder
+        if out.record_tap_enabled {
+            out.pre_tap.extend_from_slice(&self.bus);
+            out.post_tap.extend_from_slice(&self.master_out);
+        }
         if let Some(prod) = self.pre_prod.as_mut() {
             for s in self.bus.iter() {
                 if prod.push(*s).is_err() {
@@ -635,6 +671,23 @@ impl EngineGraph {
                         }
                     }
                 }
+                ZoneRoute::MonoChannel { ch: hw_ch, feed } => {
+                    let ch_n = out.primary_channels.max(1);
+                    if hw_ch >= ch_n {
+                        continue;
+                    }
+                    wrote_primary = true;
+                    for (i, s) in self.rail_scratch.iter().enumerate() {
+                        let base = (offset + i) * ch_n;
+                        if base + hw_ch < out.primary.len() {
+                            out.primary[base + hw_ch] = match feed {
+                                MonoFeed::Left => s.0,
+                                MonoFeed::Right => s.1,
+                                MonoFeed::Sum => 0.5 * (s.0 + s.1),
+                            };
+                        }
+                    }
+                }
                 ZoneRoute::JackCenterLfe { is_sub } => {
                     let ch = out.primary_channels;
                     if ch < 4 {
@@ -690,14 +743,14 @@ impl EngineGraph {
         }
 
         // 5. Per-sample smoothed Stream/OBS Bus + Dedicated Broadcast True-Peak Limiter (M-1)
-        let stream_on = cfg
-            .monitor
-            .stream_endpoint_id
-            .as_deref()
-            .map(|e| !e.is_empty() && e != "none" && e != "default")
-            .unwrap_or(false)
-            && !cfg.monitor.emergency_mute;
-        self.stream_gain.set_target(if stream_on { 1.0 } else { 0.0 });
+        // Independent of PA monitor level/mute (MUTE SAFE for OBS!) unless emergency_mute is engaged.
+        let stream_on = cfg.monitor.stream_enabled && !cfg.monitor.emergency_mute;
+        let stream_target = if stream_on {
+            db_to_gain_f32(cfg.monitor.stream_gain_db.clamp(-36.0, 12.0) as f32)
+        } else {
+            0.0
+        };
+        self.stream_gain.set_target(stream_target);
         let a_str = self.stream_gain.sample_alpha(fs);
         let s_start = out.stream.len();
         for &(ml, mr) in self.master_out.iter() {
@@ -707,8 +760,10 @@ impl EngineGraph {
         let stream_slice = &mut out.stream[s_start..];
         if !stream_on && self.stream_gain.is_settled() && block_peak_abs(stream_slice) < SILENCE_THRESH {
             self.stream_limiter.warm_bypass_block(stream_slice);
+            self.stream_meter.feed_silence(n);
         } else {
             self.stream_limiter.process_block(stream_slice);
+            self.stream_meter.feed(stream_slice);
         }
 
         // 6. Publish lock-free atomic meters
@@ -731,6 +786,12 @@ impl EngineGraph {
             .store(self.master.post_r_meter.read_peak_db().to_bits(), Ordering::Relaxed);
         m.master_gr_db
             .store(self.master.comp_reduction_db().to_bits(), Ordering::Relaxed);
+        m.stream_rms_db
+            .store(self.stream_meter.read_rms_db().to_bits(), Ordering::Relaxed);
+        m.stream_peak_db
+            .store(self.stream_meter.read_peak_db().to_bits(), Ordering::Relaxed);
+        m.stream_gr_db
+            .store(self.stream_limiter.reduction_db().to_bits(), Ordering::Relaxed);
         let lim_gr = if defer_limiter_to_zone {
             self.primary_rail_idx
                 .and_then(|idx| self.rails.get(idx))
@@ -1040,6 +1101,7 @@ impl OfflineRenderer {
             primary_channels: ch,
             aux: vec![Vec::with_capacity(blk); self.graph.aux_endpoint_count().max(1)],
             stream: Vec::with_capacity(blk),
+            ..Default::default()
         };
         let mut filled = [false; super::control::MAX_STRIPS];
 
@@ -1122,4 +1184,33 @@ fn channel_pair_start(slot: &str) -> Option<usize> {
     let start = start.parse::<usize>().ok()?;
     let end = end.parse::<usize>().ok()?;
     (start.checked_add(1) == Some(end) && end < 32).then_some(start)
+}
+
+fn discrete_channel_slot(slot: &str) -> Option<(usize, MonoFeed)> {
+    let rest = slot.strip_prefix("ch-")?;
+    if let Some((num_s, feed_s)) = rest.split_once('-') {
+        let ch = num_s.parse::<usize>().ok()?;
+        let hw_idx = ch.checked_sub(1)?;
+        if hw_idx >= 32 {
+            return None;
+        }
+        let feed = match feed_s {
+            "l" => MonoFeed::Left,
+            "r" => MonoFeed::Right,
+            _ => MonoFeed::Sum,
+        };
+        Some((hw_idx, feed))
+    } else {
+        let ch = rest.parse::<usize>().ok()?;
+        let hw_idx = ch.checked_sub(1)?;
+        if hw_idx >= 32 {
+            return None;
+        }
+        let feed = match hw_idx {
+            2 | 3 => MonoFeed::Sum,
+            c if c % 2 == 0 => MonoFeed::Left,
+            _ => MonoFeed::Right,
+        };
+        Some((hw_idx, feed))
+    }
 }

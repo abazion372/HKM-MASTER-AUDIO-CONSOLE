@@ -252,6 +252,10 @@ pub struct SharedMeters {
     pub post_r_peak_db: AtomicU32,
     pub master_gr_db: AtomicU32,
     pub limiter_gr_db: AtomicU32,
+    // dedicated OBS / broadcast stream bus meters
+    pub stream_rms_db: AtomicU32,
+    pub stream_peak_db: AtomicU32,
+    pub stream_gr_db: AtomicU32,
     // I/O health
     pub underruns: AtomicU64,
     pub overruns: AtomicU64,
@@ -272,6 +276,9 @@ impl SharedMeters {
             post_r_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
             master_gr_db: AtomicU32::new(0),
             limiter_gr_db: AtomicU32::new(0),
+            stream_rms_db: AtomicU32::new(f32_to_bits(-96.0)),
+            stream_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
+            stream_gr_db: AtomicU32::new(0),
             underruns: AtomicU64::new(0),
             overruns: AtomicU64::new(0),
         }

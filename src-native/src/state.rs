@@ -14,6 +14,7 @@ use crate::engine::params::{
     QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig, SpeakerZone,
     SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
 };
+use crate::engine::recorder::{AudioRecorder, RecordFormat, RecordSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -389,6 +390,8 @@ pub struct ZoneModel {
     pub role: String,
     pub level_db: f64,
     pub delay_ms: f64,
+    #[serde(default)]
+    pub delay_locked: bool,
     pub mute: bool,
     pub polarity_inverted: bool,
     pub eq_enabled: bool,
@@ -480,6 +483,36 @@ pub struct ZoneModel {
     pub matrix_sends_db: Vec<f64>,
 }
 
+fn default_zone_eq_bands() -> Vec<EqBandModel> {
+    ZONE_EQ_20_HZ
+        .iter()
+        .enumerate()
+        .map(|(i, &hz)| EqBandModel {
+            enabled: true,
+            filter_type: if i == 0 {
+                "lowshelf".into()
+            } else if i == 19 {
+                "highshelf".into()
+            } else {
+                "peaking".into()
+            },
+            frequency: hz,
+            gain_db: 0.0,
+            q: if i == 0 || i == 19 { 0.71 } else { 2.2 },
+        })
+        .collect()
+}
+
+pub(crate) fn discrete_channel_prefix(pair: &str) -> Option<String> {
+    let rest = pair.strip_prefix("ch-")?;
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if num.is_empty() {
+        None
+    } else {
+        Some(format!("ch-{num}-"))
+    }
+}
+
 impl ZoneModel {
     pub fn from_hardware_device(
         idx: usize,
@@ -487,23 +520,7 @@ impl ZoneModel {
         is_primary: bool,
         in_count: usize,
     ) -> Self {
-        let eq_bands: Vec<EqBandModel> = ZONE_EQ_20_HZ
-            .iter()
-            .enumerate()
-            .map(|(i, &hz)| EqBandModel {
-                enabled: true,
-                filter_type: if i == 0 {
-                    "lowshelf".into()
-                } else if i == 19 {
-                    "highshelf".into()
-                } else {
-                    "peaking".into()
-                },
-                frequency: hz,
-                gain_db: 0.0,
-                q: if i == 0 || i == 19 { 0.71 } else { 2.2 },
-            })
-            .collect();
+        let eq_bands = default_zone_eq_bands();
         let mut matrix_sends_db = vec![-96.0; in_count.max(1)];
         matrix_sends_db[0] = 0.0;
         ZoneModel {
@@ -512,6 +529,7 @@ impl ZoneModel {
             role: if is_primary { "main-lr".into() } else { "aux".into() },
             level_db: 0.0,
             delay_ms: 0.0,
+            delay_locked: false,
             mute: false,
             polarity_inverted: false,
             eq_enabled: true,
@@ -560,6 +578,45 @@ impl ZoneModel {
             matrix_enabled: false,
             matrix_sends_db,
         }
+    }
+
+    pub fn from_discrete_channel(
+        idx: usize,
+        dev: &EngineDeviceInfo,
+        ch_idx: usize,
+        is_primary: bool,
+        in_count: usize,
+    ) -> Self {
+        let mut z = Self::from_hardware_device(idx, dev, is_primary, in_count);
+        let (ch_label, slot, role) = match ch_idx {
+            0 => ("Ch 1 Front L".to_string(), "ch-1-l".to_string(), "main-lr"),
+            1 => ("Ch 2 Front R".to_string(), "ch-2-r".to_string(), "main-lr"),
+            2 => ("Ch 3 Center".to_string(), "ch-3-sum".to_string(), "center"),
+            3 => ("Ch 4 Sub / LFE".to_string(), "ch-4-sum".to_string(), "sub"),
+            4 => ("Ch 5 Rear L".to_string(), "ch-5-l".to_string(), "aux"),
+            5 => ("Ch 6 Rear R".to_string(), "ch-6-r".to_string(), "aux"),
+            6 => ("Ch 7 Side L".to_string(), "ch-7-l".to_string(), "aux"),
+            7 => ("Ch 8 Side R".to_string(), "ch-8-r".to_string(), "aux"),
+            n => (format!("Ch {}", n + 1), format!("ch-{}-sum", n + 1), "aux"),
+        };
+        z.name = format!("{} · {}", dev.label, ch_label);
+        z.output_channel_pair = slot;
+        z.role = if is_primary {
+            role.to_string()
+        } else if role == "main-lr" {
+            "aux".to_string()
+        } else {
+            role.to_string()
+        };
+        if ch_idx == 3 {
+            // Sub / LFE protective band-pass by default (4th-order LR24: 28 Hz .. 100 Hz)
+            z.xover_enabled = true;
+            z.hpf_enabled = true;
+            z.hpf_hz = 28.0;
+            z.lpf_enabled = true;
+            z.lpf_hz = 100.0;
+        }
+        z
     }
 
     pub fn resolved_hpf_slope(&self) -> OutputCrossoverSlope {
@@ -854,6 +911,10 @@ impl ZoneModel {
     }
 }
 
+fn default_ui_zoom() -> f32 {
+    1.0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -894,8 +955,22 @@ fn default_standby_hold() -> f64 {
     2000.0
 }
 
-fn default_ui_zoom() -> f32 {
-    1.0
+fn default_stream_ceiling() -> f64 {
+    -1.0
+}
+
+fn default_record_dir() -> String {
+    AudioRecorder::default_recordings_dir()
+        .display()
+        .to_string()
+}
+
+fn default_obs_host() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_obs_port() -> u16 {
+    4455
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1229,6 +1304,34 @@ pub struct ConsoleState {
     /// Broadcast Spectrum Meter Bridge mode (`0` = HYBRID, `1` = CURVE, `2` = SEG LED)
     #[serde(default)]
     pub spectrum_mode: u8,
+    /// When a real >2ch sound card (5.1 / 7.1) is present, expand into discrete mono rails.
+    #[serde(default = "default_true")]
+    pub multichannel_discrete_mode: bool,
+    /// Dedicated pre-rail OBS / Livestream output bus (immune to room monitor mute/dim).
+    #[serde(default = "default_true")]
+    pub stream_enabled: bool,
+    #[serde(default)]
+    pub stream_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub stream_gain_db: f64,
+    #[serde(default = "default_stream_ceiling")]
+    pub stream_limiter_ceiling_db: f64,
+    /// Studio Lossless WAV Recorder settings.
+    #[serde(default = "default_record_dir")]
+    pub record_dir: String,
+    #[serde(default)]
+    pub record_format: RecordFormat,
+    #[serde(default)]
+    pub record_source: RecordSource,
+    #[serde(default)]
+    pub link_rec_with_obs: bool,
+    /// OBS WebSocket v5 remote control settings.
+    #[serde(default = "default_obs_host")]
+    pub obs_host: String,
+    #[serde(default = "default_obs_port")]
+    pub obs_port: u16,
+    #[serde(default)]
+    pub obs_password: String,
 }
 
 impl Default for ConsoleState {
@@ -1294,6 +1397,18 @@ impl Default for ConsoleState {
             loudness_target_preset: 0,
             ui_zoom: 1.0,
             spectrum_mode: 0,
+            multichannel_discrete_mode: true,
+            stream_enabled: true,
+            stream_endpoint_id: None,
+            stream_gain_db: 0.0,
+            stream_limiter_ceiling_db: -1.0,
+            record_dir: default_record_dir(),
+            record_format: RecordFormat::Wav24Bit,
+            record_source: RecordSource::MasterMix,
+            link_rec_with_obs: false,
+            obs_host: default_obs_host(),
+            obs_port: default_obs_port(),
+            obs_password: String::new(),
             afs: AfsModel::default(),
         }
     }
@@ -1360,29 +1475,129 @@ impl ConsoleState {
         }
 
         let in_count = self.channels.len().max(1);
-        for (idx, dev) in renders.into_iter().enumerate() {
+        for dev in renders {
             let is_primary = dev.id == self.output_endpoint_id;
-            if let Some(mut existing) = prev_zones
-                .iter()
-                .find(|z| z.hardware_output_id == dev.id)
-                .cloned()
-            {
-                existing.id = format!("out-{}", idx + 1);
-                existing.name = dev.label.clone();
-                existing.hw_channels = dev.channels.max(2);
-                existing.hw_sample_rate = dev.sample_rate.max(44_100);
-                if is_primary {
-                    existing.routed_enabled = true;
-                    existing.role = "main-lr".into();
-                } else if existing.role == "main-lr" {
-                    existing.role = "aux".into();
+            let hw_ch = dev.channels.max(2);
+            let hw_sr = dev.sample_rate.max(44_100);
+
+            if hw_ch > 2 && self.multichannel_discrete_mode {
+                let count = (hw_ch as usize).min(16);
+                for ch_idx in 0..count {
+                    let prefix = format!("ch-{}-", ch_idx + 1);
+                    let idx_next = self.zones.len();
+                    if let Some(mut existing) = prev_zones
+                        .iter()
+                        .find(|z| {
+                            z.hardware_output_id == dev.id
+                                && z.output_channel_pair.starts_with(&prefix)
+                        })
+                        .cloned()
+                    {
+                        let fresh = ZoneModel::from_discrete_channel(
+                            idx_next, dev, ch_idx, is_primary, in_count,
+                        );
+                        existing.id = format!("out-{}", idx_next + 1);
+                        existing.name = fresh.name;
+                        existing.hw_channels = hw_ch;
+                        existing.hw_sample_rate = hw_sr;
+                        if is_primary {
+                            existing.routed_enabled = true;
+                            if ch_idx < 2 {
+                                existing.role = "main-lr".into();
+                            }
+                        } else if existing.role == "main-lr" {
+                            existing.role = "aux".into();
+                        }
+                        existing.matrix_sends_db.resize(in_count, -96.0);
+                        self.zones.push(existing);
+                    } else {
+                        self.zones.push(ZoneModel::from_discrete_channel(
+                            idx_next, dev, ch_idx, is_primary, in_count,
+                        ));
+                    }
                 }
-                existing.matrix_sends_db.resize(in_count, -96.0);
-                self.zones.push(existing);
+            } else if hw_ch > 2 {
+                let pair_count = (hw_ch as usize).min(16).div_ceil(2);
+                for p_idx in 0..pair_count {
+                    let c0 = p_idx * 2;
+                    let c1 = c0 + 1;
+                    let pair_code = if p_idx == 0 {
+                        String::new()
+                    } else {
+                        format!("channels-{c0}-{c1}")
+                    };
+                    let idx_next = self.zones.len();
+                    if let Some(mut existing) = prev_zones
+                        .iter()
+                        .find(|z| {
+                            z.hardware_output_id == dev.id && z.output_channel_pair == pair_code
+                        })
+                        .cloned()
+                    {
+                        existing.id = format!("out-{}", idx_next + 1);
+                        existing.name = if p_idx == 0 {
+                            dev.label.clone()
+                        } else {
+                            format!("{} · Ch {}-{}", dev.label, c0 + 1, c1 + 1)
+                        };
+                        existing.hw_channels = hw_ch;
+                        existing.hw_sample_rate = hw_sr;
+                        if is_primary && p_idx == 0 {
+                            existing.routed_enabled = true;
+                            existing.role = "main-lr".into();
+                        } else if existing.role == "main-lr" {
+                            existing.role = "aux".into();
+                        }
+                        existing.matrix_sends_db.resize(in_count, -96.0);
+                        self.zones.push(existing);
+                    } else {
+                        let mut z = ZoneModel::from_hardware_device(
+                            idx_next,
+                            dev,
+                            is_primary && p_idx == 0,
+                            in_count,
+                        );
+                        z.output_channel_pair = pair_code;
+                        if p_idx > 0 {
+                            z.name = format!("{} · Ch {}-{}", dev.label, c0 + 1, c1 + 1);
+                        }
+                        self.zones.push(z);
+                    }
+                }
             } else {
-                self.zones.push(ZoneModel::from_hardware_device(
-                    idx, dev, is_primary, in_count,
-                ));
+                let idx_next = self.zones.len();
+                if let Some(mut existing) = prev_zones
+                    .iter()
+                    .find(|z| {
+                        z.hardware_output_id == dev.id
+                            && !z.output_channel_pair.starts_with("ch-")
+                            && !z.output_channel_pair.starts_with("channels-")
+                    })
+                    .or_else(|| {
+                        prev_zones
+                            .iter()
+                            .find(|z| z.hardware_output_id == dev.id)
+                    })
+                    .cloned()
+                {
+                    existing.id = format!("out-{}", idx_next + 1);
+                    existing.name = dev.label.clone();
+                    existing.hw_channels = hw_ch;
+                    existing.hw_sample_rate = hw_sr;
+                    existing.output_channel_pair.clear();
+                    if is_primary {
+                        existing.routed_enabled = true;
+                        existing.role = "main-lr".into();
+                    } else if existing.role == "main-lr" {
+                        existing.role = "aux".into();
+                    }
+                    existing.matrix_sends_db.resize(in_count, -96.0);
+                    self.zones.push(existing);
+                } else {
+                    self.zones.push(ZoneModel::from_hardware_device(
+                        idx_next, dev, is_primary, in_count,
+                    ));
+                }
             }
         }
     }
@@ -1393,10 +1608,38 @@ impl ConsoleState {
         for z in &mut self.zones {
             if z.hardware_output_id == endpoint_id {
                 z.routed_enabled = true;
-                z.role = "main-lr".into();
+                let keep_discrete_role = discrete_channel_prefix(&z.output_channel_pair)
+                    .map(|p| p != "ch-1-" && p != "ch-2-")
+                    .unwrap_or(false);
+                if !keep_discrete_role {
+                    z.role = "main-lr".into();
+                }
             } else if z.role == "main-lr" {
                 z.role = "aux".into();
             }
+        }
+    }
+
+    pub fn auto_select_obs_virtual_cable(&mut self, devices: &[EngineDeviceInfo]) -> Option<String> {
+        let matched = devices.iter().find(|d| {
+            if d.direction != "render" {
+                return false;
+            }
+            let l = d.label.to_ascii_lowercase();
+            l.contains("cable input")
+                || l.contains("vb-audio")
+                || l.contains("vbaudio")
+                || l.contains("voicemeeter")
+                || l.contains("virtual audio")
+                || l.contains("blackhole")
+                || l.contains("obs")
+        });
+        if let Some(dev) = matched {
+            self.stream_endpoint_id = Some(dev.id.clone());
+            self.stream_enabled = true;
+            Some(dev.label.clone())
+        } else {
+            None
         }
     }
     pub fn ensure_vca_defaults(&mut self) {
@@ -1518,10 +1761,24 @@ impl ConsoleState {
         }
         if scope.output_eq_xover || scope.routing_matrix {
             for (idx, z) in self.zones.iter_mut().enumerate() {
+                let z_prefix = discrete_channel_prefix(&z.output_channel_pair);
                 let src = mem
                     .zones
                     .iter()
-                    .find(|mz| !mz.hardware_output_id.is_empty() && mz.hardware_output_id == z.hardware_output_id)
+                    .find(|mz| {
+                        !mz.hardware_output_id.is_empty()
+                            && mz.hardware_output_id == z.hardware_output_id
+                            && match (&z_prefix, discrete_channel_prefix(&mz.output_channel_pair)) {
+                                (Some(a), Some(b)) => a == &b,
+                                _ => mz.output_channel_pair == z.output_channel_pair,
+                            }
+                    })
+                    .or_else(|| {
+                        mem.zones.iter().find(|mz| {
+                            !mz.hardware_output_id.is_empty()
+                                && mz.hardware_output_id == z.hardware_output_id
+                        })
+                    })
                     .or_else(|| mem.zones.get(idx));
                 if let Some(sz) = src {
                     if scope.output_eq_xover {
@@ -1556,6 +1813,7 @@ impl ConsoleState {
                         z.limiter_enabled = sz.limiter_enabled;
                         z.limiter_ceiling_db = sz.limiter_ceiling_db;
                         z.delay_ms = sz.delay_ms;
+                        z.delay_locked = sz.delay_locked;
                         z.level_db = sz.level_db;
                     }
                     if scope.routing_matrix {
@@ -1853,8 +2111,16 @@ impl ConsoleState {
             .zones
             .iter()
             .map(|z| {
-                let output_jack_id = if !z.output_channel_pair.is_empty() {
-                    if let Some(rest) = z.output_channel_pair.strip_prefix("channels-") {
+                let is_primary = z.hardware_output_id == self.output_endpoint_id;
+                let active_route = is_primary || z.routed_enabled;
+                let output_jack_id = if active_route && !z.output_channel_pair.is_empty() {
+                    if let Some(rest) = z.output_channel_pair.strip_prefix("ch-") {
+                        if let Some(ch_str) = rest.split('-').next() {
+                            if let Ok(ch_num) = ch_str.parse::<u16>() {
+                                required_multichannels = required_multichannels.max(ch_num);
+                            }
+                        }
+                    } else if let Some(rest) = z.output_channel_pair.strip_prefix("channels-") {
                         if let Some((a, b)) = rest.split_once('-') {
                             if let (Ok(ca), Ok(cb)) = (a.parse::<u16>(), b.parse::<u16>()) {
                                 required_multichannels = required_multichannels.max(ca.max(cb) + 1);
@@ -1867,8 +2133,6 @@ impl ConsoleState {
                 } else {
                     None
                 };
-                let is_primary = z.hardware_output_id == self.output_endpoint_id;
-                let active_route = is_primary || z.routed_enabled;
                 SpeakerZone {
                     id: z.id.clone(),
                     name: z.name.clone(),
@@ -2046,7 +2310,17 @@ impl ConsoleState {
                 talkback_active: self.talkback_active,
                 emergency_mute: self.emergency_mute,
                 output_endpoint_id: out_ep.clone(),
-                stream_endpoint_id: None,
+                stream_endpoint_id: if self.stream_enabled {
+                    self.stream_endpoint_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && *s != "none")
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                },
+                stream_enabled: self.stream_enabled,
+                stream_gain_db: self.stream_gain_db,
+                stream_limiter_ceiling_db: self.stream_limiter_ceiling_db,
                 raw_output: RawOutputConfig {
                     enabled: self.exclusive_mode || out_ep.is_some() || required_multichannels > 2,
                     endpoint_id: out_ep,
@@ -2089,6 +2363,15 @@ impl ConsoleState {
                     1.0
                 };
                 parsed.spectrum_mode = parsed.spectrum_mode.min(2);
+                if parsed.record_dir.trim().is_empty() {
+                    parsed.record_dir = default_record_dir();
+                }
+                if parsed.obs_host.trim().is_empty() {
+                    parsed.obs_host = default_obs_host();
+                }
+                if parsed.obs_port == 0 {
+                    parsed.obs_port = default_obs_port();
+                }
                 parsed.ensure_vca_defaults();
                 return parsed;
             }

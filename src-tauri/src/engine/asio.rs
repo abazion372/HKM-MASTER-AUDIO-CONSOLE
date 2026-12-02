@@ -767,6 +767,7 @@ mod win64_asio {
                             primary_channels: use_out,
                             aux: vec![Vec::with_capacity(buf_size); sink_count],
                             stream: Vec::with_capacity(buf_size),
+                            ..Default::default()
                         },
                         dither: TpdfDither::new(true),
                         stop: stop2.clone(),

@@ -278,7 +278,7 @@ mod tests {
         let pk = decode_minisign_pubkey().expect("HKM Minisign Ed25519 public key must decode");
         let _ = pk;
         let cur = parse_version(CURRENT_VERSION).expect("current version valid semver");
-        let next = parse_version("v2.1.0").expect("remote version valid semver");
+        let next = parse_version("v99.0.0").expect("remote version valid semver");
         assert!(next > cur);
     }
 }

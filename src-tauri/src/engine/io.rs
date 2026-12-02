@@ -72,10 +72,20 @@ fn enumerate_devices_mta_inner() -> Vec<EngineDeviceInfo> {
             let (Ok(id), Ok(label)) = (device.get_id(), device.get_friendlyname()) else {
                 continue;
             };
-            let (channels, sample_rate) = device
+            let fmt_ch = device
                 .get_device_format()
-                .map(|fmt| (fmt.get_nchannels() as u32, fmt.get_samplespersec()))
-                .unwrap_or((2, 48_000));
+                .map(|fmt| (fmt.get_nchannels() as u32, fmt.get_samplespersec()));
+            let mix_fmt = device.get_iaudioclient().ok().and_then(|c| {
+                c.get_mixformat()
+                    .ok()
+                    .map(|fmt| (fmt.get_nchannels() as u32, fmt.get_samplespersec()))
+            });
+            let (channels, sample_rate) = match (fmt_ch, mix_fmt) {
+                (Ok((c1, r1)), Some((c2, r2))) => (c1.max(c2), r1.max(r2)),
+                (Ok(v), None) => v,
+                (Err(_), Some(v)) => v,
+                (Err(_), None) => (2, 48_000),
+            };
             out.push(EngineDeviceInfo {
                 id: id.clone(),
                 label,
@@ -215,6 +225,7 @@ pub(super) enum PrimaryHotCmd {
     AddSink(SinkWorker, String),
     RemoveSink(String),
     SetStreamSink(Option<SinkWorker>),
+    SetRecorder(Option<super::recorder::RecorderTap>),
 }
 
 pub struct PrimaryHandle {
@@ -270,12 +281,19 @@ impl MmcssGuard {
         const THREAD_POWER_THROTTLING: u32 = 1;
         const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
         const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+        const THREAD_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+        const AVRT_PRIORITY_CRITICAL: i32 = 2;
 
         #[repr(C)]
         struct ThreadPowerThrottlingState {
             version: u32,
             control_mask: u32,
             state_mask: u32,
+        }
+
+        #[link(name = "avrt")]
+        extern "system" {
+            fn AvSetMmThreadPriority(avrt_handle: isize, priority: i32) -> i32;
         }
 
         extern "system" {
@@ -290,21 +308,32 @@ impl MmcssGuard {
         }
 
         // Belt-and-suspenders: opt this real-time audio thread out of Windows 11
-        // ThreadPowerThrottling (EcoQoS) and pin it to TIME_CRITICAL priority so
-        // foreground app launches can NEVER starve WASAPI/ASIO wakeups.
+        // ThreadPowerThrottling (EcoQoS + Timer Throttling) and pin it to
+        // TIME_CRITICAL + AVRT_PRIORITY_CRITICAL so foreground bursts & charger
+        // AC/DC transitions NEVER starve WASAPI/ASIO wakeups.
         unsafe {
             let th = GetCurrentThread();
-            let throttle = ThreadPowerThrottlingState {
+            let mut throttle = ThreadPowerThrottlingState {
                 version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-                control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED
+                    | THREAD_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
                 state_mask: 0,
             };
-            let _ = SetThreadInformation(
+            if SetThreadInformation(
                 th,
                 THREAD_POWER_THROTTLING,
                 (&throttle as *const ThreadPowerThrottlingState).cast(),
                 core::mem::size_of::<ThreadPowerThrottlingState>() as u32,
-            );
+            ) == 0
+            {
+                throttle.control_mask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+                let _ = SetThreadInformation(
+                    th,
+                    THREAD_POWER_THROTTLING,
+                    (&throttle as *const ThreadPowerThrottlingState).cast(),
+                    core::mem::size_of::<ThreadPowerThrottlingState>() as u32,
+                );
+            }
             let _ = SetThreadPriority(th, THREAD_PRIORITY_TIME_CRITICAL);
         }
 
@@ -316,7 +345,12 @@ impl MmcssGuard {
         // The returned MMCSS handle is owned by `MmcssGuard` and reverted in `Drop` on the
         // same thread before exit.
         match unsafe { AvSetMmThreadCharacteristicsW(taskname, &mut idx) } {
-            Ok(handle) if !handle.is_invalid() => Some(MmcssGuard { handle }),
+            Ok(handle) if !handle.is_invalid() => {
+                unsafe {
+                    let _ = AvSetMmThreadPriority(handle.0 as isize, AVRT_PRIORITY_CRITICAL);
+                }
+                Some(MmcssGuard { handle })
+            }
             _ => None,
         }
     }
@@ -698,8 +732,9 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
             wasapi::Direction::Render,
             wasapi::StreamMode::EventsShared {
                 autoconvert: false,
-                // Request Windows minimum shared event period (10 ms) for ultra-tight live feel!
-                buffer_duration_hns: 100_000,
+                // 40 ms shared DMA buffer absorbs Windows AC/DC power-transition DPC
+                // spikes and heavy background app bursts cleanly without interfering!
+                buffer_duration_hns: 400_000,
             },
             None,
         )
@@ -722,8 +757,17 @@ fn open_render(
     channels_hint: Option<u16>,
     sample_rate_hint: Option<u32>,
 ) -> Result<OpenStream, String> {
+    let want_ch = channels_hint.unwrap_or(2) as usize;
     if !exclusive {
-        return open_render_shared(endpoint_id);
+        match open_render_shared(endpoint_id) {
+            Ok(s) if want_ch <= 2 || s.format.channels >= want_ch => return Ok(s),
+            Ok(_shared_too_narrow) => {
+                // Card has discrete 5.1/7.1 outputs configured, while Windows Shared mixformat
+                // is stereo. Fall through cleanly to negotiate multichannel Exclusive mode, and
+                // auto-fallback to shared if another app holds Exclusive lock.
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     // Exclusive: negotiate f32 -> 24-in-32 -> 16-bit; auto-fallback to Shared if unavailable!
@@ -832,17 +876,19 @@ pub(crate) struct ResamplerFeed {
     capacity: usize,
     frames_since_pll: usize,
     pll_interval: usize,
+    avg_occ: f64,
+    integrator: f64,
 }
 
 impl ResamplerFeed {
     pub(crate) fn new(from_rate: u32, to_rate: u32, capacity: usize) -> Self {
         let from_sr = from_rate.max(8000);
         let to_sr = to_rate.max(8000) as usize;
-        // Tight 16 ms target ring fill: 100% live sync with input + zero-crackle spike resilience!
+        // Tight 16 ms target ring fill locked within ±1.0 ms by damped PI-PLL!
         let target = (to_sr * 16 / 1000).max(256);
-        let deadband = (to_sr * 8 / 1000).max(128); // [8 ms, 24 ms] bit-exact 1:1 passthrough deadband
+        let deadband = (to_sr / 1000).max(32); // ±1.0 ms tight stage-lock deadband
         let max_occ = (to_sr * 55 / 1000).max(target * 3).min(capacity.saturating_sub(256));
-        let pll_interval = (to_sr / 4).max(4096); // update PLL gently (~4 Hz)
+        let pll_interval = (to_sr / 8).max(2048); // update PI-PLL gently (~8 Hz)
 
         let mode = if from_sr == to_rate.max(8000) {
             ResamplerMode::Matched {
@@ -893,6 +939,8 @@ impl ResamplerFeed {
             capacity,
             frames_since_pll: 0,
             pll_interval,
+            avg_occ: target as f64,
+            integrator: 0.0,
         }
     }
 
@@ -944,16 +992,27 @@ impl ResamplerFeed {
             self.frames_since_pll = 0;
         }
 
-        // Compute negative-feedback target ratio before mutably borrowing `self.mode`
-        let matched_out_ratio = if update_pll {
-            self.negative_feedback_ratio(occ, 0.0006)
+        // Compute negative-feedback PI-PLL target ratio before mutably borrowing `self.mode`
+        let (matched_out_ratio, sinc_out_ratio) = if update_pll {
+            self.avg_occ = self.avg_occ * 0.75 + (occ as f64) * 0.25;
+            let err = self.avg_occ - self.target as f64;
+            let prop_m = if err.abs() <= self.deadband as f64 {
+                0.0
+            } else {
+                let excess = if err > 0.0 {
+                    err - self.deadband as f64
+                } else {
+                    err + self.deadband as f64
+                };
+                let norm = (excess / (self.target as f64)).clamp(-1.0, 1.0);
+                self.integrator = (self.integrator - norm * 0.00012).clamp(-0.0015, 0.0015);
+                -norm * 0.0008
+            };
+            let m_ratio = (1.0 + prop_m + self.integrator).clamp(1.0 - 0.0015, 1.0 + 0.0015);
+            let s_ratio = self.negative_feedback_ratio(occ, 0.002);
+            (m_ratio, s_ratio)
         } else {
-            1.0
-        };
-        let sinc_out_ratio = if update_pll {
-            self.negative_feedback_ratio(occ, 0.002)
-        } else {
-            1.0
+            (1.0, 1.0)
         };
 
         match &mut self.mode {
@@ -1434,7 +1493,11 @@ pub fn start_primary(
                     primary_channels: init_channels,
                     aux: vec![Vec::with_capacity(max_chunk_frames); sinks.len().max(1)],
                     stream: Vec::with_capacity(max_chunk_frames),
+                    record_tap_enabled: false,
+                    pre_tap: Vec::with_capacity(max_chunk_frames),
+                    post_tap: Vec::with_capacity(max_chunk_frames),
                 };
+                let mut recorder_tap: Option<super::recorder::RecorderTap> = None;
 
                 while !stop2.load(Ordering::Acquire) {
                     let stream = match stream_opt.take() {
@@ -1654,6 +1717,9 @@ pub fn start_primary(
                                 PrimaryHotCmd::SetStreamSink(opt) => {
                                     stream_sink = opt;
                                 }
+                                PrimaryHotCmd::SetRecorder(opt) => {
+                                    recorder_tap = opt;
+                                }
                             }
                         }
                         if hot_changed {
@@ -1776,6 +1842,9 @@ pub fn start_primary(
                                 a.clear();
                             }
                             out.stream.clear();
+                            out.record_tap_enabled = recorder_tap.is_some();
+                            out.pre_tap.clear();
+                            out.post_tap.clear();
                             let dsp_ok =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     graph.process_period(
@@ -1856,6 +1925,18 @@ pub fn start_primary(
                                 }
                             }
 
+                            // Step 6b: Push studio WAV recorder lock-free ring tap (zero disk I/O here!)
+                            if dsp_ok {
+                                if let Some(tap) = recorder_tap.as_mut() {
+                                    let block = match tap.source {
+                                        super::recorder::RecordSource::MasterMix => &out.post_tap,
+                                        super::recorder::RecordSource::StreamBus => &out.stream,
+                                        super::recorder::RecordSource::PreDspRaw => &out.pre_tap,
+                                    };
+                                    tap.push_block(block);
+                                }
+                            }
+
                             // Step 7: Lock-free callback timing & deadline telemetry
                             let exec_us =
                                 cb_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
@@ -1927,21 +2008,21 @@ pub fn start_primary(
 // 24/7 Multi-Output Sink Resampler & Negative-Feedback Clock-Drift PLL
 // ---------------------------------------------------------------------------
 
-/// Continuous multi-output clock-locking resampler for secondary/aux/OBS DACs.
-/// - When `src_rate == dst_rate` and buffer fill is inside `[14 ms, 34 ms]`:
-///   exact 1:1 bit-transparent zero-CPU passthrough (`step == 1.0`).
-/// - When two separate physical DACs drift (+50..-80 ppm) over 24/7 operation:
-///   gently trims read rate by up to ±0.15% using 4-point Cubic Hermite interpolation
-///   so the ring stays locked around `24 ms` with ZERO underrun volume drops and ZERO
-///   overrun frame drops!
-/// - When `src_rate != dst_rate` (e.g., 48 kHz primary + 44.1 kHz Bluetooth/HDMI aux):
-///   smoothly converts sample rates in real time with zero pitch shift or distortion.
+/// Persistent static-stage multi-output clock-locking resampler (PI-PLL).
+/// - Locks secondary/aux/OBS DAC ring occupancy tightly around `20.0 ms`
+///   within a `±0.25 ms` (±12 samples @ 48 kHz) deadband.
+/// - Learns exact quartz crystal ppm offset (`integrator`) between physical DACs
+///   so static stage speaker time-alignment NEVER drifts over hours of live use.
+/// - Converts arbitrary sample rates (`44.1k <-> 48k <-> 96k`) in real time with
+///   zero pitch shift, underruns, or frame drops.
 pub(crate) struct SinkResampler {
     hist: [(f32, f32); 4],
     phase: f64,
     step: f64,
     primed: bool,
     pll_frames: usize,
+    avg_occ: f64,
+    integrator: f64,
 }
 
 impl SinkResampler {
@@ -1952,6 +2033,8 @@ impl SinkResampler {
             step: 1.0,
             primed: false,
             pll_frames: 0,
+            avg_occ: 0.0,
+            integrator: 0.0,
         }
     }
 
@@ -1961,6 +2044,17 @@ impl SinkResampler {
         self.step = 1.0;
         self.primed = false;
         self.pll_frames = 0;
+        self.avg_occ = 0.0;
+        self.integrator = 0.0;
+    }
+
+    /// Re-prime interpolation state while preserving learned quartz crystal ppm drift!
+    pub(crate) fn reset_keep_drift(&mut self) {
+        self.hist = [(0.0, 0.0); 4];
+        self.phase = 0.0;
+        self.primed = false;
+        self.pll_frames = 0;
+        self.avg_occ = 0.0;
     }
 
     #[inline(always)]
@@ -1969,6 +2063,47 @@ impl SinkResampler {
         self.hist[1] = self.hist[2];
         self.hist[2] = self.hist[3];
         self.hist[3] = s;
+    }
+
+    fn update_pll_post_pull(&mut self, post_occ: usize, src_sr: f64, dst_sr: f64, base_step: f64, frames: usize) {
+        let target_f = (src_sr * 0.020).round(); // 20.0 ms persistent post-pull buffer lock center
+        let deadband_f = (src_sr * 0.00025).max(8.0); // ±0.25 ms (±12 samples @ 48 kHz)
+        self.pll_frames += frames;
+        let pll_period = (dst_sr / 20.0) as usize;
+        if self.pll_frames < pll_period.max(256) {
+            return;
+        }
+        self.pll_frames = 0;
+        let occ = post_occ as f64;
+        self.avg_occ = if self.avg_occ <= 0.0 {
+            occ
+        } else {
+            self.avg_occ * 0.6 + occ * 0.4
+        };
+        let err = self.avg_occ - target_f;
+        let trim = if err.abs() <= deadband_f {
+            // Locked within ±0.25 ms: HOLD the learned quartz drift offset!
+            self.integrator
+        } else {
+            let excess_ms = (if err > 0.0 {
+                err - deadband_f
+            } else {
+                err + deadband_f
+            }) / (src_sr / 1000.0);
+            let p_term = (excess_ms * 0.0012).clamp(-0.0020, 0.0020);
+            self.integrator = (self.integrator + excess_ms * 0.00012).clamp(-0.0020, 0.0020);
+            (p_term + self.integrator).clamp(-0.0025, 0.0025)
+        };
+        let desired_step = base_step * (1.0 + trim);
+        self.step = self.step * 0.5 + desired_step * 0.5;
+        if (base_step - 1.0).abs() < 1e-6
+            && self.integrator.abs() < 1e-6
+            && err.abs() <= deadband_f
+            && (self.step - 1.0).abs() < 1e-6
+        {
+            self.step = 1.0;
+            self.phase = 0.0;
+        }
     }
 
     /// Pull `frames` stereo samples at `dst_rate` from `cons` (fed at `src_rate`),
@@ -1984,10 +2119,8 @@ impl SinkResampler {
         let src_sr = src_rate.max(8000) as f64;
         let dst_sr = dst_rate.max(8000) as f64;
         let base_step = src_sr / dst_sr;
-        let target = (src_sr * 0.020).round() as usize; // 20 ms clock-jitter resilient lock center
-        let deadband = (src_sr * 0.008).round() as usize; // [12 ms, 28 ms] 1:1 deadband
 
-        // Prime 4-sample Cubic Hermite history once on startup
+        // Prime 4-sample Cubic Hermite history once on startup (retaining learned quartz offset)
         if !self.primed {
             if cons.slots() < 4 {
                 return 0;
@@ -1997,36 +2130,10 @@ impl SinkResampler {
                     self.push_hist(s);
                 }
             }
-            self.step = base_step;
+            self.avg_occ = cons.slots().saturating_sub(frames) as f64;
+            self.step = base_step * (1.0 + self.integrator);
             self.phase = 0.0;
             self.primed = true;
-        }
-
-        // Update negative-feedback PLL gently (~8 Hz) to keep 24/7 fill locked at target!
-        self.pll_frames += frames;
-        let pll_period = (dst_sr / 8.0) as usize;
-        if self.pll_frames >= pll_period.max(256) {
-            self.pll_frames = 0;
-            let occ = cons.slots();
-            let err = occ as f64 - target as f64;
-            let trim = if err.abs() <= deadband as f64 {
-                0.0
-            } else {
-                let excess = if err > 0.0 {
-                    err - deadband as f64
-                } else {
-                    err + deadband as f64
-                };
-                // Positive excess (too full) -> step > base_step (consume faster!)
-                // Negative excess (too empty) -> step < base_step (consume slower!)
-                (excess / target.max(1) as f64).clamp(-1.0, 1.0) * 0.0015
-            };
-            let desired_step = base_step * (1.0 + trim);
-            self.step = self.step * 0.8 + desired_step * 0.2;
-            if (base_step - 1.0).abs() < 1e-6 && (self.step - 1.0).abs() < 5e-5 {
-                self.step = 1.0;
-                self.phase = 0.0;
-            }
         }
 
         // Exact 1:1 bit-transparent fast path when rates match and PLL is centered!
@@ -2040,7 +2147,11 @@ impl SinkResampler {
                     break;
                 }
             }
-            return out.len();
+            let got = out.len();
+            if got == frames {
+                self.update_pll_post_pull(cons.slots(), src_sr, dst_sr, base_step, frames);
+            }
+            return got;
         }
 
         // Smooth 4-point Cubic Hermite interpolation (24/7 drift lock + 48k<->44.1k SRC!)
@@ -2071,7 +2182,11 @@ impl SinkResampler {
             out.push((l, r));
             self.phase += self.step;
         }
-        out.len()
+        let got = out.len();
+        if got == frames {
+            self.update_pll_post_pull(cons.slots(), src_sr, dst_sr, base_step, frames);
+        }
+        got
     }
 }
 
@@ -2148,8 +2263,8 @@ pub fn start_sink(
                     };
                     let sink_sr = stream.format.sample_rate.max(8000);
                     let src_sr_init = plane.target_engine_rate.load(Ordering::Relaxed).max(8000) as usize;
-                    let min_prebuf = (src_sr_init * 16 / 1000).max(480);
                     let target_fill = (src_sr_init * 20 / 1000).max(512);
+                    let min_prebuf = target_fill; // Re-center straight to exact 20.0 ms stage lock!
                     let hard_overrun = (src_sr_init * 80 / 1000).max(target_fill * 3);
                     // Flush stale sink frames before starting so aux/stream sinks stay 100% in sync!
                     let stale = cons.slots();
@@ -2160,7 +2275,7 @@ pub fn start_sink(
                             }
                         }
                     }
-                    resampler.reset();
+                    resampler.reset_keep_drift();
                     state.prebuffered = cons.slots() >= min_prebuf;
                     state.needs_fade_in = true;
                     if stream.client.start_stream().is_err() {
@@ -2206,7 +2321,7 @@ pub fn start_sink(
                                         break;
                                     }
                                 }
-                                resampler.reset();
+                                resampler.reset_keep_drift();
                                 state.needs_fade_in = true;
                                 avail = cons.slots();
                             }
@@ -2231,7 +2346,7 @@ pub fn start_sink(
                                     chunk.resize(frames, (0.0, 0.0));
                                     state.prebuffered = false;
                                     state.needs_fade_in = true;
-                                    resampler.reset();
+                                    resampler.reset_keep_drift();
                                 }
                             }
 

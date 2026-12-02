@@ -24,6 +24,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PKG_PATH = join(ROOT, 'package.json');
 const TAURI_CONF_PATH = join(ROOT, 'src-tauri', 'tauri.conf.json');
 const CARGO_TOML_PATH = join(ROOT, 'src-tauri', 'Cargo.toml');
+const NATIVE_CARGO_TOML_PATH = join(ROOT, 'src-native', 'Cargo.toml');
+const NATIVE_NSI_PATH = join(ROOT, 'src-native', 'installer', 'hkm-v2-setup.nsi');
 const MENU_BAR_PATH = join(ROOT, 'src', 'hkm', 'components', 'AppMenuBar.tsx');
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/;
@@ -74,7 +76,23 @@ function main() {
   );
   writeFileSync(CARGO_TOML_PATH, cargoUpdated, 'utf8');
 
-  // 4. src/hkm/components/AppMenuBar.tsx
+  // 4. src-native/Cargo.toml
+  const nativeCargoRaw = readFileSync(NATIVE_CARGO_TOML_PATH, 'utf8');
+  const nativeCargoUpdated = nativeCargoRaw.replace(
+    /(\[package\][\s\S]*?\nversion\s*=\s*)"[^"]+"/,
+    `$1"${nextVersion}"`
+  );
+  writeFileSync(NATIVE_CARGO_TOML_PATH, nativeCargoUpdated, 'utf8');
+
+  // 5. src-native/installer/hkm-v2-setup.nsi
+  const nsiRaw = readFileSync(NATIVE_NSI_PATH, 'utf8');
+  const nsiUpdated = nsiRaw.replace(
+    /!define APP_VERSION "[^"]+"/,
+    `!define APP_VERSION "${nextVersion}"`
+  );
+  writeFileSync(NATIVE_NSI_PATH, nsiUpdated, 'utf8');
+
+  // 6. src/hkm/components/AppMenuBar.tsx
   const menuRaw = readFileSync(MENU_BAR_PATH, 'utf8');
   const menuUpdated = menuRaw.replace(
     /export const APP_VERSION = '[^']+';/,
@@ -86,6 +104,8 @@ function main() {
   console.log('  - package.json');
   console.log('  - src-tauri/tauri.conf.json');
   console.log('  - src-tauri/Cargo.toml');
+  console.log('  - src-native/Cargo.toml');
+  console.log('  - src-native/installer/hkm-v2-setup.nsi');
   console.log('  - src/hkm/components/AppMenuBar.tsx');
 
   if (shouldTag) {
@@ -96,6 +116,8 @@ function main() {
         'package.json',
         'src-tauri/tauri.conf.json',
         'src-tauri/Cargo.toml',
+        'src-native/Cargo.toml',
+        'src-native/installer/hkm-v2-setup.nsi',
         'src/hkm/components/AppMenuBar.tsx',
       ],
       { cwd: ROOT, stdio: 'inherit' }

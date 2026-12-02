@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 static HIGH_RES_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static POWER_REQ_HANDLE: Mutex<Option<isize>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // Single-instance guard (prevents two consoles fighting over WASAPI devices!)
@@ -152,7 +153,7 @@ pub fn set_realtime_audio_hardening(active: bool) {
     #[cfg(windows)]
     {
         use windows::Win32::System::Power::{
-            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+            SetThreadExecutionState, ES_AWAYMODE_REQUIRED, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
         };
         use windows::Win32::System::Threading::{
             GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
@@ -163,12 +164,23 @@ pub fn set_realtime_audio_hardening(active: bool) {
         const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
         const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
         const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+        const POWER_REQUEST_SYSTEM_REQUIRED: i32 = 1;
+        const POWER_REQUEST_EXECUTION_REQUIRED: i32 = 3;
+        const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+        const POWER_REQUEST_CONTEXT_SIMPLE_STRING: u32 = 0x1;
 
         #[repr(C)]
         struct ProcessPowerThrottlingState {
             version: u32,
             control_mask: u32,
             state_mask: u32,
+        }
+
+        #[repr(C)]
+        struct ReasonContext {
+            version: u32,
+            flags: u32,
+            simple_reason_string: *const u16,
         }
 
         #[link(name = "winmm")]
@@ -184,15 +196,46 @@ pub fn set_realtime_audio_hardening(active: bool) {
                 process_information: *const core::ffi::c_void,
                 process_information_size: u32,
             ) -> i32;
+            fn PowerCreateRequest(context: *const ReasonContext) -> isize;
+            fn PowerSetRequest(power_request: isize, request_type: i32) -> i32;
+            fn PowerClearRequest(power_request: isize, request_type: i32) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
         }
 
         unsafe {
             let flags = if active {
-                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
             } else {
                 ES_CONTINUOUS
             };
             let _ = SetThreadExecutionState(flags);
+
+            // Pin / release Win32 Power Request so Windows 11 Modern Standby (S0ix) and
+            // charger AC/Battery swaps NEVER down-clock audio worker cores.
+            if let Ok(mut slot) = POWER_REQ_HANDLE.lock() {
+                if active {
+                    if slot.is_none() {
+                        let reason: Vec<u16> = "HKM Pro Audio Real-Time DSP\0".encode_utf16().collect();
+                        let ctx = ReasonContext {
+                            version: POWER_REQUEST_CONTEXT_VERSION,
+                            flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                            simple_reason_string: reason.as_ptr(),
+                        };
+                        let h = PowerCreateRequest(&ctx);
+                        if h != 0 && h != -1 {
+                            let _ = PowerSetRequest(h, POWER_REQUEST_SYSTEM_REQUIRED);
+                            let _ = PowerSetRequest(h, POWER_REQUEST_EXECUTION_REQUIRED);
+                            *slot = Some(h);
+                        }
+                    } else if let Some(h) = *slot {
+                        let _ = PowerSetRequest(h, POWER_REQUEST_EXECUTION_REQUIRED);
+                    }
+                } else if let Some(h) = slot.take() {
+                    let _ = PowerClearRequest(h, POWER_REQUEST_EXECUTION_REQUIRED);
+                    let _ = PowerClearRequest(h, POWER_REQUEST_SYSTEM_REQUIRED);
+                    let _ = CloseHandle(h);
+                }
+            }
 
             let proc = GetCurrentProcess();
             let mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
@@ -227,6 +270,36 @@ pub fn set_realtime_audio_hardening(active: bool) {
     #[cfg(not(windows))]
     {
         let _ = active;
+    }
+}
+
+/// Returns current AC power line status (`0` = Battery, `1` = Plugged In / AC, `None` = unknown).
+pub fn current_ac_line_status() -> Option<u8> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemPowerStatus {
+            ac_line_status: u8,
+            battery_flag: u8,
+            battery_life_percent: u8,
+            system_status_flag: u8,
+            battery_life_time: u32,
+            battery_full_life_time: u32,
+        }
+        extern "system" {
+            fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+        }
+        unsafe {
+            let mut st = std::mem::zeroed::<SystemPowerStatus>();
+            if GetSystemPowerStatus(&mut st) != 0 && st.ac_line_status <= 1 {
+                return Some(st.ac_line_status);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -329,7 +402,7 @@ impl SourceIsolation {
                     let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*g {
                         let (ng, _) = cvar
-                            .wait_timeout(g, Duration::from_millis(750))
+                            .wait_timeout(g, Duration::from_millis(250))
                             .unwrap_or_else(|e| e.into_inner());
                         g = ng;
                         if *g {

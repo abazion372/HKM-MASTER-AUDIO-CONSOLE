@@ -11,11 +11,13 @@ Unicode true
 !include "FileFunc.nsh"
 
 !define APP_NAME "HKM Audio System"
-!define APP_VERSION "2.0.0"
+!ifndef APP_VERSION
+  !define APP_VERSION "2.1.0"
+!endif
 !define APP_PUBLISHER "HKM Audio Systems"
 !define APP_EXE "hkm-audio-system.exe"
 !ifndef OUT_FILE
-  !define OUT_FILE "..\target\release\bundle\HKM Audio System_2.0.0_x64-setup.exe"
+  !define OUT_FILE "..\target\release\bundle\HKM Audio System_${APP_VERSION}_x64-setup.exe"
 !endif
 !ifndef SRC_EXE
   !define SRC_EXE "..\target\release\${APP_EXE}"

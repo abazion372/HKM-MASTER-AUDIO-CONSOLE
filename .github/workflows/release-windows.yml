@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Optional release tag (e.g. v0.2.35) when triggered manually'
+        description: 'Optional release tag (e.g. v2.1.0) when triggered manually'
         required: false
         default: ''
 
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   release-windows:
-    name: Build Windows x64 NSIS Installer
+    name: Build Pure Native x64 NSIS Installer
     runs-on: windows-latest
 
     steps:
@@ -36,48 +36,66 @@ jobs:
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: x86_64-pc-windows-msvc
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: './src-native -> target'
 
-      - name: Install dependencies
-        run: bun install
+      - name: Verify Rust DSP & Native UI checks
+        run: |
+          cargo clippy --manifest-path src-native/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path src-native/Cargo.toml -- --test-threads=1
 
-      - name: Fetch bundled Bun server runtime (hkm-server.exe)
-        run: npm run desktop:fetch-server
+      - name: Build Pure Native x64 Release Binary
+        run: cargo build --manifest-path src-native/Cargo.toml --release
 
-      - name: Build Next.js standalone server & prepare desktop bundle
-        run: npm run build
-
-      - name: Build Tauri Windows NSIS Installer
-        uses: tauri-apps/tauri-action@v0
+      - name: Compile NSIS Installer & Sign for Auto-Updater
+        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'HKM Audio System ${{ github.ref_name }}'
-          releaseBody: |
-            ## HKM Audio System — v1.4.2 · Zero-Restart Live-Service Audio Stability
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or -not $tag.StartsWith("v")) {
+            $tag = "${{ inputs.tag_name }}"
+          }
+          $ver = $tag.TrimStart("v")
+          $setupName = "HKM Audio System_${ver}_x64-setup.exe"
+          $assetName = "HKM.Audio.System_${ver}_x64-setup.exe"
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
+          $outFile = (Resolve-Path "dist-release").Path + "\$setupName"
+          $makensis = @(
+            "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe",
+            "C:\Program Files (x86)\NSIS\makensis.exe",
+            "C:\Program Files\NSIS\makensis.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $makensis) { throw "makensis.exe not found" }
 
-            ### Stability & Self-Healing Upgrades in v1.4.2
-            - **Zero-Restart Self-Healing Audio Watchdog:** Continuous unthrottled 1-second heartbeat monitors `AudioContext` state, hardware audio clock progress (`currentTime` stall detection), `NaN`/`Infinity` DSP poisoning, ended input tracks, and disconnected output sinks — rebuilding or re-acquiring the live audio path in-place with **zero app restart required**.
-            - **Native Rust WASAPI Auto-Reconnect:** Process-loopback capture and shared/exclusive RAW output threads now automatically reconnect after Windows endpoint invalidations (`AUDCLNT_E_DEVICE_INVALIDATED` on USB/HDMI/default-device/sample-rate changes) instead of exiting permanently; exclusive-mode faults fail over cleanly to shared low-latency output.
-            - **Never Loses Audio When Minimized or Behind ProPresenter / OBS:** Disabled WebView2 background throttling & window-occlusion sleep, added Windows `SetThreadExecutionState` + browser Wake Lock while live, and made `Clean Standby Gate` / `Noise Gate` strictly **fail-open** when backgrounded so timers can never trap the PA muted.
-            - **NaN-Proof DSP & AudioWorklets + 1-Click Re-Sync:** Sanitized all AudioWorklet and WASAPI f32 sample paths against non-finite lockups, and added **Audio → Re-Sync Audio Path (Zero Restart)** in the menu bar.
+          & $makensis "/DAPP_VERSION=$ver" "/DSRC_EXE=..\target\release\hkm-audio-system.exe" "/DOUT_FILE=$outFile" "src-native\installer\hkm-v2-setup.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS build failed" }
 
-            ### Included from v1.4.0 – v1.4.1
-            - 6-Stage Real-World Signal Flow Blueprint, 20-Band Per-Output Parametric EQ, Independent HPF/LPF Crossovers, Power Amp Racks, Traceable Bezier Output Patchbay, Slim Unscrollable Hardware Channel Strip, `ChannelFxRack` zero-pedal passthrough fix, automatic `PA ON` unity output, and virtual-cable output-hijack prevention.
-            - Installed v1.4.0 / v1.4.1 desktop apps auto-update cleanly to v1.4.2.
-          releaseDraft: false
-          prerelease: false
+          bun install
+          bunx tauri signer sign $outFile
+          $sig = (Get-Content "${outFile}.sig" -Raw).Trim()
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+          $url = "https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/releases/download/$tag/$assetName"
+          $manifest = @{
+            version = $ver
+            notes = "HKM Audio System $tag — Pure Native 64-Bit Studio & Broadcast Console"
+            pub_date = $pubDate
+            platforms = @{
+              "windows-x86_64" = @{ signature = $sig; url = $url }
+              "windows-x86_64-nsis" = @{ signature = $sig; url = $url }
+            }
+          } | ConvertTo-Json -Depth 4
+          $manifestPath = (Resolve-Path "dist-release").Path + "\latest.json"
+          [System.IO.File]::WriteAllText($manifestPath, $manifest, [System.Text.UTF8Encoding]::new($false))
 
-      - name: Attach Android companion APK to release
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" "public/downloads/HKM-FOH-Companion.apk#HKM FOH Companion (Android APK)" --clobber
+          gh release create $tag --title "HKM Audio System $tag" --notes "Signed release $tag" --latest $outFile "${outFile}.sig" $manifestPath 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload $tag $outFile "${outFile}.sig" $manifestPath --clobber
+          }

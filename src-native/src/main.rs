@@ -12,6 +12,7 @@
 #[path = "../../src-tauri/src/engine/mod.rs"]
 pub mod engine;
 
+mod obs_ws;
 mod state;
 mod theme;
 mod ui_home;
@@ -39,7 +40,7 @@ use ui_shows::render_shows_dashboard;
 use ui_stages::{
     render_workspace_crossover, render_workspace_dsp, render_workspace_inputs,
     render_workspace_output_eq, render_workspace_outputs, render_workspace_routing,
-    CalibrationUiState, SpectrumData, UiSelection,
+    BroadcastUiCtx, CalibrationUiState, SpectrumData, UiSelection,
 };
 use updater::{AutoUpdater, UpdateStatus, CURRENT_VERSION};
 use widgets::*;
@@ -215,6 +216,7 @@ struct HkmNativeConsoleApp {
     ctrl: AudioControlWorker,
     ctrl_busy: bool,
     updater: AutoUpdater,
+    obs_client: obs_ws::ObsClient,
     show_update_modal: bool,
     show_about_modal: bool,
     show_control_room: bool,
@@ -237,6 +239,7 @@ struct HkmNativeConsoleApp {
     hist: OverviewHistory,
     diag: CallbackStats,
     ram_mb: f32,
+    last_ac_status: Option<u8>,
     last_telemetry_at: Instant,
     last_ram_at: Instant,
     config_dirty: bool,
@@ -250,6 +253,7 @@ impl HkmNativeConsoleApp {
         let ctrl = AudioControlWorker::spawn(engine.clone());
         let updater = AutoUpdater::new();
         updater.check_async();
+        let obs_client = obs_ws::ObsClient::new();
         let state = ConsoleState::load_from_disk();
         let ram_mb = win_rt::current_process_ram_mb();
         HkmNativeConsoleApp {
@@ -257,6 +261,7 @@ impl HkmNativeConsoleApp {
             ctrl,
             ctrl_busy: true,
             updater,
+            obs_client,
             show_update_modal: false,
             show_about_modal: false,
             show_control_room: true,
@@ -278,6 +283,7 @@ impl HkmNativeConsoleApp {
             hist: OverviewHistory::default(),
             diag: CallbackStats::default(),
             ram_mb,
+            last_ac_status: win_rt::current_ac_line_status(),
             last_telemetry_at: Instant::now(),
             last_ram_at: Instant::now(),
             config_dirty: false,
@@ -534,9 +540,17 @@ impl HkmNativeConsoleApp {
             self.meters = FastMeters::default();
             self.hist.update_spectrum_bars(&[], &[], false);
         }
-        if self.last_ram_at.elapsed() >= Duration::from_secs(2) {
+        if self.last_ram_at.elapsed() >= Duration::from_secs(1) {
             self.last_ram_at = Instant::now();
             self.ram_mb = win_rt::current_process_ram_mb();
+            let ac_now = win_rt::current_ac_line_status();
+            if ac_now.is_some() && ac_now != self.last_ac_status {
+                self.last_ac_status = ac_now;
+                if self.running {
+                    win_rt::set_realtime_audio_hardening(true);
+                    self.set_toast("Power state changed — real-time audio shield re-locked");
+                }
+            }
         }
         if let Some((_, ts)) = &self.status_toast {
             if ts.elapsed() > Duration::from_secs(4) {
@@ -967,6 +981,11 @@ impl eframe::App for HkmNativeConsoleApp {
                             self.sel.routing_subtab = 1;
                             ui.close_menu();
                         }
+                        if ui.button("Broadcast Stream, WAV REC & OBS Remote").clicked() {
+                            self.tab = ConsoleTab::Routing;
+                            self.sel.routing_subtab = 4;
+                            ui.close_menu();
+                        }
                         if ui.button("Feedback Suppression (AFS Pro)").clicked() {
                             self.tab = ConsoleTab::Dsp;
                             self.sel.dsp_subtab = 4;
@@ -1118,6 +1137,33 @@ impl eframe::App for HkmNativeConsoleApp {
                         if console_tactile_button(ui, &afs_lbl, afs_act, afs_col, false).clicked() {
                             self.tab = ConsoleTab::Dsp;
                             self.sel.dsp_subtab = 4;
+                        }
+                        let rec_snap = self.engine.recorder_status();
+                        let (rec_lbl, rec_act, rec_col) = if rec_snap.active {
+                            let ts = rec_snap.elapsed_sec.max(0.0) as u64;
+                            (
+                                format!("{} {:02}:{:02}", if rec_snap.paused { "PAUSE" } else { "● REC" }, ts / 60, ts % 60),
+                                true,
+                                if rec_snap.paused { ACCENT_AMBER } else { ACCENT_CRIMSON },
+                            )
+                        } else {
+                            ("● REC".to_string(), false, TEXT_MUTED)
+                        };
+                        if console_tactile_button(ui, &rec_lbl, rec_act, rec_col, false).clicked() {
+                            self.tab = ConsoleTab::Routing;
+                            self.sel.routing_subtab = 4;
+                        }
+                        let obs_top = self.obs_client.snapshot();
+                        let (obs_lbl, obs_act, obs_col) = if obs_top.streaming {
+                            ("OBS LIVE".to_string(), true, ACCENT_CRIMSON)
+                        } else if obs_top.connected {
+                            ("OBS LINK".to_string(), true, ACCENT_EMERALD)
+                        } else {
+                            ("OBS".to_string(), false, TEXT_MUTED)
+                        };
+                        if console_tactile_button(ui, &obs_lbl, obs_act, obs_col, false).clicked() {
+                            self.tab = ConsoleTab::Routing;
+                            self.sel.routing_subtab = 4;
                         }
                         if self.state.channels.iter().any(|c| c.solo)
                             && console_tactile_button(ui, "PFL CLR", true, ACCENT_AMBER, self.sel.locked).clicked()
@@ -1299,8 +1345,14 @@ impl eframe::App for HkmNativeConsoleApp {
                 let mut rescan = false;
                 let mut save_now = false;
                 let mut trigger_sweep = false;
+                let mut start_rec = false;
+                let mut toggle_pause_rec = false;
+                let mut stop_rec = false;
+                let mut open_rec_folder = false;
                 let mut navigate_to: Option<ConsoleTab> = None;
                 let mut toast_out: Option<String> = None;
+                let rec_status_snap = self.engine.recorder_status();
+                let obs_status_snap = self.obs_client.snapshot();
 
                 let avail_size = ui.available_size();
                 let need_scroll = self.state.ui_zoom > 1.02
@@ -1432,6 +1484,15 @@ impl eframe::App for HkmNativeConsoleApp {
                             &mut rescan,
                             &mut save_now,
                             &mut trigger_sweep,
+                            BroadcastUiCtx {
+                                rec_status: &rec_status_snap,
+                                obs_status: &obs_status_snap,
+                                obs_client: &self.obs_client,
+                                start_rec: &mut start_rec,
+                                toggle_pause_rec: &mut toggle_pause_rec,
+                                stop_rec: &mut stop_rec,
+                                open_rec_folder: &mut open_rec_folder,
+                            },
                             &mut navigate_to,
                             &mut toast_out,
                         ),
@@ -1480,6 +1541,51 @@ impl eframe::App for HkmNativeConsoleApp {
                 }
                 if trigger_sweep {
                     self.launch_room_sweep();
+                }
+                if start_rec {
+                    match self.engine.start_recording(
+                        std::path::Path::new(&self.state.record_dir),
+                        self.state.record_format,
+                        self.state.record_source,
+                    ) {
+                        Ok(path) => {
+                            if self.state.link_rec_with_obs && obs_status_snap.connected {
+                                self.obs_client.set_recording(true);
+                            }
+                            let _ = self.state.save_to_disk();
+                            self.set_toast(format!("Recording started: {path}"));
+                        }
+                        Err(e) => self.set_toast(e),
+                    }
+                }
+                if toggle_pause_rec {
+                    let next_pause = !rec_status_snap.paused;
+                    self.engine.set_recording_paused(next_pause);
+                    self.set_toast(if next_pause { "Recording paused" } else { "Recording resumed" });
+                }
+                if stop_rec {
+                    match self.engine.stop_recording() {
+                        Ok(st) => {
+                            if self.state.link_rec_with_obs && obs_status_snap.connected {
+                                self.obs_client.set_recording(false);
+                            }
+                            self.set_toast(format!(
+                                "Saved WAV ({:.2} MB, {} drops): {}",
+                                st.bytes_written as f64 / (1024.0 * 1024.0),
+                                st.dropped_frames,
+                                st.file_path
+                            ));
+                        }
+                        Err(e) => self.set_toast(e),
+                    }
+                }
+                if open_rec_folder {
+                    let dir = std::path::PathBuf::from(&self.state.record_dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    }
                 }
                 if let Some(t) = toast_out {
                     self.set_toast(t);

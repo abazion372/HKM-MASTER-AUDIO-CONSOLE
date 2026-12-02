@@ -28,6 +28,7 @@ pub mod io;
 pub mod master;
 pub mod params;
 pub mod rail;
+pub mod recorder;
 pub mod strip;
 #[cfg(test)]
 mod tests;
@@ -60,6 +61,9 @@ pub struct FastMeters {
     pub channel_comp_gr_db: Vec<f32>,
     pub master_gr_db: f32,
     pub limiter_gr_db: f32,
+    pub stream_rms_db: f32,
+    pub stream_peak_db: f32,
+    pub stream_gr_db: f32,
     pub rail_telemetry: HashMap<String, RailMeter>,
     pub underruns: u64,
     pub overruns: u64,
@@ -74,6 +78,8 @@ pub struct NativeEngine {
     active_analyzer: Mutex<Option<Arc<Mutex<Analyzer>>>>,
     /// Last known-good hardware patch snapshot for transactional self-healing rollback.
     last_good_cfg: Mutex<Option<EngineConfig>>,
+    /// Active lossless studio WAV recorder (background writer + lock-free ring).
+    recorder: Mutex<Option<recorder::AudioRecorder>>,
 }
 
 struct RunningEngine {
@@ -126,6 +132,7 @@ impl NativeEngine {
             inner: Mutex::new(None),
             active_analyzer: Mutex::new(None),
             last_good_cfg: Mutex::new(None),
+            recorder: Mutex::new(None),
         })
     }
 
@@ -590,6 +597,7 @@ impl NativeEngine {
 
     /// Stop everything cleanly (audio path stands down; config is kept).
     pub fn stop(&self) -> EngineStatus {
+        let _ = self.stop_recording();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *self
             .active_analyzer
@@ -1112,6 +1120,9 @@ impl NativeEngine {
             channel_comp_gr_db: channel_gr,
             master_gr_db: f(&m.master_gr_db),
             limiter_gr_db: f(&m.limiter_gr_db),
+            stream_rms_db: f(&m.stream_rms_db),
+            stream_peak_db: f(&m.stream_peak_db),
+            stream_gr_db: f(&m.stream_gr_db),
             rail_telemetry: rails,
             underruns: m.underruns.load(Ordering::Relaxed),
             overruns: m.overruns.load(Ordering::Relaxed),
@@ -1153,6 +1164,87 @@ impl NativeEngine {
         s.recoveries = self.plane.recovery_count.load(Ordering::Relaxed);
         s.callback_stats = self.plane.diagnostics.snapshot();
         s
+    }
+
+    // -----------------------------------------------------------------
+    // Studio Lossless WAV Recorder Controls
+    // -----------------------------------------------------------------
+
+    pub fn start_recording(
+        &self,
+        dir: &std::path::Path,
+        format: recorder::RecordFormat,
+        source: recorder::RecordSource,
+    ) -> Result<String, String> {
+        let _ = self.stop_recording();
+        let sr = self
+            .plane
+            .target_engine_rate
+            .load(Ordering::Relaxed)
+            .max(8_000);
+        let (rec, tap) = recorder::AudioRecorder::start(dir, format, source, sr)?;
+        let path = rec.status().file_path.clone();
+
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(running) = inner.as_ref() else {
+            drop(inner);
+            let _ = rec.stop();
+            return Err("Start LIVE AUDIO engine before recording.".into());
+        };
+        if !running
+            .primary
+            .send_hot_cmd(io::PrimaryHotCmd::SetRecorder(Some(tap)))
+        {
+            drop(inner);
+            let _ = rec.stop();
+            return Err("Primary render thread cannot accept recorder tap (retrying engine).".into());
+        }
+        drop(inner);
+
+        *self.recorder.lock().unwrap_or_else(|e| e.into_inner()) = Some(rec);
+        Ok(path)
+    }
+
+    pub fn set_recording_paused(&self, paused: bool) {
+        if let Some(rec) = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            rec.set_paused(paused);
+        }
+    }
+
+    pub fn stop_recording(&self) -> Result<recorder::RecorderStatus, String> {
+        if let Some(running) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = running
+                .primary
+                .send_hot_cmd(io::PrimaryHotCmd::SetRecorder(None));
+        }
+        let rec_opt = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        match rec_opt {
+            Some(rec) => Ok(rec.stop()),
+            None => Err("No active recording session.".into()),
+        }
+    }
+
+    pub fn recorder_status(&self) -> recorder::RecorderStatus {
+        self.recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| r.status())
+            .unwrap_or_default()
     }
 }
 
