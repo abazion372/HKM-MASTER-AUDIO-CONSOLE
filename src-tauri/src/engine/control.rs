@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 pub const MAX_STRIPS: usize = 64;
 pub const MAX_RAILS: usize = 32;
+pub const MAX_BUSES: usize = 4;
+pub const MAX_MUTE_GROUPS: usize = 4;
 /// Waveform ring for FFT analysis (pre & post master), in stereo frames.
 pub const ANALYSIS_FRAMES: usize = 4096;
 
@@ -163,6 +165,7 @@ impl CallbackDiagnostics {
             max_exec_us: peak,
             deadline_us: deadline,
             cpu_load_pct,
+            fault_latched: false,
         }
     }
 }
@@ -237,9 +240,29 @@ impl RailMeters {
     }
 }
 
+/// Per-bus fast meters (4 stereo Mix Buses / Subgroups), published by the render thread.
+pub struct BusMeters {
+    pub rms_db: [AtomicU32; MAX_BUSES],
+    pub peak_db: [AtomicU32; MAX_BUSES],
+    pub comp_gr_db: [AtomicU32; MAX_BUSES],
+    pub active: [AtomicBool; MAX_BUSES],
+}
+
+impl BusMeters {
+    fn new() -> Self {
+        BusMeters {
+            rms_db: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(-96.0))),
+            peak_db: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(-96.0))),
+            comp_gr_db: std::array::from_fn(|_| AtomicU32::new(0)),
+            active: std::array::from_fn(|_| AtomicBool::new(false)),
+        }
+    }
+}
+
 /// Everything the audio thread publishes for the watchdog / UI pollers.
 pub struct SharedMeters {
     pub strips: StripMeters,
+    pub buses: BusMeters,
     pub rails: RailMeters,
     // master fast meters
     pub pre_rms_db: AtomicU32,
@@ -256,6 +279,10 @@ pub struct SharedMeters {
     pub stream_rms_db: AtomicU32,
     pub stream_peak_db: AtomicU32,
     pub stream_gr_db: AtomicU32,
+    // dedicated PFL / Cue monitor bus meters
+    pub cue_rms_db: AtomicU32,
+    pub cue_peak_db: AtomicU32,
+    pub cue_active: AtomicBool,
     // I/O health
     pub underruns: AtomicU64,
     pub overruns: AtomicU64,
@@ -265,6 +292,7 @@ impl SharedMeters {
     pub fn new() -> Self {
         SharedMeters {
             strips: StripMeters::new(),
+            buses: BusMeters::new(),
             rails: RailMeters::new(),
             pre_rms_db: AtomicU32::new(f32_to_bits(-96.0)),
             pre_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
@@ -279,6 +307,9 @@ impl SharedMeters {
             stream_rms_db: AtomicU32::new(f32_to_bits(-96.0)),
             stream_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
             stream_gr_db: AtomicU32::new(0),
+            cue_rms_db: AtomicU32::new(f32_to_bits(-96.0)),
+            cue_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
+            cue_active: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             overruns: AtomicU64::new(0),
         }
@@ -373,8 +404,15 @@ pub struct ControlPlane {
     /// Live sample rate of the active primary render device (capture threads
     /// watch this atomically and retune their ASRC automatically on output swaps!).
     pub target_engine_rate: AtomicU32,
+    /// Target capture ring cushion (ms): 4 ms Exclusive, 8 ms IAudioClient3 WaveRT, 14 ms legacy Shared.
+    pub capture_ring_target_ms: AtomicU32,
     /// Bumped by the watchdog/self-healer on every recovery (watchdog → UI event).
     pub recovery_count: AtomicU32,
+    /// Latched fault gate (set on audio-thread panic unwind; holds silence until `rearm_fault()`).
+    pub fault_latched: AtomicBool,
+    /// Test-only one-shot panic fault injection trigger inside `EngineGraph::process_period_guarded`.
+    #[cfg(test)]
+    pub inject_fault_once: AtomicBool,
     /// Bumped on every config store; the render thread re-applies on change.
     pub config_generation: Arc<AtomicU64>,
 }
@@ -389,9 +427,28 @@ impl ControlPlane {
             status: std::sync::Mutex::new(EngineStatus::default()),
             running: AtomicBool::new(false),
             target_engine_rate: AtomicU32::new(48_000),
+            capture_ring_target_ms: AtomicU32::new(8),
             recovery_count: AtomicU32::new(0),
+            fault_latched: AtomicBool::new(false),
+            #[cfg(test)]
+            inject_fault_once: AtomicBool::new(false),
             config_generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn rearm_fault(&self) {
+        self.fault_latched.store(false, Ordering::Release);
+        self.set_status(|st| {
+            st.fault_latched = false;
+            if st
+                .last_error
+                .as_deref()
+                .map(|m| m.contains("FAULT LATCHED"))
+                .unwrap_or(false)
+            {
+                st.last_error = None;
+            }
+        });
     }
 
     pub fn store_config(&self, cfg: EngineConfig) {

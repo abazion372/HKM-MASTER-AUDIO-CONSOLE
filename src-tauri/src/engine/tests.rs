@@ -203,11 +203,12 @@ fn wire_bypass_is_clean_even_with_hot_gains_eq_and_crossover() {
     plane.store_config(cfg.clone());
 
     let mut graph = EngineGraph::new(plane.clone());
-    let ctx = RoutingCtx {
+    let mut ctx = RoutingCtx {
         primary_endpoint: None,
         primary_channels: 2,
         endpoint_labels: HashMap::new(),
     };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
     graph.apply_config(&cfg, &ctx);
 
     let mut out = GraphOutputs {
@@ -301,11 +302,12 @@ fn live_fader_and_eq_sweeps_have_zero_clicks_or_dropouts() {
     };
     plane.store_config(cfg.clone());
     let mut graph = EngineGraph::new(plane.clone());
-    let ctx = RoutingCtx {
+    let mut ctx = RoutingCtx {
         primary_endpoint: None,
         primary_channels: 2,
         endpoint_labels: HashMap::new(),
     };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
     graph.apply_config(&cfg, &ctx);
 
     let mut out = GraphOutputs {
@@ -664,11 +666,12 @@ fn dsp_bypass_toggle_and_full_reset_have_zero_clicks_or_scratches() {
     };
     plane.store_config(cfg.clone());
     let mut graph = EngineGraph::new(plane.clone());
-    let ctx = RoutingCtx {
+    let mut ctx = RoutingCtx {
         primary_endpoint: None,
         primary_channels: 2,
         endpoint_labels: HashMap::new(),
     };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
     graph.apply_config(&cfg, &ctx);
 
     let mut out = GraphOutputs {
@@ -944,11 +947,12 @@ fn conformance_gate1_bit_transparent_offline_bypass() {
         },
         ..Default::default()
     };
-    let ctx = RoutingCtx {
+    let mut ctx = RoutingCtx {
         primary_endpoint: None,
         primary_channels: 2,
         endpoint_labels: HashMap::new(),
     };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
     let mut renderer = OfflineRenderer::new(sr, cfg, ctx);
 
     // Warm up 12_000 frames (~250 ms) so wire-bypass smoother settles to exact 1.0
@@ -1384,11 +1388,12 @@ fn conformance_gate5_64in_32out_variable_blocks_faults_and_validator() {
         },
         ..Default::default()
     };
-    let ctx = RoutingCtx {
+    let mut ctx = RoutingCtx {
         primary_endpoint: None,
         primary_channels: 2,
         endpoint_labels: HashMap::new(),
     };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
     let ok_report = GraphValidator::validate(&cfg, &ctx, 48_000);
     assert!(ok_report.valid);
     assert_eq!(ok_report.active_strips, 64);
@@ -1857,11 +1862,12 @@ fn efficiency_digital_silence_zero_noise_and_near_zero_cpu() {
         },
         ..Default::default()
     };
-    let ctx = RoutingCtx {
+    let mut ctx = RoutingCtx {
         primary_endpoint: None,
         primary_channels: 2,
         endpoint_labels: HashMap::new(),
     };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
     let plane = Arc::new(ControlPlane::new());
     plane.store_config(cfg.clone());
     let mut graph = EngineGraph::new(plane);
@@ -3234,26 +3240,98 @@ fn audit_h1_bypass_preserves_crossover_and_limiter_protection() {
     );
 }
 
-/// Audit H-4: Proves `panic = "unwind"` is compiled into BOTH dev and release profiles so
-/// the `catch_unwind` safe-mute fence in `io.rs` can never abort the audio process.
+/// Audit H-4 & N-1: Drives the REAL `EngineGraph::process_period_guarded` panic fence with an
+/// injected worker fault, proving period 1 catches the panic, safe-mutes `out.primary`, increments
+/// `panic_recoveries`, and latches `fault_latched == true` (keeping period 2 muted even without
+/// another fault) until an operator calls `ControlPlane::rearm_fault()`.
 #[test]
 fn audit_h4_catch_unwind_recovers_in_dev_and_release() {
-    let mut panic_recoveries = 0u64;
-    let mut out_block = vec![(0.5_f32, -0.5_f32); 128];
+    use std::sync::atomic::Ordering;
 
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        panic!("injected audio-thread fault");
-    }));
-    if res.is_err() {
-        panic_recoveries += 1;
-        out_block.fill((0.0, 0.0));
+    set_nominal_fs(48_000.0);
+    let plane = Arc::new(ControlPlane::new());
+    let mut cfg = EngineConfig {
+        channels: vec![InputChannel {
+            id: "ch1".into(),
+            mute: false,
+            fader_db: 0.0,
+            gain_db: 24.0,
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let mut ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
+    graph.apply_config(&cfg, &ctx);
+
+    let mut out = GraphOutputs {
+        primary: vec![0.0; 128 * 2],
+        primary_channels: 2,
+        aux: vec![Vec::new()],
+        ..Default::default()
+    };
+    let silence = vec![(0.0_f32, 0.0_f32); 128];
+    let mut inputs = vec![Vec::new(); MAX_STRIPS];
+    inputs[0] = (0..128)
+        .map(|i| {
+            let s = (0.25 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin()) as f32;
+            (s, s)
+        })
+        .collect();
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+
+    // Period 0: settle monitor/fader smoothers and confirm clean audio passes when unlatched.
+    for _ in 0..8 {
+        assert!(graph.process_period_guarded(128, &inputs, &silence, &filled, &mut out));
     }
+    let pre_peak = out.primary[..128 * 2]
+        .iter()
+        .fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!(pre_peak > 0.05, "Expected normal signal before fault, got {pre_peak}");
 
-    assert_eq!(panic_recoveries, 1, "catch_unwind failed to catch fault");
+    // Period 1: inject panic into guarded execution path.
+    plane.inject_fault_once.store(true, Ordering::Release);
+    let ok1 = graph.process_period_guarded(128, &inputs, &silence, &filled, &mut out);
+    assert!(!ok1, "process_period_guarded must return false on caught panic");
+    assert_eq!(plane.diagnostics.panic_recoveries.load(Ordering::Relaxed), 1);
+    assert!(plane.fault_latched.load(Ordering::Acquire), "fault must latch on panic");
     assert!(
-        out_block.iter().all(|&(l, r)| l == 0.0 && r == 0.0),
-        "safe-mute fallback failed to zero buffer"
+        out.primary[..128 * 2].iter().all(|&s| s == 0.0),
+        "safe-mute must zero out.primary on panic"
     );
+
+    // Period 2: even with no fault injected, latched fault keeps audio silent until re-armed.
+    let ok2 = graph.process_period_guarded(128, &inputs, &silence, &filled, &mut out);
+    assert!(!ok2, "latched fault must hold safe-mute across subsequent blocks");
+    assert!(
+        out.primary[..128 * 2].iter().all(|&s| s == 0.0),
+        "latched fault failed to maintain digital silence"
+    );
+
+    // Period 3: operator re-arms -> clean audio resumes cleanly.
+    plane.rearm_fault();
+    let _ = &mut cfg;
+    assert!(!plane.fault_latched.load(Ordering::Acquire));
+    for _ in 0..8 {
+        let ok3 = graph.process_period_guarded(128, &inputs, &silence, &filled, &mut out);
+        assert!(ok3, "re-armed engine must resume processing");
+    }
+    let post_peak = out.primary[..128 * 2]
+        .iter()
+        .fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!(post_peak > 0.05, "Expected clean audio after re-arm, got {post_peak}");
 }
 
 /// Audit M-1: Proves Stream/OBS bus is ALWAYS true-peak limited even when PA rails have limiters
@@ -4418,6 +4496,875 @@ fn audit_obs_shm_bridge_roundtrip_and_heartbeat() {
     assert!(st.obs_connected);
     assert!(st.reader_count >= 1);
 }
+
+#[test]
+fn audit_low_latency_capture_ring_locks_8ms_and_4ms_without_drift() {
+    use std::f64::consts::PI;
+
+    for (from_sr, to_sr, target_ms, prefill_frames) in [
+        (48_000u32, 48_000u32, 8usize, 384usize),  // Matched 48k -> 8 ms shared-ll
+        (44_100u32, 48_000u32, 8usize, 384usize),  // Mismatched MG16XU 44.1k -> 48k @ 8 ms
+        (48_000u32, 48_000u32, 4usize, 192usize),  // Exclusive 4 ms lock
+    ] {
+        let plane = Arc::new(ControlPlane::new());
+        let cap = to_sr as usize * 2;
+        let mut feed = ResamplerFeed::new_with_target(from_sr, to_sr, cap, target_ms);
+        let (mut prod, mut cons) = rtrb::RingBuffer::new(cap);
+        for _ in 0..prefill_frames {
+            let _ = prod.push((0.0, 0.0));
+        }
+
+        let block_out = 128usize;
+        let block_in = if from_sr == to_sr { 128usize } else { 118usize };
+        let mut phase = 0.0_f64;
+        let mut rem_in_acc = 0.0_f64;
+        let exact_in_per_step = (from_sr as f64 * block_out as f64) / (to_sr as f64);
+        let _ = block_in;
+
+        for _ in 0..900 {
+            rem_in_acc += exact_in_per_step;
+            let n_in = rem_in_acc.floor() as usize;
+            rem_in_acc -= n_in as f64;
+            let mut blk = Vec::with_capacity(n_in);
+            for _ in 0..n_in {
+                let s = (0.3 * phase.sin()) as f32;
+                phase += 2.0 * PI * 440.0 / from_sr as f64;
+                blk.push((s, s));
+            }
+            feed.push(&blk, &mut prod, &plane);
+            for _ in 0..block_out {
+                assert!(
+                    cons.pop().is_ok(),
+                    "Low-latency capture ring underran at {from_sr}->{to_sr} target={target_ms}ms"
+                );
+            }
+        }
+        assert_eq!(plane.meters.overruns.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let final_ms = (cons.slots() as f64 * 1000.0) / to_sr as f64;
+        assert!(
+            (final_ms - target_ms as f64).abs() <= 4.0,
+            "Expected low-latency ring locked near {target_ms} ms, settled at {final_ms:.2} ms ({from_sr}->{to_sr})"
+        );
+    }
+}
+
+#[test]
+fn audit_wasapi_period_alignment_and_hresult_diagnostics() {
+    use super::io::{align_iaudioclient3_period, describe_wasapi_hresult};
+
+    // Realtek / USB HDA fundamental=48, min=128, max=960 @ 48 kHz (~3 ms = 144 frames)
+    let p1 = align_iaudioclient3_period(48_000, 128, 48, 960);
+    assert_eq!(p1, 144);
+    assert_eq!(p1 % 48, 0);
+
+    // Yamaha / HDA fundamental=480, min=480, max=480 (single fixed 10 ms period)
+    let p2 = align_iaudioclient3_period(48_000, 480, 480, 480);
+    assert_eq!(p2, 480);
+    assert_eq!(p2 % 480, 0);
+
+    // 44.1 kHz aligned to fundamental 441
+    let p3 = align_iaudioclient3_period(44_100, 441, 441, 1764);
+    assert_eq!(p3, 441);
+
+    for (code, expected_word) in [
+        ("HRESULT(0x88890008)", "sample rate"),
+        ("HRESULT(0x8889000A)", "exclusive"),
+        ("HRESULT(0x88890004)", "unplugged"),
+        ("HRESULT(0x88890017)", "alignment"),
+        ("HRESULT(0x8889000F)", "endpoint"),
+    ] {
+        let msg = describe_wasapi_hresult(code);
+        assert!(
+            msg.to_ascii_lowercase().contains(expected_word),
+            "Expected friendly decode for {code}, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn audit_hkm001_pfl_cue_leaves_pa_bit_identical_and_routes_prefader_to_cue() {
+    set_nominal_fs(48_000.0);
+    let tone = |freq: f64, amp: f32, n: usize| -> Vec<(f32, f32)> {
+        (0..n)
+            .map(|i| {
+                let s = (amp as f64 * (2.0 * PI * freq * i as f64 / 48_000.0).sin()) as f32;
+                (s, s)
+            })
+            .collect()
+    };
+
+    let ch1 = InputChannel {
+        id: "ch1".into(),
+        mute: false,
+        solo: false,
+        fader_db: 0.0,
+        gain_db: 24.0,
+        ..Default::default()
+    };
+    let ch2 = InputChannel {
+        id: "ch2".into(),
+        mute: true,
+        solo: false,
+        fader_db: -47.5, // muted & fader down in PA
+        gain_db: 24.0,
+        ..Default::default()
+    };
+
+    let mut cfg_base = EngineConfig {
+        channels: vec![ch1.clone(), ch2.clone()],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            cue_gain_db: 0.0,
+            sip_mode_armed: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut cfg_pfl = cfg_base.clone();
+    cfg_pfl.channels[1].solo = true; // PFL engaged on channel 2 (SIP NOT armed)
+
+    let n = 128usize;
+    let mut inputs = vec![Vec::new(); MAX_STRIPS];
+    inputs[0] = tone(1000.0, 0.25, n);
+    inputs[1] = tone(440.0, 0.25, n);
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    filled[1] = true;
+    let silence = vec![(0.0_f32, 0.0_f32); n];
+
+    let plane_base = Arc::new(ControlPlane::new());
+    plane_base.store_config(cfg_base.clone());
+    let mut g_base = EngineGraph::new(plane_base);
+    let mut ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
+    g_base.apply_config(&cfg_base, &ctx);
+
+    let plane_pfl = Arc::new(ControlPlane::new());
+    plane_pfl.store_config(cfg_pfl.clone());
+    let mut g_pfl = EngineGraph::new(plane_pfl);
+    g_pfl.apply_config(&cfg_pfl, &ctx);
+
+    let mut out_base = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        ..Default::default()
+    };
+    let mut out_pfl = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        ..Default::default()
+    };
+
+    for _ in 0..8 {
+        out_base.primary.fill(0.0);
+        out_base.cue.clear();
+        out_pfl.primary.fill(0.0);
+        out_pfl.cue.clear();
+        g_base.process_period(n, &inputs, &silence, &filled, &mut out_base);
+        g_pfl.process_period(n, &inputs, &silence, &filled, &mut out_pfl);
+    }
+
+    // PA output MUST be bit-identical regardless of PFL state when SIP is disarmed.
+    assert_eq!(out_base.primary[..n * 2], out_pfl.primary[..n * 2], "PFL disturbed live PA output");
+
+    // Pre-fader Cue output must contain Ch2 even though Ch2 is muted & fader down, and remain silent when PFL is off.
+    let cue_base_pk = out_base.cue.iter().fold(0.0_f32, |m, &(l, r)| m.max(l.abs().max(r.abs())));
+    let cue_pfl_pk = out_pfl.cue.iter().fold(0.0_f32, |m, &(l, r)| m.max(l.abs().max(r.abs())));
+    assert!(cue_base_pk < 1e-6, "Cue bus should be silent without PFL, got {cue_base_pk}");
+    assert!(cue_pfl_pk > 0.08, "PFL must route pre-fader muted channel to Cue bus, got {cue_pfl_pk}");
+
+    // Opt-in SIP mode still isolates soloed channel when explicitly armed.
+    let mut cfg_sip = cfg_pfl.clone();
+    cfg_sip.monitor.sip_mode_armed = true;
+    cfg_sip.channels[1].mute = false;
+    cfg_sip.channels[1].fader_db = 0.0;
+    let plane_sip = Arc::new(ControlPlane::new());
+    plane_sip.store_config(cfg_sip.clone());
+    let mut g_sip = EngineGraph::new(plane_sip);
+    g_sip.apply_config(&cfg_sip, &ctx);
+    let mut out_sip = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        ..Default::default()
+    };
+    inputs[1] = vec![(0.0, 0.0); n]; // silence ch2 so any PA audio comes from ch1
+    for _ in 0..24 {
+        out_sip.primary.fill(0.0);
+        g_sip.process_period(n, &inputs, &silence, &filled, &mut out_sip);
+    }
+    let sip_pk = out_sip.primary[..n * 2].iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    let _ = &mut cfg_base;
+    assert!(sip_pk < 1e-4, "Armed SIP mode failed to mute non-solo channel, got {sip_pk}");
+}
+
+#[test]
+fn audit_hkm002_mix_buses_subgroups_mute_groups_and_bus_to_rail() {
+    set_nominal_fs(48_000.0);
+    let mut cfg = EngineConfig {
+        channels: vec![
+            InputChannel {
+                id: "ch1".into(),
+                assign_main: Some(false), // Subgroup mode: removed from Main L/R
+                mute_group: Some(0),      // Member of Mute Group 0 (UI "Mute Group 1")
+                bus_sends_db: vec![0.0, -80.0, -80.0, -80.0], // Unity send to Bus 0
+                fader_db: 0.0,
+                gain_db: 24.0,
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch2".into(),
+                assign_main: Some(true),
+                bus_sends_db: vec![-80.0, -80.0, -80.0, -80.0],
+                fader_db: 0.0,
+                gain_db: 24.0,
+                ..Default::default()
+            },
+        ],
+        mix_buses: vec![MixBusConfig {
+            id: "bus1".into(),
+            name: "Choir Sub".into(),
+            level_db: 0.0,
+            mute: false,
+            solo: false,
+            pan: 0.0,
+            assign_main: false, // keep off main so PA only sees bus-fed rail
+            ..Default::default()
+        }],
+        zones: vec![SpeakerZone {
+            id: "z1".into(),
+            name: "Bus Rail".into(),
+            role: "pa".into(),
+            bus_source: Some(0), // Dedicated Bus 0 -> Aux Rail 0
+            hardware_output_id: Some("aux-1".into()),
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: false,
+                limiter_ceiling_db: -0.5,
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let n = 128usize;
+    let mut inputs = vec![Vec::new(); MAX_STRIPS];
+    inputs[0] = (0..n)
+        .map(|i| {
+            let s = (0.2 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin()) as f32;
+            (s, s)
+        })
+        .collect();
+    inputs[1] = vec![(0.0, 0.0); n];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    filled[1] = true;
+    let silence = vec![(0.0_f32, 0.0_f32); n];
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let mut ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
+    graph.apply_config(&cfg, &ctx);
+
+    let mut out = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        aux: vec![Vec::new()],
+        ..Default::default()
+    };
+    for _ in 0..16 {
+        out.primary.fill(0.0);
+        out.aux[0].clear();
+        graph.process_period(n, &inputs, &silence, &filled, &mut out);
+    }
+
+    let pa_pk = out.primary[..n * 2].iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    let bus_rail_pk = out.aux[0].iter().fold(0.0_f32, |m, &(l, r)| m.max(l.abs().max(r.abs())));
+    assert!(pa_pk < 1e-4, "Subgroup-assigned strip leaked to Main PA: {pa_pk}");
+    assert!(bus_rail_pk > 0.08, "Bus 0 failed to feed Aux Rail via bus_source: {bus_rail_pk}");
+
+    // Engaging Mute Group 0 must silence Strip 1 everywhere (including Bus 0 -> Aux Rail).
+    cfg.mute_groups[0] = true;
+    plane.store_config(cfg.clone());
+    graph.apply_config(&cfg, &ctx);
+    for _ in 0..64 {
+        out.aux[0].clear();
+        graph.process_period(n, &inputs, &silence, &filled, &mut out);
+    }
+    let muted_rail_pk = out.aux[0].iter().fold(0.0_f32, |m, &(l, r)| m.max(l.abs().max(r.abs())));
+    assert!(muted_rail_pk < 1e-4, "Mute group 0 failed to silence Bus 0 -> Aux Rail: {muted_rail_pk}");
+}
+
+#[test]
+fn audit_hkm003_default_config_is_transparent_and_isolated() {
+    set_nominal_fs(48_000.0);
+    let mut cfg = EngineConfig::default();
+    assert!(!cfg.dsp.clarity.enabled, "Clarity must default OFF for out-of-box transparency");
+    cfg.monitor.audible = true;
+    cfg.monitor.level_db = 0.0;
+    cfg.channels = vec![InputChannel {
+        id: "ch1".into(),
+        pan: -100.0, // hard left (-100..+100%)
+        fader_db: 0.0,
+        gain_db: 24.0,
+        ..Default::default()
+    }];
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    let mut ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
+    graph.apply_config(&cfg, &ctx);
+
+    let n = 128usize;
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let silence = vec![(0.0_f32, 0.0_f32); n];
+    let mut out = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        ..Default::default()
+    };
+
+    let (mut l_sq, mut r_sq, mut in_sq) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for blk in 0..120usize {
+        let mut inputs = vec![Vec::new(); MAX_STRIPS];
+        inputs[0] = (0..n)
+            .map(|i| {
+                let idx = blk * n + i;
+                let s = (0.25 * (2.0 * PI * 997.0 * idx as f64 / 48_000.0).sin()) as f32;
+                (s, s)
+            })
+            .collect();
+        out.primary.fill(0.0);
+        graph.process_period(n, &inputs, &silence, &filled, &mut out);
+        if blk >= 96 {
+            for i in 0..n {
+                let x = inputs[0][i].0 as f64;
+                let l = out.primary[i * 2] as f64;
+                let r = out.primary[i * 2 + 1] as f64;
+                in_sq += x * x;
+                l_sq += l * l;
+                r_sq += r * r;
+            }
+        }
+    }
+    let gain_err_db = 10.0 * (l_sq / in_sq.max(1e-30)).max(1e-30).log10();
+    let crosstalk_db = 10.0 * (r_sq / l_sq.max(1e-30)).max(1e-30).log10();
+    assert!(gain_err_db.abs() < 0.1, "Default unity path gain drift too high: {gain_err_db:.3} dB");
+    assert!(crosstalk_db < -90.0, "Default L->R crosstalk too high: {crosstalk_db:.1} dB");
+}
+
+#[test]
+fn audit_hkm004_and_r1_safety_ceiling_and_protection_profile_enforced() {
+    set_nominal_fs(48_000.0);
+    // 1. Even with limiter enabled=false, TruePeakLimiter still clamps catastrophic >0 dBFS peaks below 0.995.
+    let mut lim = TruePeakLimiter::new(48_000.0);
+    lim.configure(false, -1.0, 40.0);
+    // Settle engage ramp all the way to 0.0 (tau = 6 ms -> ~60 ms = 2880 samples)
+    let mut dummy = vec![(0.001_f32, 0.001_f32); 4096];
+    lim.process_block(&mut dummy);
+
+    let mut hot_block = vec![(4.0_f32, -4.0_f32); 256];
+    lim.process_block(&mut hot_block);
+    let peak = hot_block.iter().fold(0.0_f32, |m, &(l, r)| m.max(l.abs().max(r.abs())));
+    assert!(peak <= 0.995, "Non-defeatable DAC safety ceiling failed: peak={peak}");
+
+    // And nominal <= 0.94 (-0.54 dBFS) passes cleanly when disabled.
+    let mut clean_block = vec![(0.5_f32, -0.25_f32); 64];
+    let clean_orig = clean_block.clone();
+    lim.process_block(&mut clean_block);
+    assert_eq!(clean_block, clean_orig, "Disabled limiter altered safe signal <= 0.94");
+
+    // 2. ProtectionProfile enforces minimum HPF and ceiling lock on OutputRail even if operator disables limiter/HPF.
+    let z = SpeakerZone {
+        id: "z1".into(),
+        name: "Protected".into(),
+        role: "pa".into(),
+        crossover: Some(OutputCrossoverConfig {
+            enabled: false,
+            hpf_enabled: false,
+            hpf_hz: 20.0,
+            ..Default::default()
+        }),
+        amp: Some(OutputAmpConfig {
+            standby: false,
+            limiter_enabled: false,
+            limiter_ceiling_db: 0.0,
+        }),
+        protection: Some(ProtectionProfile {
+            enabled: true,
+            min_hpf_hz: 100.0,
+            max_ceiling_db: -2.0,
+            limiter_mandatory: true,
+            commissioning_override: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut rail = OutputRail::new("z1".into());
+    rail.apply(&z);
+
+    // 30 Hz subsonic tone should be strongly attenuated by mandatory 100 Hz LR24 protection HPF.
+    let dt = 128.0 / 48_000.0;
+    let mut sub_pk = 0.0_f32;
+    for blk in 0..32usize {
+        let mut chunk: Vec<(f32, f32)> = (0..128)
+            .map(|i| {
+                let idx = blk * 128 + i;
+                let s = (0.5 * (2.0 * PI * 30.0 * idx as f64 / 48_000.0).sin()) as f32;
+                (s, s)
+            })
+            .collect();
+        rail.process(&mut chunk, dt, false);
+        if blk >= 20 {
+            sub_pk = sub_pk.max(chunk.iter().fold(0.0_f32, |m, &(l, r)| m.max(l.abs().max(r.abs()))));
+        }
+    }
+    assert!(sub_pk < 0.05, "ProtectionProfile min_hpf_hz=100 failed to attenuate 30 Hz: {sub_pk}");
+
+    // Hot transient above max_ceiling_db (-2 dB -> ~0.794) must be limited even though amp.limiter_enabled=false.
+    let mut hot_rail = vec![(0.0_f32, 0.0_f32); 128];
+    for (i, s) in hot_rail.iter_mut().enumerate() {
+        let v = (0.95 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin()) as f32;
+        *s = (v, v);
+    }
+    for _ in 0..4 {
+        let mut blk = hot_rail.clone();
+        rail.process(&mut blk, dt, false);
+        let pk = blk.iter().fold(0.0_f32, |m, &(l, r)| m.max(l.abs().max(r.abs())));
+        assert!(pk <= 0.85, "ProtectionProfile mandatory limiter failed to clamp rail output: {pk}");
+    }
+}
+
+#[test]
+fn audit_hkm005_emergency_mute_reaches_minus_60db_within_5ms() {
+    set_nominal_fs(48_000.0);
+    let mut cfg = EngineConfig {
+        channels: vec![InputChannel {
+            id: "ch1".into(),
+            fader_db: 0.0,
+            gain_db: 24.0,
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            emergency_mute: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let mut ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
+    graph.apply_config(&cfg, &ctx);
+
+    let n = 512usize;
+    let mut inputs = vec![Vec::new(); MAX_STRIPS];
+    inputs[0] = (0..n)
+        .map(|i| {
+            let s = (0.5 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin()) as f32;
+            (s, s)
+        })
+        .collect();
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let silence = vec![(0.0_f32, 0.0_f32); n];
+    let mut out = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        ..Default::default()
+    };
+
+    // Warm up cleanly so fader/monitor smoothers are settled at unity
+    for _ in 0..8 {
+        out.primary.fill(0.0);
+        graph.process_period(n, &inputs, &silence, &filled, &mut out);
+    }
+
+    // Engage emergency mute
+    cfg.monitor.emergency_mute = true;
+    plane.store_config(cfg.clone());
+    graph.apply_config(&cfg, &ctx);
+    out.primary.fill(0.0);
+    graph.process_period(n, &inputs, &silence, &filled, &mut out);
+
+    // 5 ms @ 48 kHz = 240 samples -> everything from frame 240 onward must be <= -60 dB below 0.5 peak
+    let after_5ms_pk = out.primary[240 * 2..n * 2]
+        .iter()
+        .fold(0.0_f32, |m, &s| m.max(s.abs()));
+    let atten_db = 20.0 * (after_5ms_pk.max(1e-9) / 0.5).log10();
+    assert!(
+        atten_db <= -60.0,
+        "Emergency mute took > 5 ms: level at >=5ms was {atten_db:.1} dB (expected <= -60 dB)"
+    );
+}
+
+#[test]
+fn audit_hkm006_and_m2_validator_catches_duplicates_and_gates_engine() {
+    let mut dup_cfg = EngineConfig {
+        verified_output_jack_ids: vec![
+            "dev1::jack::front-lr".into(),
+            "dev1::jack::ch-1".into(),
+        ],
+        zones: vec![
+            SpeakerZone {
+                id: "z1".into(),
+                name: "Main L".into(),
+                role: "pa".into(),
+                output_jack_id: Some("dev1::jack::front-lr".into()),
+                ..Default::default()
+            },
+            SpeakerZone {
+                id: "z2".into(),
+                name: "Conflict L".into(),
+                role: "pa".into(),
+                output_jack_id: Some("dev1::jack::ch-1".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dev1".into()),
+        primary_channels: 8,
+        endpoint_labels: HashMap::new(),
+    };
+    let report = GraphValidator::validate(&dup_cfg, &ctx, 48_000);
+    assert!(
+        report.diagnostics.iter().any(|d| d.code == "duplicate-hw-channel"),
+        "Expected duplicate-hw-channel diagnostic, got: {:?}",
+        report.diagnostics
+    );
+
+    // Non-finite strip parameter triggers DiagnosticSeverity::Error and NativeEngine::start refuses to start.
+    dup_cfg.channels.push(InputChannel {
+        id: "bad-strip".into(),
+        gain_db: f64::NAN,
+        ..Default::default()
+    });
+    let err_report = GraphValidator::validate(&dup_cfg, &ctx, 48_000);
+    assert!(!err_report.valid, "GraphValidator must report error on NaN strip gain");
+
+    let engine = super::NativeEngine::new();
+    let res = engine.start(dup_cfg);
+    assert!(res.is_err(), "NativeEngine::start must reject invalid graph when GraphValidator fails");
+}
+
+#[test]
+fn audit_n2_zero_latency_and_lookahead_true_peak_4x_compliance() {
+    for sr in [44_100.0_f32, 48_000.0, 96_000.0] {
+        set_nominal_fs(sr);
+        let ceiling_db = -1.0_f64;
+        let max_allowed_tp_db = ceiling_db + 0.15; // strict <= -0.85 dBTP true-peak compliance
+
+        for zero_latency in [false, true] {
+            let mut lim = TruePeakLimiter::new(sr);
+            lim.configure(true, ceiling_db as f32, 40.0);
+            lim.set_zero_latency(zero_latency);
+
+            // Settle zl_mix & engage smoothers cleanly (125 ms at sample rate) before injecting the step transient.
+            let mut warmup = vec![(0.0_f32, 0.0_f32); (sr as usize) / 8];
+            lim.process_block(&mut warmup);
+
+            // Worst-case fs/4 +4 dBFS inter-sample phase (45 deg) + +22 dB transient step
+            let mut blk = Vec::with_capacity(1024);
+            for i in 0..1024 {
+                let amp = if i == 512 { 12.5 } else { 1.6 }; // +22 dB step at sample 512
+                let s = (amp * (2.0 * PI * (sr as f64 * 0.25) * i as f64 / sr as f64 + PI / 4.0).sin()) as f32;
+                blk.push((s, s));
+            }
+            lim.process_block(&mut blk);
+
+            let mut meter = TruePeakLimiter::new(sr);
+            let mut max_tp = 0.0_f64;
+            for &(l, r) in &blk {
+                max_tp = max_tp.max(meter.measure_true_peak(l as f64, r as f64));
+            }
+            let max_tp_db = 20.0 * max_tp.max(1e-12).log10();
+            assert!(
+                max_tp_db <= max_allowed_tp_db,
+                "4x TruePeak exceeded at sr={sr}, zero_latency={zero_latency}: {max_tp_db:.2} dBTP > {max_allowed_tp_db:.2} dBTP"
+            );
+        }
+    }
+}
+
+#[test]
+fn audit_hkm011_and_hkm012_strip_compressor_ratio_and_default_unity_gain() {
+    set_nominal_fs(48_000.0);
+    let ch_default = InputChannel::default();
+    assert!(
+        (ch_default.gain_db - 24.0).abs() < 1e-6,
+        "InputChannel::default().gain_db must be 24.0 (0 dB unity preamp), got {}",
+        ch_default.gain_db
+    );
+    assert_ne!(
+        ch_default.comp_auto_makeup,
+        Some(true),
+        "Strip compressor auto_makeup must not default enabled"
+    );
+
+    // Measure 4:1 compressor gain transfer: +12 dB over -20 dB threshold -> ~9 dB reduction without auto-makeup
+    let mut cfg = EngineConfig {
+        channels: vec![InputChannel {
+            id: "ch1".into(),
+            gain_db: 24.0,
+            fader_db: 0.0,
+            comp_enabled: Some(true),
+            comp_threshold_db: Some(-20.0),
+            comp_ratio: Some(4.0),
+            comp_attack_ms: Some(5.0),
+            comp_release_ms: Some(80.0),
+            comp_makeup_db: Some(0.0),
+            comp_auto_makeup: Some(false),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    let mut ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    ctx.endpoint_labels.insert("aux-1".into(), "Stage Monitor DAC".into());
+    graph.apply_config(&cfg, &ctx);
+
+    let n = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); n];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let mut out = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        ..Default::default()
+    };
+
+    // Input amplitude at -8 dBFS (12 dB above -20 dBFS threshold)
+    let in_amp = 10.0_f64.powf(-8.0 / 20.0);
+    let mut in_sq = 0.0_f64;
+    let mut out_sq = 0.0_f64;
+    for blk in 0..80usize {
+        let mut inputs = vec![Vec::new(); MAX_STRIPS];
+        inputs[0] = (0..n)
+            .map(|i| {
+                let idx = blk * n + i;
+                let s = (in_amp * (2.0 * PI * 1000.0 * idx as f64 / 48_000.0).sin()) as f32;
+                (s, s)
+            })
+            .collect();
+        out.primary.fill(0.0);
+        graph.process_period(n, &inputs, &silence, &filled, &mut out);
+        if blk >= 56 {
+            for i in 0..n {
+                in_sq += (inputs[0][i].0 as f64).powi(2);
+                out_sq += (out.primary[i * 2] as f64).powi(2);
+            }
+        }
+    }
+    let _ = &mut cfg;
+    let reduction_db = 10.0 * (in_sq / out_sq.max(1e-30)).max(1e-30).log10();
+    assert!(
+        (6.0..=12.0).contains(&reduction_db),
+        "4:1 compressor on +12 dB overshoot produced unexpected reduction {reduction_db:.2} dB"
+    );
+}
+
+#[test]
+fn audit_power_amp_full_range_and_zero_vocal_ducking() {
+    set_nominal_fs(48_000.0);
+
+    // Measure DFT magnitude at exact 40 Hz over one 1200-sample period (48000 / 40 = 1200 samples = 25 ms -> zero leakage!)
+    let goertzel_40hz_mag = |samples: &[f32]| -> f64 {
+        let k = (samples.len() as f64) * 40.0 / 48_000.0;
+        let omega = 2.0 * PI * k / samples.len() as f64;
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (i, &s) in samples.iter().enumerate() {
+            let a = omega * i as f64;
+            re += (s as f64) * a.cos();
+            im -= (s as f64) * a.sin();
+        }
+        (re * re + im * im).sqrt() * 2.0 / samples.len() as f64
+    };
+
+    for clarity_on in [false, true] {
+        let mut cfg = EngineConfig {
+            channels: vec![InputChannel {
+                id: "ch1".into(),
+                gain_db: 24.0, // unity
+                fader_db: 0.0,
+                hpf_hz: 20.0, // true 20 Hz..20 kHz full-range
+                comp_enabled: Some(false),
+                ..Default::default()
+            }],
+            dsp: DspConfig {
+                bypassed: false,
+                limiter: LimiterConfig {
+                    enabled: false, // opt-in brickwall OFF; memoryless safety ceiling guards >0.94
+                    ceiling_db: -1.0,
+                    release_ms: 80.0,
+                    zero_latency: true,
+                },
+                clarity: if clarity_on {
+                    ClarityConfig {
+                        enabled: true,
+                        profile: "clean-punch".into(),
+                        de_mud_pct: 0.0,
+                        focus_pct: 38.0,
+                        air_silk_pct: 22.0,
+                        deep_bass_pct: 32.0,
+                        glue_pct: 0.0,
+                        space_pct: 0.0,
+                        small_speaker_guard: false,
+                        auto_loudness_match: false,
+                    }
+                } else {
+                    ClarityConfig::default()
+                },
+                ..Default::default()
+            },
+            zones: vec![SpeakerZone {
+                id: "pa".into(),
+                name: "Power Amp PA".into(),
+                role: "main-lr".into(),
+                amp: Some(OutputAmpConfig {
+                    standby: false,
+                    limiter_enabled: false,
+                    limiter_ceiling_db: -1.0,
+                }),
+                ..Default::default()
+            }],
+            monitor: MonitorParams {
+                audible: true,
+                level_db: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let plane = Arc::new(ControlPlane::new());
+        plane.store_config(cfg.clone());
+        let mut graph = EngineGraph::new(plane);
+        let ctx = RoutingCtx {
+            primary_endpoint: None,
+            primary_channels: 2,
+            endpoint_labels: HashMap::new(),
+        };
+        graph.apply_config(&cfg, &ctx);
+
+        let n = 128usize;
+        let silence = vec![(0.0_f32, 0.0_f32); n];
+        let mut filled = [false; MAX_STRIPS];
+        filled[0] = true;
+        let mut out = GraphOutputs {
+            primary: vec![0.0; n * 2],
+            primary_channels: 2,
+            ..Default::default()
+        };
+
+        let mut phase_idx = 0usize;
+        let bass_amp = 10.0_f64.powf(-10.0 / 20.0); // -10 dBFS 40 Hz bass
+
+        let mut run_segment = |blocks: usize, vocal_amp: f64| -> (Vec<f32>, f32) {
+            let mut left = Vec::with_capacity(blocks * n);
+            let mut peak = 0.0_f32;
+            for _ in 0..blocks {
+                let mut inputs = vec![Vec::new(); MAX_STRIPS];
+                inputs[0] = (0..n)
+                    .map(|_| {
+                        let t = phase_idx as f64 / 48_000.0;
+                        phase_idx += 1;
+                        let s = (bass_amp * (2.0 * PI * 40.0 * t).sin()
+                            + vocal_amp * (2.0 * PI * 2800.0 * t).sin())
+                            as f32;
+                        (s, s)
+                    })
+                    .collect();
+                out.primary.fill(0.0);
+                graph.process_period(n, &inputs, &silence, &filled, &mut out);
+                for i in 0..n {
+                    let l = out.primary[i * 2];
+                    let r = out.primary[i * 2 + 1];
+                    peak = peak.max(l.abs().max(r.abs()));
+                    left.push(l);
+                }
+            }
+            (left, peak)
+        };
+
+        // 1. Settle and measure clean 40 Hz bass baseline (no vocal)
+        let _ = run_segment(40, 0.0);
+        let (seg_base, _) = run_segment(30, 0.0); // >= 1200 samples
+        let bass_base_mag = goertzel_40hz_mag(&seg_base[seg_base.len() - 2400..]);
+        let bass_loss_db = 20.0 * (bass_base_mag / bass_amp).log10();
+        assert!(
+            bass_loss_db >= -0.5,
+            "Full-range 40 Hz attenuated out of box (clarity={clarity_on}): {bass_loss_db:.2} dB"
+        );
+
+        // 2. Loud high vocal burst at 2800 Hz (-4 dBFS ~ 0.63; total sum 0.946 -> just inside 0 dBFS!)
+        let (seg_vocal, _) = run_segment(30, 0.60);
+        let bass_vocal_mag = goertzel_40hz_mag(&seg_vocal[seg_vocal.len() - 2400..]);
+        let vocal_duck_db = 20.0 * (bass_vocal_mag / bass_base_mag.max(1e-12)).log10();
+        assert!(
+            vocal_duck_db.abs() < 0.25,
+            "Loud high vocal ducked 40 Hz bass (clarity={clarity_on}): {vocal_duck_db:+.3} dB"
+        );
+
+        // 3. Hot overdrive transient (+6 dBFS = 2.0): memoryless ceiling keeps peak <= 0.985,
+        //    and the very next bass-only window recovers immediately with < 0.25 dB pumping!
+        let (_, clip_pk) = run_segment(10, 1.7);
+        assert!(
+            clip_pk <= 0.985,
+            "Memoryless DAC anti-clip safety ceiling failed (clarity={clarity_on}): peak={clip_pk}"
+        );
+        let (seg_recov, _) = run_segment(20, 0.0);
+        let bass_recov_mag = goertzel_40hz_mag(&seg_recov[seg_recov.len() - 2400..]);
+        let recov_err_db = 20.0 * (bass_recov_mag / bass_base_mag.max(1e-12)).log10();
+        assert!(
+            recov_err_db.abs() < 0.25,
+            "Slow compressor pumping lingered after vocal peak (clarity={clarity_on}): {recov_err_db:+.3} dB"
+        );
+        let _ = &mut cfg;
+    }
+}
+
+
 
 
 

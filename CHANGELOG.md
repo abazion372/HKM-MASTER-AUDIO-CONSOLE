@@ -5,6 +5,38 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.5] - 2026-12-02 — External Audit Remediation & Low-Latency IAudioClient3 Overhaul
+
+### Security & Safety (`HKM-001`..`HKM-015`, `N-1`..`N-5`, `R-1`, `M-2`..`M-5`)
+
+- **Dedicated Non-Destructive Cue/PFL Bus (`HKM-001`):** Pressing `PFL` on any channel or Mix Bus now routes pre-fader audio cleanly into a dedicated Cue/PFL monitor bus (`out.cue` + configurable Cue/Headphones render endpoint) leaving the Main PA bit-identical. Destructive Solo-In-Place is separated behind an explicit `SIP ARM` guard (`sip_mode_armed`, labeled `SIP!`).
+- **4 Stereo Mix Buses + 4 Mute Groups (`HKM-002` / `F-1`):** Added 4 pre-allocated stereo Mix Buses (Subgroup -> Main L/R or Aux -> Output Rail) with bus compressor, pan, fader, PFL, Matrix bus sends, and 4 global Mute Groups alongside existing VCAs.
+- **Hard-Ramp Emergency Mute <= 3 ms (`HKM-005`):** Replaced the 15 ms exponential smoother fade during Emergency Mute with a dedicated `3.0 ms` linear click-free hard gate reaching `<-60 dB` within `3.0 ms` across PA, Matrix, Aux, and Stream buses.
+- **Opt-In Brickwall Limiters, Memoryless Anti-Clip Guard & Zone ProtectionProfile (`HKM-004` / `R-1`):** Master and Zone brickwall limiters now default **OFF** (`limiter_enabled: false`) so power amps run with unthrottled dynamics; a memoryless `0.96 -> 0.982` DAC safety ceiling (`TruePeakLimiter::soft_ceiling_range`) prevents harsh digital clipping and Windows Shared Mode `CAudioLimiter` (`-0.14 dBFS`) pumping without any envelope attack/release ducking. Added per-zone `ProtectionProfile` enforcement for mandatory HPF and capped limiter ceiling + protection-safe snapshot recall (`F-2`).
+- **Full-Range 20 Hz Input Default & Zero-Ducking `"CLEAN PUNCH"` (`HKM-003`):** Hardware inputs now default to `20 Hz` HPF (true `20 Hz – 20 kHz` range); removed negative sustain pull-down and aggressive K-weighted vocal AGC ducking (`[-3.5 dB]` -> capped neutral) in `ClarityKitchen`; added `"CLEAN PUNCH"` as the native console default preset (`focus 38%`, `air 22%`, `deep bass 32%`, `glue 0%`, `de_mud 0%`, `space 0%`, zero ducking) while `EngineConfig::default()` stays pure flat (`reference-pure`); added one-time `audio_profile_rev = 2` session migration.
+- **Production `GraphValidator` & Fault-Latched Panic Fence (`HKM-006`, `N-1`, `M-2`):** Wired `GraphValidator::validate` into `NativeEngine::start` and `apply_config` (blocking self-loopback & NaN/Inf configs, catching discrete channel overlaps in `compute_routes`); added configurable Center/LFE split (`center_lfe_xover_hz`); upgraded panic fence (`process_period_guarded`) to reset graph state, latch `fault_latched` to silence, and require explicit operator `RE-ARM ENGINE`.
+- **Safe Failover Policy (`HKM-007`):** Removed silent hijacking of the Windows OS Default Speaker when a chosen output fails; now fails safely to silence + operator alarm unless an explicit `failover_endpoint_id` or opt-in `allow_default_failover` is configured.
+- **Low-Latency `IAudioClient3` & `0x888900xx` Capture Hardening (`M-5`):** Added `IAudioClient3` WaveRT shared low-latency initialization (~3 ms periods), `AUDCLNT_STREAMOPTIONS_RAW`, 5-stage capture init ladder (handling `0x88890008` / `0x88890017` / transient busy errors), adaptive `4–8 ms` capture sync cushions, and bounded WASAPI render queue depth.
+- **Compressor & Preamp Semantics (`HKM-011`, `HKM-012`):** Disabled implicit auto-makeup by default on channel strips so compressor ratios match textbook static curves; exposed strip compressor Attack, Release, and Makeup; fixed `InputChannel::default().gain_db` to `24.0` (`0 dB` unity).
+- **Credential & Legacy Stack Hardening (`HKM-008`, `HKM-010`, `N-3`, `M-3`, `N-5`):** Encrypted persisted `obs_password` at rest using Windows DPAPI (`CryptProtectData`/`CryptUnprotectData`); provisioned per-launch CSPRNG `HKM_DESKTOP_SECRET` in Tauri launcher; removed unauthenticated `Origin` desktop auth bypass in `mini-services/audio-ws`; authenticated & field-allowlisted `/api/remote/session`; redacted credentials on unauthenticated GET.
+- **SHM Safety & Validation (`L-4`, `N-4`):** Added `SAFETY` invariants and strict header/channel/capacity/bounds validation in `obs_shm.rs` and `src-obs-plugin/src/shm.rs`.
+
+## [2.1.4] - 2026-12-02 — Adaptive Multi-Display Console Layout & Scrollable Workspaces
+
+- Responsive multi-DPI/multi-resolution layout (`840x520` minimum, `ScrollArea` across `CentralPanel`, dynamic strip bays with zero arbitrary 4/6-item truncation, adaptive broadcast cards).
+
+## [2.1.3] - 2026-12-02 — Native OBS Source Plugin & Lossless FLAC Recorder
+
+- Added lock-free named Shared Memory bridge (`Local\HKM_Broadcast_Audio_v1`) + native 64-bit OBS Studio source DLL (`src-obs-plugin/`); added pure-Rust streaming 24-bit/16-bit lossless FLAC recording in `recorder.rs`.
+
+## [2.1.2] - 2026-12-01 — Virtual Cable Protection & Multichannel Hardening
+
+- Protected virtual cables from isolation mutes and accidental 16ch 5.1 expansion; hardened WASAPI fallback paths.
+
+## [2.1.0] - 2026-12-01 — Pure-Native Console v2 (`src-native/`), Studio WAV Recorder & OBS WS v5
+
+- Introduced `hkm-console-v2` pure-Rust `egui` GPU console directly embedding the shared DSP engine (`src-tauri/src/engine/`).
+
 ## [Unreleased] — Native Routing, DSP, and Console Audit
 
 ### Changed

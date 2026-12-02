@@ -18,9 +18,10 @@ pub async fn dispatch(
     method: String,
     path: String,
     body: Option<serde_json::Value>,
+    desktop_secret: Option<&str>,
 ) -> Result<DesktopApiResponse, String> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let client = match method.to_uppercase().as_str() {
+    let mut client = match method.to_uppercase().as_str() {
         "GET" => http.get(&url),
         "POST" => http.post(&url),
         "PUT" => http.put(&url),
@@ -28,6 +29,9 @@ pub async fn dispatch(
         "DELETE" => http.delete(&url),
         other => return Err(format!("Unsupported desktop API method: {}", other)),
     };
+    if let Some(sec) = desktop_secret.filter(|s| !s.is_empty()) {
+        client = client.header("x-hkm-desktop-secret", sec);
+    }
     let client = if let Some(payload) = body {
         client.json(&payload)
     } else {

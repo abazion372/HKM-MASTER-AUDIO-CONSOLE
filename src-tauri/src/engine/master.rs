@@ -783,6 +783,18 @@ impl MasterChain {
     pub fn limiter_reduction_db(&self) -> f32 {
         -self.limiter.reduction_db()
     }
+
+    /// Full state reset used after an audio-thread panic unwind (`N-1`).
+    pub fn reset_state(&mut self) {
+        self.reset_wet_state();
+        self.master_delay.reset();
+        self.limiter.reset();
+        self.pre_meter.reset();
+        self.post_meter.reset();
+        self.post_l_meter.reset();
+        self.post_r_meter.reset();
+        self.silent_samples = 0;
+    }
 }
 
 impl Default for MasterChain {

@@ -1507,7 +1507,11 @@ impl TruePeakLimiter {
 
     #[inline(always)]
     fn soft_ceiling(x: f64, ceiling: f64) -> f64 {
-        let knee = ceiling * 0.98;
+        Self::soft_ceiling_range(x, ceiling * 0.98, ceiling)
+    }
+
+    #[inline(always)]
+    fn soft_ceiling_range(x: f64, knee: f64, ceiling: f64) -> f64 {
         let ax = x.abs();
         if ax <= knee {
             return x;
@@ -1548,17 +1552,29 @@ impl TruePeakLimiter {
             self.delay_pos = 0;
         }
 
-        let tp_in = self.measure_true_peak(l, r);
+        let pre_pos = self.hist_pos;
+        let tp_fir = self.measure_true_peak(l, r);
+        let tp_in = if zl_w > 0.0001 {
+            let base = pre_pos + TP_TAPS_PER_PHASE;
+            let d2_l =
+                (self.hist_l[base] - 2.0 * self.hist_l[base - 1] + self.hist_l[base - 2]).abs();
+            let d2_r =
+                (self.hist_r[base] - 2.0 * self.hist_r[base - 1] + self.hist_r[base - 2]).abs();
+            tp_fir.max((l.abs() + 0.45 * d2_l).max(r.abs() + 0.45 * d2_r) * zl_w)
+        } else {
+            tp_fir
+        };
 
         if !self.enabled && eng < 1e-5 {
             self.last_true_peak = tp_in;
             self.last_gr_db = 0.0;
             self.held_gain = 1.0;
             self.slow_gain = 1.0;
-            // Transparent DAC safety ceiling above -0.15 dBFS (0.983): bit-exact below -0.35 dBFS,
-            // prevents harsh digital wrap/clipping even when a rail's main limiter is bypassed!
-            let safe_l = if l.abs() <= 0.96 { l } else { Self::soft_ceiling(l, 0.992) };
-            let safe_r = if r.abs() <= 0.96 { r } else { Self::soft_ceiling(r, 0.992) };
+            // Memoryless DAC safety ceiling above -0.35 dBFS (0.96): bit-exact below 0.96,
+            // smooth soft saturation below Windows Shared Mode CAudioLimiter (-0.14 dBFS / 0.984)
+            // with zero envelope pumping when opt-in brickwall limiter is bypassed!
+            let safe_l = Self::soft_ceiling_range(l, 0.96, 0.982);
+            let safe_r = Self::soft_ceiling_range(r, 0.96, 0.982);
             return (safe_l, safe_r);
         }
 
@@ -1608,32 +1624,35 @@ impl TruePeakLimiter {
         }
         let ma_g = (self.ma_sum / self.ma_len as f64).clamp(1e-4, 1.0);
 
-        let (src_l, src_r, smooth_g) = if zl_w >= 0.9999 {
+        let (limited_l, limited_r, smooth_g) = if zl_w >= 0.9999 {
             // Exact 0-sample (0.00 ms) algorithmic delay!
-            (l, r, target_g)
+            (l * target_g, r * target_g, target_g)
         } else if zl_w <= 0.0001 {
             // Full 5.0 ms lookahead + moving-average mastering curve
-            (out_l, out_r, ma_g)
+            (out_l * ma_g, out_r * ma_g, ma_g)
         } else {
-            // Smooth ~12 ms crossfade during live zero-latency toggle (zero pop/scratch!)
+            // Smooth ~12 ms crossfade between pre-limited paths (convex blend never exceeds ceiling!)
+            let w_la = 1.0 - zl_w;
             (
-                out_l * (1.0 - zl_w) + l * zl_w,
-                out_r * (1.0 - zl_w) + r * zl_w,
-                ma_g * (1.0 - zl_w) + target_g * zl_w,
+                out_l * ma_g * w_la + l * target_g * zl_w,
+                out_r * ma_g * w_la + r * target_g * zl_w,
+                ma_g * w_la + target_g * zl_w,
             )
         };
-        let lim_l = Self::soft_ceiling(src_l * smooth_g, ceiling);
-        let lim_r = Self::soft_ceiling(src_r * smooth_g, ceiling);
+        let lim_l = Self::soft_ceiling(limited_l, ceiling);
+        let lim_r = Self::soft_ceiling(limited_r, ceiling);
 
         let final_l = if eng >= 0.9999 {
             lim_l
         } else {
-            l * (1.0 - eng) + lim_l * eng
+            let dry_l = Self::soft_ceiling_range(l, 0.96, 0.982);
+            dry_l * (1.0 - eng) + lim_l * eng
         };
         let final_r = if eng >= 0.9999 {
             lim_r
         } else {
-            r * (1.0 - eng) + lim_r * eng
+            let dry_r = Self::soft_ceiling_range(r, 0.96, 0.982);
+            dry_r * (1.0 - eng) + lim_r * eng
         };
 
         self.last_gr_db = if smooth_g < 0.9999 && eng > 0.01 {
@@ -1666,6 +1685,7 @@ impl TruePeakLimiter {
                 && self.held_gain >= 0.999_99
                 && self.slow_gain >= 0.999_99
                 && self.engage.is_settled()
+                && self.zl_mix.is_settled()
                 && self.ceiling_lin.is_settled()
             {
                 block.fill((0.0, 0.0));
@@ -1677,8 +1697,9 @@ impl TruePeakLimiter {
             self.silent_samples = 0;
         }
 
-        // Zero-latency fast unity pass when disabled OR safely >6 dB below ceiling
-        // (guaranteed zero inter-sample overshoot, zero delay ring needed!)
+        // Zero-latency fast unity pass when safely below safety/limiter threshold
+        // (guaranteed zero inter-sample overshoot, zero delay ring needed, while
+        // STILL falling through to the non-defeatable DAC safety ceiling above 0.94!)
         if self.zero_latency
             && self.zl_mix.is_settled()
             && self.zl_mix.value_f64() >= 0.9999
@@ -1687,8 +1708,11 @@ impl TruePeakLimiter {
             && self.held_gain >= 0.999_95
             && self.slow_gain >= 0.999_95
         {
+            let eng = self.engage.value_f64();
             let ceil = self.ceiling_lin.value_f64();
-            if self.engage.value_f64() < 1e-6 || (pk_block as f64) < ceil * 0.45 {
+            let safe_bypass = eng < 1e-6 && (pk_block as f64) <= 0.94;
+            let safe_limited = eng >= 1e-6 && (pk_block as f64) < ceil * 0.45;
+            if safe_bypass || safe_limited {
                 self.last_true_peak = pk_block as f64;
                 self.last_gr_db = 0.0;
                 return;

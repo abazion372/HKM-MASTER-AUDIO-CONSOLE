@@ -201,6 +201,7 @@ mod win64_asio {
         feed_bufs: Vec<Vec<(f32, f32)>>,
         sinks: Vec<SinkWorker>,
         stream_sink: Option<SinkWorker>,
+        cue_sink: Option<SinkWorker>,
         obs_shm: Option<super::super::obs_shm::ObsShmProducer>,
         config_generation: Arc<AtomicU64>,
         last_config_gen: u64,
@@ -372,7 +373,7 @@ mod win64_asio {
             }
         }
 
-        // Step 4: Execute the full 64-bit EngineGraph behind a panic fence
+        // Step 4: Execute the full 64-bit EngineGraph behind fault-latched panic fence (`N-1`)
         let out_ch = st.out.primary_channels.max(2);
         let used = frames * out_ch;
         if st.out.primary.len() < used {
@@ -383,24 +384,15 @@ mod win64_asio {
             a.clear();
         }
         st.out.stream.clear();
+        st.out.cue.clear();
 
-        let dsp_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            st.graph.process_period(
-                frames,
-                &st.strip_inputs,
-                &st.silence[..frames],
-                &filled_mask,
-                &mut st.out,
-            );
-        }))
-        .is_ok();
-        if !dsp_ok {
-            st.out.primary[..used].fill(0.0);
-            st.plane
-                .diagnostics
-                .panic_recoveries
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        let dsp_ok = st.graph.process_period_guarded(
+            frames,
+            &st.strip_inputs,
+            &st.silence[..frames],
+            &filled_mask,
+            &mut st.out,
+        );
 
         let mut clipped_samples = 0u64;
         for &s in &st.out.primary[..used] {
@@ -453,6 +445,15 @@ mod win64_asio {
         if dsp_ok && !st.out.stream.is_empty() {
             if let Some(shm) = st.obs_shm.as_ref() {
                 shm.push_block(&st.out.stream);
+            }
+        }
+        if let Some(cs) = st.cue_sink.as_mut() {
+            if let Some(prod) = cs.producer.as_mut() {
+                for s in st.out.cue.iter() {
+                    if prod.push(*s).is_err() {
+                        break;
+                    }
+                }
             }
         }
 
@@ -544,6 +545,7 @@ mod win64_asio {
         feeds: Vec<CaptureWorker>,
         sinks: Vec<SinkWorker>,
         stream_sink: Option<SinkWorker>,
+        cue_sink: Option<SinkWorker>,
         config_generation: Arc<AtomicU64>,
     ) -> Result<PrimaryHandle, String> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -760,6 +762,7 @@ mod win64_asio {
                             .collect(),
                         sinks,
                         stream_sink,
+                        cue_sink,
                         obs_shm: super::super::obs_shm::ObsShmProducer::open_default(sr_u32),
                         config_generation,
                         last_config_gen: u64::MAX,
@@ -878,6 +881,7 @@ pub fn start_asio_primary(
     _feeds: Vec<CaptureWorker>,
     _sinks: Vec<SinkWorker>,
     _stream_sink: Option<SinkWorker>,
+    _cue_sink: Option<SinkWorker>,
     _config_generation: Arc<AtomicU64>,
 ) -> Result<PrimaryHandle, String> {
     Err("Steinberg ASIO requires Windows x64".into())

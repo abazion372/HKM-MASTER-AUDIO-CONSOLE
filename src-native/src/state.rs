@@ -10,9 +10,9 @@ use crate::engine::params::{
     AllPassPhaseBand, ClarityConfig, CleanStandbyConfig, CompressorConfig, CrossoverBandConfig,
     DeEsserConfig, DspConfig, EngineConfig, EngineDeviceInfo, EqBand, EqFilterType, FxRackState,
     FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config, InputChannel, LimiterConfig,
-    MonitorParams, OutputAmpConfig, OutputCrossoverConfig, OutputCrossoverSlope,
-    QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig, SpeakerZone,
-    SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
+    MixBusConfig, MonitorParams, OutputAmpConfig, OutputCrossoverConfig, OutputCrossoverSlope,
+    ProtectionProfile, QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig,
+    SpeakerZone, SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
 };
 use crate::engine::recorder::{AudioRecorder, RecordFormat, RecordSource};
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,29 @@ pub struct ChannelModel {
     /// Per-path DSP processing order (`false` = EQ/FX -> Dynamics, `true` = Dynamics -> EQ/FX).
     #[serde(default)]
     pub dyn_pre_eq: bool,
+    /// Route strip into Main L/R bus (`true` default).
+    #[serde(default = "default_true")]
+    pub assign_main: bool,
+    /// Optional Mute Group assignment (`Some(0..=3)`).
+    #[serde(default)]
+    pub mute_group: Option<u8>,
+    /// Per-Mix-Bus send levels in dB (`<= -79.0` = off) for Bus 1..4.
+    #[serde(default)]
+    pub bus_sends_db: Vec<f64>,
+    #[serde(default = "default_comp_attack_ms")]
+    pub comp_attack_ms: f64,
+    #[serde(default = "default_comp_release_ms")]
+    pub comp_release_ms: f64,
+    #[serde(default)]
+    pub comp_makeup_db: f64,
+}
+
+fn default_comp_attack_ms() -> f64 {
+    12.0
+}
+
+fn default_comp_release_ms() -> f64 {
+    140.0
 }
 
 fn default_teal_tag() -> String {
@@ -162,7 +185,7 @@ impl ChannelModel {
             solo: false,
             pad_db: false,
             polarity_inverted: false,
-            hpf_hz: if is_loopback { 20.0 } else { 60.0 },
+            hpf_hz: 20.0,
             pan: 0.0,
             comp_enabled: false,
             comp_threshold_db: -18.0,
@@ -177,6 +200,12 @@ impl ChannelModel {
             color_tag: "teal".into(),
             vca_group: None,
             dyn_pre_eq: false,
+            assign_main: true,
+            mute_group: None,
+            bus_sends_db: vec![-96.0; 4],
+            comp_attack_ms: 12.0,
+            comp_release_ms: 140.0,
+            comp_makeup_db: 0.0,
         }
     }
 
@@ -276,13 +305,25 @@ pub struct ClarityModel {
 
 impl Default for ClarityModel {
     fn default() -> Self {
-        Self::preset("studio-clarity")
+        Self::preset("clean-punch")
     }
 }
 
 impl ClarityModel {
     pub fn preset(id: &str) -> Self {
         match id {
+            "clean-punch" => ClarityModel {
+                enabled: true,
+                profile: "clean-punch".into(),
+                de_mud_pct: 0.0,
+                focus_pct: 38.0,
+                air_silk_pct: 22.0,
+                deep_bass_pct: 32.0,
+                glue_pct: 0.0,
+                space_pct: 0.0,
+                small_speaker_guard: false,
+                auto_loudness_match: false,
+            },
             "reference-pure" => ClarityModel {
                 enabled: false,
                 profile: "reference-pure".into(),
@@ -329,7 +370,7 @@ impl ClarityModel {
                 glue_pct: 44.0,
                 space_pct: 35.0,
                 small_speaker_guard: false,
-                auto_loudness_match: true,
+                auto_loudness_match: false,
             },
             "club-bass" => ClarityModel {
                 enabled: true,
@@ -341,7 +382,7 @@ impl ClarityModel {
                 glue_pct: 55.0,
                 space_pct: 48.0,
                 small_speaker_guard: false,
-                auto_loudness_match: true,
+                auto_loudness_match: false,
             },
             "live-pa" => ClarityModel {
                 enabled: true,
@@ -353,7 +394,7 @@ impl ClarityModel {
                 glue_pct: 42.0,
                 space_pct: 30.0,
                 small_speaker_guard: false,
-                auto_loudness_match: true,
+                auto_loudness_match: false,
             },
             _ => ClarityModel {
                 enabled: true,
@@ -365,7 +406,7 @@ impl ClarityModel {
                 glue_pct: 35.0,
                 space_pct: 35.0,
                 small_speaker_guard: false,
-                auto_loudness_match: true,
+                auto_loudness_match: false,
             },
         }
     }
@@ -481,6 +522,15 @@ pub struct ZoneModel {
     /// Per-input-channel send levels in dB (`<= -79.0` = OFF) when `matrix_enabled == true`.
     #[serde(default)]
     pub matrix_sends_db: Vec<f64>,
+    /// Optional Mix-Bus-to-Matrix send levels in dB (`<= -79.0` = OFF).
+    #[serde(default)]
+    pub matrix_bus_sends_db: Vec<f64>,
+    /// Output zone source (`None` = Main L/R or Matrix; `Some(0..4)` = Mix Bus 1..4).
+    #[serde(default)]
+    pub bus_source: Option<u8>,
+    /// Hardware ProtectionProfile (`R-1`).
+    #[serde(default)]
+    pub protection: ProtectionProfile,
 }
 
 fn default_zone_eq_bands() -> Vec<EqBandModel> {
@@ -567,7 +617,7 @@ impl ZoneModel {
             super_bass_boost_db: 0.0,
             super_bass_mode: 2,
             super_bass_hpf_hz: 28.0,
-            limiter_enabled: true,
+            limiter_enabled: false,
             limiter_ceiling_db: -1.0,
             standby: false,
             hardware_output_id: dev.id.clone(),
@@ -577,6 +627,9 @@ impl ZoneModel {
             output_channel_pair: String::new(),
             matrix_enabled: false,
             matrix_sends_db,
+            matrix_bus_sends_db: vec![-96.0; 4],
+            bus_source: None,
+            protection: ProtectionProfile::default(),
         }
     }
 
@@ -973,12 +1026,89 @@ fn default_obs_port() -> u16 {
     4455
 }
 
+fn default_center_lfe_hz() -> f64 {
+    120.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VcaGroupModel {
     pub name: String,
     pub fader_db: f64,
     pub mute: bool,
     pub color_tag: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MixBusModel {
+    pub id: String,
+    pub name: String,
+    pub color_tag: String,
+    pub level_db: f64,
+    pub mute: bool,
+    pub solo: bool,
+    pub pan: f64,
+    pub assign_main: bool,
+    pub comp_enabled: bool,
+    pub comp_threshold_db: f64,
+    pub comp_ratio: f64,
+    pub comp_attack_ms: f64,
+    pub comp_release_ms: f64,
+    pub comp_makeup_db: f64,
+}
+
+impl Default for MixBusModel {
+    fn default() -> Self {
+        MixBusModel {
+            id: "bus-1".into(),
+            name: "BUS 1".into(),
+            color_tag: "blue".into(),
+            level_db: 0.0,
+            mute: false,
+            solo: false,
+            pan: 0.0,
+            assign_main: true,
+            comp_enabled: false,
+            comp_threshold_db: -18.0,
+            comp_ratio: 2.5,
+            comp_attack_ms: 12.0,
+            comp_release_ms: 140.0,
+            comp_makeup_db: 0.0,
+        }
+    }
+}
+
+pub fn default_mix_buses() -> Vec<MixBusModel> {
+    vec![
+        MixBusModel {
+            id: "bus-1".into(),
+            name: "BUS 1 VOX".into(),
+            color_tag: "blue".into(),
+            assign_main: true,
+            ..Default::default()
+        },
+        MixBusModel {
+            id: "bus-2".into(),
+            name: "BUS 2 BAND".into(),
+            color_tag: "emerald".into(),
+            assign_main: true,
+            ..Default::default()
+        },
+        MixBusModel {
+            id: "bus-3".into(),
+            name: "BUS 3 SPEECH".into(),
+            color_tag: "amber".into(),
+            assign_main: true,
+            ..Default::default()
+        },
+        MixBusModel {
+            id: "bus-4".into(),
+            name: "BUS 4 AUX".into(),
+            color_tag: "teal".into(),
+            assign_main: false,
+            ..Default::default()
+        },
+    ]
 }
 
 pub fn default_vca_groups() -> Vec<VcaGroupModel> {
@@ -1011,11 +1141,15 @@ pub fn default_vca_groups() -> Vec<VcaGroupModel> {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RecallScope {
     pub mix: bool,
     pub dsp: bool,
     pub output_eq_xover: bool,
     pub routing_matrix: bool,
+    /// When `true` (`F-2` default), snapshot recall NEVER overwrites speaker limiters
+    /// or active `ProtectionProfile` loudspeaker safety settings!
+    pub protection_safe: bool,
 }
 
 impl Default for RecallScope {
@@ -1025,6 +1159,7 @@ impl Default for RecallScope {
             dsp: true,
             output_eq_xover: true,
             routing_matrix: true,
+            protection_safe: true,
         }
     }
 }
@@ -1173,6 +1308,10 @@ pub struct ShowMemory {
     pub channels: Vec<ChannelModel>,
     #[serde(default = "default_vca_groups")]
     pub vca_groups: Vec<VcaGroupModel>,
+    #[serde(default = "default_mix_buses")]
+    pub mix_buses: Vec<MixBusModel>,
+    #[serde(default)]
+    pub mute_groups: [bool; 4],
     pub dsp_bypassed: bool,
     pub input_trim_db: f64,
     pub master_output_gain_db: f64,
@@ -1257,6 +1396,10 @@ pub struct ConsoleState {
     pub show_name: String,
     #[serde(default = "default_vca_groups")]
     pub vca_groups: Vec<VcaGroupModel>,
+    #[serde(default = "default_mix_buses")]
+    pub mix_buses: Vec<MixBusModel>,
+    #[serde(default)]
+    pub mute_groups: [bool; 4],
     #[serde(default)]
     pub memories: Vec<ShowMemory>,
     #[serde(default)]
@@ -1325,13 +1468,32 @@ pub struct ConsoleState {
     pub record_source: RecordSource,
     #[serde(default)]
     pub link_rec_with_obs: bool,
-    /// OBS WebSocket v5 remote control settings.
+    /// OBS WebSocket v5 remote control settings (encrypted at rest via Windows DPAPI).
     #[serde(default = "default_obs_host")]
     pub obs_host: String,
     #[serde(default = "default_obs_port")]
     pub obs_port: u16,
     #[serde(default)]
     pub obs_password: String,
+    /// Dedicated PFL / Cue headphone monitor output (`HKM-001`, None = meter only).
+    #[serde(default)]
+    pub cue_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub cue_gain_db: f64,
+    /// Explicit Solo-In-Place arm switch (`false` = strictly safe non-destructive PFL Cue).
+    #[serde(default)]
+    pub sip_mode_armed: bool,
+    /// Operator-designated failover speaker (`HKM-007`, None = fail silent + alarm).
+    #[serde(default)]
+    pub failover_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub allow_default_failover: bool,
+    /// Center/LFE discrete jack split crossover frequency in Hz (default 120 Hz).
+    #[serde(default = "default_center_lfe_hz")]
+    pub center_lfe_xover_hz: f64,
+    /// Schema/profile migration revision for persisted console sessions (`2` = full-range opt-in limiter + clean-punch).
+    #[serde(default)]
+    pub audio_profile_rev: u32,
 }
 
 impl Default for ConsoleState {
@@ -1360,7 +1522,7 @@ impl Default for ConsoleState {
             comp_attack_ms: 12.0,
             comp_release_ms: 140.0,
             comp_makeup_db: 0.0,
-            limiter_enabled: true,
+            limiter_enabled: false,
             limiter_ceiling_db: -1.0,
             limiter_release_ms: 80.0,
             zero_latency_mode: true,
@@ -1376,6 +1538,8 @@ impl Default for ConsoleState {
             mono_sum: false,
             show_name: default_show_name(),
             vca_groups: default_vca_groups(),
+            mix_buses: default_mix_buses(),
+            mute_groups: [false; 4],
             memories: Vec::new(),
             active_memory_idx: None,
             talkback_active: false,
@@ -1409,7 +1573,14 @@ impl Default for ConsoleState {
             obs_host: default_obs_host(),
             obs_port: default_obs_port(),
             obs_password: String::new(),
+            cue_endpoint_id: None,
+            cue_gain_db: 0.0,
+            sip_mode_armed: false,
+            failover_endpoint_id: None,
+            allow_default_failover: false,
+            center_lfe_xover_hz: default_center_lfe_hz(),
             afs: AfsModel::default(),
+            audio_profile_rev: 2,
         }
     }
 }
@@ -1701,12 +1872,34 @@ impl ConsoleState {
         self.vca_groups.truncate(4);
     }
 
+    pub fn ensure_bus_defaults(&mut self) {
+        if self.mix_buses.len() < 4 {
+            let defs = default_mix_buses();
+            for item in defs.into_iter().take(4).skip(self.mix_buses.len()) {
+                self.mix_buses.push(item);
+            }
+        }
+        self.mix_buses.truncate(4);
+        for ch in &mut self.channels {
+            if ch.bus_sends_db.len() < 4 {
+                ch.bus_sends_db.resize(4, -96.0);
+            }
+        }
+        for z in &mut self.zones {
+            if z.matrix_bus_sends_db.len() < 4 {
+                z.matrix_bus_sends_db.resize(4, -96.0);
+            }
+        }
+    }
+
     pub fn capture_memory(&self, name: String, notes: String) -> ShowMemory {
         ShowMemory {
             name,
             notes,
             channels: self.channels.clone(),
             vca_groups: self.vca_groups.clone(),
+            mix_buses: self.mix_buses.clone(),
+            mute_groups: self.mute_groups,
             dsp_bypassed: self.dsp_bypassed,
             input_trim_db: self.input_trim_db,
             master_output_gain_db: self.master_output_gain_db,
@@ -1770,11 +1963,25 @@ impl ConsoleState {
                     ch.color_tag = s.color_tag.clone();
                     ch.vca_group = s.vca_group;
                     ch.dyn_pre_eq = s.dyn_pre_eq;
+                    ch.assign_main = s.assign_main;
+                    ch.mute_group = s.mute_group;
+                    ch.bus_sends_db = if s.bus_sends_db.is_empty() {
+                        vec![-96.0; 4]
+                    } else {
+                        s.bus_sends_db.clone()
+                    };
+                    ch.comp_attack_ms = s.comp_attack_ms;
+                    ch.comp_release_ms = s.comp_release_ms;
+                    ch.comp_makeup_db = s.comp_makeup_db;
                 }
             }
             if mem.vca_groups.len() == 4 {
                 self.vca_groups = mem.vca_groups.clone();
             }
+            if mem.mix_buses.len() == 4 {
+                self.mix_buses = mem.mix_buses.clone();
+            }
+            self.mute_groups = mem.mute_groups;
             self.master_output_gain_db = mem.master_output_gain_db;
             self.input_trim_db = mem.input_trim_db;
         }
@@ -1833,15 +2040,23 @@ impl ConsoleState {
                     if scope.output_eq_xover {
                         z.eq_enabled = sz.eq_enabled;
                         z.eq_bands = sz.eq_bands.clone();
-                        z.xover_enabled = sz.xover_enabled;
-                        z.hpf_enabled = sz.hpf_enabled;
-                        z.hpf_hz = sz.hpf_hz;
-                        z.hpf_lr24 = sz.hpf_lr24;
-                        z.hpf_slope = sz.hpf_slope.clone();
-                        z.lpf_enabled = sz.lpf_enabled;
-                        z.lpf_hz = sz.lpf_hz;
-                        z.lpf_lr24 = sz.lpf_lr24;
-                        z.lpf_slope = sz.lpf_slope.clone();
+                        let prot_locked = scope.protection_safe && z.protection.enabled;
+                        if !prot_locked {
+                            z.xover_enabled = sz.xover_enabled;
+                            z.hpf_enabled = sz.hpf_enabled;
+                            z.hpf_hz = sz.hpf_hz;
+                            z.hpf_lr24 = sz.hpf_lr24;
+                            z.hpf_slope = sz.hpf_slope.clone();
+                            z.lpf_enabled = sz.lpf_enabled;
+                            z.lpf_hz = sz.lpf_hz;
+                            z.lpf_lr24 = sz.lpf_lr24;
+                            z.lpf_slope = sz.lpf_slope.clone();
+                            z.limiter_enabled = sz.limiter_enabled;
+                            z.limiter_ceiling_db = sz.limiter_ceiling_db;
+                        } else {
+                            // Keep active loudspeaker protection parameters untouched during scene recall (`F-2`).
+                            z.hpf_hz = sz.hpf_hz.max(z.protection.min_hpf_hz);
+                        }
                         z.phase_ap = sz.phase_ap;
                         z.three_way_enabled = sz.three_way_enabled;
                         z.three_way_sub_mid_hz = sz.three_way_sub_mid_hz;
@@ -1859,8 +2074,6 @@ impl ConsoleState {
                         z.super_bass_boost_db = sz.super_bass_boost_db;
                         z.super_bass_mode = sz.super_bass_mode;
                         z.super_bass_hpf_hz = sz.super_bass_hpf_hz;
-                        z.limiter_enabled = sz.limiter_enabled;
-                        z.limiter_ceiling_db = sz.limiter_ceiling_db;
                         z.delay_ms = sz.delay_ms;
                         z.delay_locked = sz.delay_locked;
                         z.level_db = sz.level_db;
@@ -1869,6 +2082,12 @@ impl ConsoleState {
                         z.matrix_enabled = sz.matrix_enabled;
                         z.matrix_sends_db = sz.matrix_sends_db.clone();
                         z.matrix_sends_db.resize(self.channels.len().max(1), -96.0);
+                        z.matrix_bus_sends_db = if sz.matrix_bus_sends_db.is_empty() {
+                            vec![-96.0; 4]
+                        } else {
+                            sz.matrix_bus_sends_db.clone()
+                        };
+                        z.bus_source = sz.bus_source;
                     }
                 }
             }
@@ -2069,14 +2288,17 @@ impl ConsoleState {
         self.stereo_width = 1.0;
         self.polarity_inverted = false;
         self.master_delay_ms = 0.0;
-        self.clarity = ClarityModel::preset("studio-clarity");
+        self.clarity = ClarityModel::preset("reference-pure");
         self.comp_enabled = false;
-        self.limiter_enabled = true;
+        self.limiter_enabled = false;
         self.limiter_ceiling_db = -1.0;
         self.geq31_enabled = false;
         self.geq31_gains.fill(0.0);
         for z in &mut self.zones {
             z.level_db = 0.0;
+            if !z.protection.enabled || z.protection.commissioning_override {
+                z.limiter_enabled = false;
+            }
             z.limiter_ceiling_db = -1.0;
             z.polarity_inverted = false;
             z.mute = false;
@@ -2129,6 +2351,10 @@ impl ConsoleState {
                     comp_enabled: Some(c.comp_enabled),
                     comp_threshold_db: Some(c.comp_threshold_db),
                     comp_ratio: Some(c.comp_ratio),
+                    comp_attack_ms: Some(c.comp_attack_ms),
+                    comp_release_ms: Some(c.comp_release_ms),
+                    comp_makeup_db: Some(c.comp_makeup_db),
+                    comp_auto_makeup: Some(false),
                     eq_low_db: c.eq_low_db,
                     eq_mid_db: c.eq_mid_db,
                     eq_mid_freq_hz: c.eq_mid_freq_hz,
@@ -2143,7 +2369,31 @@ impl ConsoleState {
                         slots,
                     }),
                     dyn_pre_eq: c.dyn_pre_eq,
+                    assign_main: Some(c.assign_main),
+                    mute_group: c.mute_group,
+                    bus_sends_db: c.bus_sends_db.clone(),
                 }
+            })
+            .collect();
+
+        let mix_buses: Vec<MixBusConfig> = self
+            .mix_buses
+            .iter()
+            .take(4)
+            .map(|b| MixBusConfig {
+                id: b.id.clone(),
+                name: b.name.clone(),
+                level_db: b.level_db,
+                mute: b.mute,
+                solo: b.solo,
+                pan: b.pan,
+                assign_main: b.assign_main,
+                comp_enabled: b.comp_enabled,
+                comp_threshold_db: b.comp_threshold_db,
+                comp_ratio: b.comp_ratio,
+                comp_attack_ms: b.comp_attack_ms,
+                comp_release_ms: b.comp_release_ms,
+                comp_makeup_db: b.comp_makeup_db,
             })
             .collect();
 
@@ -2250,6 +2500,9 @@ impl ConsoleState {
                     },
                     matrix_enabled: z.matrix_enabled,
                     matrix_sends_db: z.matrix_sends_db.clone(),
+                    matrix_bus_sends_db: z.matrix_bus_sends_db.clone(),
+                    bus_source: z.bus_source,
+                    protection: Some(z.protection.clone()),
                     amp: Some(OutputAmpConfig {
                         limiter_enabled: z.limiter_enabled,
                         limiter_ceiling_db: z.limiter_ceiling_db,
@@ -2269,6 +2522,8 @@ impl ConsoleState {
             schema_version: ENGINE_CONFIG_SCHEMA_VERSION,
             source_mode: self.source_mode.clone(),
             channels,
+            mix_buses,
+            mute_groups: self.mute_groups,
             dsp: DspConfig {
                 bypassed: self.dsp_bypassed,
                 input_trim_db: self.input_trim_db,
@@ -2359,6 +2614,20 @@ impl ConsoleState {
                 talkback_active: self.talkback_active,
                 emergency_mute: self.emergency_mute,
                 output_endpoint_id: out_ep.clone(),
+                cue_endpoint_id: self
+                    .cue_endpoint_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != "none" && *s != "default")
+                    .map(|s| s.to_string()),
+                cue_gain_db: self.cue_gain_db,
+                sip_mode_armed: self.sip_mode_armed,
+                failover_endpoint_id: self
+                    .failover_endpoint_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != "none" && *s != "default")
+                    .map(|s| s.to_string()),
+                allow_default_failover: self.allow_default_failover,
+                center_lfe_xover_hz: self.center_lfe_xover_hz,
                 stream_endpoint_id: if self.stream_enabled {
                     self.stream_endpoint_id
                         .as_deref()
@@ -2421,7 +2690,30 @@ impl ConsoleState {
                 if parsed.obs_port == 0 {
                     parsed.obs_port = default_obs_port();
                 }
+                parsed.obs_password = unprotect_secret(&parsed.obs_password);
                 parsed.ensure_vca_defaults();
+                parsed.ensure_bus_defaults();
+                if parsed.audio_profile_rev < 2 {
+                    // One-time upgrade to full-range opt-in limiters + Clean Punch (no vocal ducking!)
+                    parsed.limiter_enabled = false;
+                    for z in &mut parsed.zones {
+                        if !z.protection.enabled || z.protection.commissioning_override {
+                            z.limiter_enabled = false;
+                        }
+                    }
+                    for ch in &mut parsed.channels {
+                        if (ch.hpf_hz - 60.0).abs() < 0.5 {
+                            ch.hpf_hz = 20.0;
+                        }
+                    }
+                    if parsed.clarity.profile == "pc-speaker-pro"
+                        || parsed.clarity.profile == "studio-clarity"
+                    {
+                        parsed.clarity = ClarityModel::preset("clean-punch");
+                    }
+                    parsed.audio_profile_rev = 2;
+                    let _ = parsed.save_to_disk();
+                }
                 return parsed;
             }
         }
@@ -2434,7 +2726,9 @@ impl ConsoleState {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut to_save = self.clone();
+        to_save.obs_password = protect_secret(&self.obs_password);
+        let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
         let tmp_path = path.with_extension("json.tmp");
         let bak_path = path.with_extension("json.bak");
         {
@@ -2447,4 +2741,101 @@ impl ConsoleState {
         }
         std::fs::rename(&tmp_path, &path).map_err(|e| e.to_string())
     }
+}
+
+/// Protect sensitive secrets (e.g. `obs_password`) at rest using Windows DPAPI (`N-5`).
+#[cfg(windows)]
+pub fn protect_secret(plain: &str) -> String {
+    use base64::Engine;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    if plain.is_empty() || plain.starts_with("dpapi:") {
+        return plain.to_string();
+    }
+    let bytes = plain.as_bytes();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `in_blob` points to valid immutable UTF-8 bytes for the duration of the synchronous
+    // DPAPI call; any buffer allocated by CryptProtectData in `out_blob.pbData` is freed via LocalFree.
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            windows::core::PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_ok()
+    };
+    if !ok || out_blob.pbData.is_null() {
+        return plain.to_string();
+    }
+    // SAFETY: `out_blob.pbData` was allocated by `CryptProtectData` with `out_blob.cbData` bytes.
+    let enc = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(enc);
+    unsafe {
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
+    }
+    format!("dpapi:{b64}")
+}
+
+#[cfg(windows)]
+pub fn unprotect_secret(stored: &str) -> String {
+    use base64::Engine;
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let Some(b64) = stored.strip_prefix("dpapi:") else {
+        return stored.to_string();
+    };
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return String::new();
+    };
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: raw.len() as u32,
+        pbData: raw.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `in_blob` points to decoded cipher bytes; `out_blob.pbData` is freed cleanly via LocalFree.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_ok()
+    };
+    if !ok || out_blob.pbData.is_null() {
+        return String::new();
+    }
+    // SAFETY: `out_blob.pbData` has `out_blob.cbData` valid decrypted bytes from `CryptUnprotectData`.
+    let plain_bytes =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let out = String::from_utf8_lossy(plain_bytes).into_owned();
+    unsafe {
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut core::ffi::c_void));
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn protect_secret(plain: &str) -> String {
+    plain.to_string()
+}
+
+#[cfg(not(windows))]
+pub fn unprotect_secret(stored: &str) -> String {
+    stored.to_string()
 }

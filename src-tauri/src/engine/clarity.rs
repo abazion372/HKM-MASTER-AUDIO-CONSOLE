@@ -112,10 +112,10 @@ impl BandComp {
         let gr_db = if over <= -half_k {
             0.0
         } else if over >= half_k {
-            (over * slope).min(7.5)
+            (over * slope).min(4.0)
         } else {
             let x = over + half_k;
-            ((slope * x * x) / (2.0 * self.knee_db)).min(7.5)
+            ((slope * x * x) / (2.0 * self.knee_db)).min(4.0)
         };
 
         // Window-gated gentle auto-makeup so quiet silence never rises
@@ -320,9 +320,9 @@ impl ClarityKitchen {
             mb_lp2500_b: mk_svf(BiquadKind::Lowpass, 2500.0, BW_Q, 0.0),
             mb_hp2500_a: mk_svf(BiquadKind::Highpass, 2500.0, BW_Q, 0.0),
             mb_hp2500_b: mk_svf(BiquadKind::Highpass, 2500.0, BW_Q, 0.0),
-            mb_comp_low: BandComp::new(-22.0, 2.4, 0.024, 0.140, sr as f64),
-            mb_comp_mid: BandComp::new(-20.0, 1.9, 0.016, 0.120, sr as f64),
-            mb_comp_high: BandComp::new(-24.0, 1.7, 0.014, 0.095, sr as f64),
+            mb_comp_low: BandComp::new(-14.0, 2.4, 0.024, 0.140, sr as f64),
+            mb_comp_mid: BandComp::new(-12.0, 1.9, 0.016, 0.120, sr as f64),
+            mb_comp_high: BandComp::new(-16.0, 1.7, 0.014, 0.095, sr as f64),
 
             ms_side_low_lp: mk_svf(BiquadKind::Lowpass, 115.0, BW_Q, 0.0),
             ms_side_air_hp: mk_svf(BiquadKind::Highpass, 650.0, BW_Q, 0.0),
@@ -761,12 +761,11 @@ impl ClarityKitchen {
 
                 let target_db = if self.tr_fast_db > -50.0 {
                     let atk_diff = (self.tr_fast_db - self.tr_slow_db).clamp(0.0, 10.0);
-                    let sus_diff = (self.tr_slow_db - self.tr_fast_db).clamp(0.0, 10.0);
-                    (atk_diff * 0.28 - sus_diff * 0.11) * fo_amt
+                    atk_diff * 0.28 * fo_amt
                 } else {
                     0.0
                 };
-                let target_g = db_to_gain_f64(target_db.clamp(-1.5, 2.6));
+                let target_g = db_to_gain_f64(target_db.clamp(0.0, 2.2));
                 self.tr_gain_smooth = g_c * self.tr_gain_smooth + (1.0 - g_c) * target_g;
 
                 *l = (low_l + hi_l * self.tr_gain_smooth) as f32;
@@ -950,10 +949,10 @@ impl ClarityKitchen {
                 let p_out = 0.5 * (kl * kl + kr * kr);
                 if p_out > 6.3e-5 && self.loud_in_sq > 6.3e-5 {
                     self.loud_out_sq = sanitize_f64(k_c * self.loud_out_sq + (1.0 - k_c) * p_out);
-                    // Match perceived loudness cleanly within [-3.5 dB, +3.5 dB]
+                    // Subtle gain trim only (clamp [0.90, 1.25]) so strong vocals never duck the mix!
                     let ratio = (self.loud_in_sq / self.loud_out_sq.max(1e-9))
                         .sqrt()
-                        .clamp(0.668, 1.496);
+                        .clamp(0.90, 1.25);
                     self.loud_trim_lin = trim_c * self.loud_trim_lin + (1.0 - trim_c) * ratio;
                 }
                 ol *= self.loud_trim_lin;

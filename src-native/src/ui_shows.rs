@@ -55,6 +55,9 @@ pub fn render_shows_dashboard(
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
+                if console_tactile_button(ui, "PROTECT SAFE", recall_scope.protection_safe, ACCENT_EMERALD, false).clicked() {
+                    recall_scope.protection_safe = !recall_scope.protection_safe;
+                }
                 if console_tactile_button(ui, "MATRIX", recall_scope.routing_matrix, ACCENT_EMERALD, false).clicked() {
                     recall_scope.routing_matrix = !recall_scope.routing_matrix;
                 }

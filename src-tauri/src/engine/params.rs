@@ -82,10 +82,15 @@ pub struct FxRackState {
 // Input channel (DSP + binding fields only)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, Deserialize)]
+fn default_preamp_gain_db() -> f64 {
+    24.0
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InputChannel {
     pub id: String,
+    #[serde(default = "default_preamp_gain_db")]
     pub gain_db: f64,
     pub fader_db: f64,
     pub mute: bool,
@@ -97,6 +102,10 @@ pub struct InputChannel {
     pub comp_enabled: Option<bool>,
     pub comp_threshold_db: Option<f64>,
     pub comp_ratio: Option<f64>,
+    pub comp_attack_ms: Option<f64>,
+    pub comp_release_ms: Option<f64>,
+    pub comp_makeup_db: Option<f64>,
+    pub comp_auto_makeup: Option<bool>,
     pub eq_low_db: f64,
     pub eq_mid_db: f64,
     pub eq_mid_freq_hz: f64,
@@ -105,6 +114,45 @@ pub struct InputChannel {
     pub fx_rack: Option<FxRackState>,
     /// Per-path DSP processing order: `false` = EQ/FX -> Dynamics, `true` = Dynamics -> EQ/FX.
     pub dyn_pre_eq: bool,
+    /// Route this strip into Main L/R bus (`None` / `Some(true)` = assigned; `Some(false)` = bus/matrix only).
+    pub assign_main: Option<bool>,
+    /// Optional Mute Group assignment (`Some(0..=3)` for Mute Groups 1..4).
+    pub mute_group: Option<u8>,
+    /// Per-Mix-Bus send levels in dB (`<= -79.0` = off) for Mix Buses `0..MAX_BUSES`.
+    pub bus_sends_db: Vec<f64>,
+}
+
+impl Default for InputChannel {
+    fn default() -> Self {
+        InputChannel {
+            id: String::new(),
+            gain_db: default_preamp_gain_db(),
+            fader_db: 0.0,
+            mute: false,
+            solo: false,
+            pad_db: false,
+            polarity_inverted: false,
+            hpf_hz: 20.0,
+            pan: 0.0,
+            comp_enabled: None,
+            comp_threshold_db: None,
+            comp_ratio: None,
+            comp_attack_ms: None,
+            comp_release_ms: None,
+            comp_makeup_db: None,
+            comp_auto_makeup: None,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_mid_freq_hz: 1200.0,
+            eq_high_db: 0.0,
+            hardware_input_id: None,
+            fx_rack: None,
+            dyn_pre_eq: false,
+            assign_main: None,
+            mute_group: None,
+            bus_sends_db: Vec::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,14 +482,14 @@ pub struct ClarityConfig {
 impl Default for ClarityConfig {
     fn default() -> Self {
         ClarityConfig {
-            enabled: true,
-            profile: "studio-clarity".to_string(),
-            de_mud_pct: 45.0,
-            focus_pct: 38.0,
-            air_silk_pct: 35.0,
-            deep_bass_pct: 30.0,
-            glue_pct: 35.0,
-            space_pct: 35.0,
+            enabled: false,
+            profile: "reference-pure".to_string(),
+            de_mud_pct: 0.0,
+            focus_pct: 0.0,
+            air_silk_pct: 0.0,
+            deep_bass_pct: 0.0,
+            glue_pct: 0.0,
+            space_pct: 0.0,
             small_speaker_guard: false,
             auto_loudness_match: true,
         }
@@ -885,6 +933,45 @@ impl Default for OutputAmpConfig {
     }
 }
 
+fn default_max_ceiling_db() -> f64 {
+    -0.5
+}
+
+fn default_driver_class() -> String {
+    "full-range".into()
+}
+
+/// Hardware Loudspeaker Protection Profile (`R-1`).
+/// When `enabled == true && !commissioning_override`, the audio engine enforces
+/// minimum protective HPF and mandatory limiting directly in `OutputRail::apply`
+/// regardless of user DSP settings or UI overrides.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProtectionProfile {
+    pub enabled: bool,
+    #[serde(default = "default_driver_class")]
+    pub driver_class: String,
+    pub min_hpf_hz: f64,
+    #[serde(default = "default_max_ceiling_db")]
+    pub max_ceiling_db: f64,
+    #[serde(default = "default_true_mon")]
+    pub limiter_mandatory: bool,
+    pub commissioning_override: bool,
+}
+
+impl Default for ProtectionProfile {
+    fn default() -> Self {
+        ProtectionProfile {
+            enabled: false,
+            driver_class: default_driver_class(),
+            min_hpf_hz: 20.0,
+            max_ceiling_db: default_max_ceiling_db(),
+            limiter_mandatory: true,
+            commissioning_override: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SpeakerZone {
@@ -905,10 +992,16 @@ pub struct SpeakerZone {
     /// Per-rail Linear-Phase Partitioned FIR Convolution filter (up to 4096 taps).
     pub fir: RailFirConfig,
     /// When `true`, this rail receives an independent `N x M` custom mix from input strips
-    /// using `matrix_sends_db[strip_idx]` instead of the shared Master L/R bus!
+    /// (and optionally Mix Buses via `matrix_bus_sends_db`) instead of the shared Master L/R bus!
     pub matrix_enabled: bool,
     /// Per-input-strip send levels in dB (`<= -79.0` = muted/off) when `matrix_enabled == true`.
     pub matrix_sends_db: Vec<f64>,
+    /// Optional Mix-Bus-to-Matrix send levels in dB (`<= -79.0` = muted/off).
+    pub matrix_bus_sends_db: Vec<f64>,
+    /// Optional source selection (`None` = Master L/R or Matrix; `Some(0..MAX_BUSES)` = Mix Bus source).
+    pub bus_source: Option<u8>,
+    /// Mandatory loudspeaker protection profile (minimum HPF & non-bypassable ceiling).
+    pub protection: Option<ProtectionProfile>,
     pub amp: Option<OutputAmpConfig>,
     pub hardware_output_id: Option<String>,
     /// `${deviceId}::jack::${slot}` discrete jack patch.
@@ -936,6 +1029,10 @@ fn default_stream_ceiling_db() -> f64 {
     -1.0
 }
 
+fn default_center_lfe_hz() -> f64 {
+    120.0
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MonitorParams {
@@ -946,6 +1043,19 @@ pub struct MonitorParams {
     pub emergency_mute: bool,
     /// Primary PA render endpoint (None = system default).
     pub output_endpoint_id: Option<String>,
+    /// Optional dedicated PFL / Cue headphone monitor render endpoint.
+    pub cue_endpoint_id: Option<String>,
+    /// PFL / Cue monitor bus level (-48..+12 dB).
+    pub cue_gain_db: f64,
+    /// Explicit Solo-In-Place arm flag (`false` = strictly non-destructive PFL Cue!).
+    pub sip_mode_armed: bool,
+    /// Operator-designated failover render endpoint (when primary output fails).
+    pub failover_endpoint_id: Option<String>,
+    /// Explicit permission to fall back to OS Default speaker on primary failure (default `false` = fail silent + alarm).
+    pub allow_default_failover: bool,
+    /// Center/LFE hardware split crossover frequency in Hz (default 120 Hz, clamped 40..300 Hz).
+    #[serde(default = "default_center_lfe_hz")]
+    pub center_lfe_xover_hz: f64,
     /// OBS/stream render endpoint (None = disabled).
     pub stream_endpoint_id: Option<String>,
     /// Dedicated broadcast stream bus active gate (independent of PA mute).
@@ -973,6 +1083,12 @@ impl Default for MonitorParams {
             talkback_active: false,
             emergency_mute: false,
             output_endpoint_id: None,
+            cue_endpoint_id: None,
+            cue_gain_db: 0.0,
+            sip_mode_armed: false,
+            failover_endpoint_id: None,
+            allow_default_failover: false,
+            center_lfe_xover_hz: default_center_lfe_hz(),
             stream_endpoint_id: None,
             stream_enabled: true,
             stream_gain_db: 0.0,
@@ -985,11 +1101,53 @@ impl Default for MonitorParams {
     }
 }
 
+/// Stereo Mix Bus / Subgroup / Aux Bus (`HKM-002` / `F-1`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MixBusConfig {
+    pub id: String,
+    pub name: String,
+    pub level_db: f64,
+    pub mute: bool,
+    pub solo: bool,
+    pub pan: f64,
+    /// When `true` (Subgroup mode), this bus sums into Main L/R pre-MasterChain.
+    /// When `false` (Aux/Monitor mode), it feeds only Zone `bus_source` / Matrix sends.
+    #[serde(default = "default_true_mon")]
+    pub assign_main: bool,
+    pub comp_enabled: bool,
+    pub comp_threshold_db: f64,
+    pub comp_ratio: f64,
+    pub comp_attack_ms: f64,
+    pub comp_release_ms: f64,
+    pub comp_makeup_db: f64,
+}
+
+impl Default for MixBusConfig {
+    fn default() -> Self {
+        MixBusConfig {
+            id: String::new(),
+            name: String::new(),
+            level_db: 0.0,
+            mute: false,
+            solo: false,
+            pan: 0.0,
+            assign_main: true,
+            comp_enabled: false,
+            comp_threshold_db: -18.0,
+            comp_ratio: 2.5,
+            comp_attack_ms: 12.0,
+            comp_release_ms: 140.0,
+            comp_makeup_db: 0.0,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Whole-engine config snapshot
 // ---------------------------------------------------------------------------
 
-pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const ENGINE_CONFIG_SCHEMA_VERSION: u32 = 2;
 
 fn default_schema_version() -> u32 {
     ENGINE_CONFIG_SCHEMA_VERSION
@@ -998,12 +1156,16 @@ fn default_schema_version() -> u32 {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EngineConfig {
-    /// Versioned control-plane schema (defaults to `1` for backwards compatibility).
+    /// Versioned control-plane schema (defaults to `2` for Mix Buses + Cue/PFL + Protection).
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// "live-mic" | "desktop-audio" | "pink-noise"
     pub source_mode: String,
     pub channels: Vec<InputChannel>,
+    /// Up to 4 stereo Mix Buses (Subgroups or Aux sends).
+    pub mix_buses: Vec<MixBusConfig>,
+    /// 4 global Mute Groups (silencing all channels assigned to group `0..4`).
+    pub mute_groups: [bool; 4],
     pub dsp: DspConfig,
     pub zones: Vec<SpeakerZone>,
     /// Connector IDs currently confirmed by the Windows Device Topology API.
@@ -1018,6 +1180,8 @@ impl Default for EngineConfig {
             schema_version: ENGINE_CONFIG_SCHEMA_VERSION,
             source_mode: String::new(),
             channels: Vec::new(),
+            mix_buses: Vec::new(),
+            mute_groups: [false; 4],
             dsp: DspConfig::default(),
             zones: Vec::new(),
             verified_output_jack_ids: Vec::new(),
@@ -1079,6 +1243,7 @@ pub struct CallbackStats {
     pub deadline_misses: u64,
     pub graph_swaps: u64,
     pub panic_recoveries: u64,
+    pub fault_latched: bool,
     pub clip_samples: u64,
     pub last_exec_us: u32,
     pub avg_exec_us: u32,
@@ -1103,6 +1268,7 @@ pub struct EngineStatus {
     pub underruns: u64,
     pub overruns: u64,
     pub recoveries: u32,
+    pub fault_latched: bool,
     pub reported_latency_ms: f32,
     pub callback_stats: CallbackStats,
     pub last_error: Option<String>,

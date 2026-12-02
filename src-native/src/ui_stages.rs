@@ -440,6 +440,7 @@ pub fn render_workspace_inputs(
             }
             let card_h = (total_h - extra_h).max(385.0);
             let fader_h = (card_h - 246.0).clamp(96.0, 210.0);
+            let sip_armed = state.sip_mode_armed;
 
             egui::ScrollArea::horizontal()
                 .id_salt("hkm_inputs_fader_bay_scroll")
@@ -546,7 +547,12 @@ pub fn render_workspace_inputs(
                                 ch.mute = !ch.mute;
                                 changed = true;
                             }
-                            if console_tactile_button_sized(ui, "PFL", ch.solo, ACCENT_AMBER, locked, Vec2::new(btn_w, 22.0)).clicked() {
+                            let (pfl_lbl, pfl_col) = if sip_armed {
+                                ("SIP!", ACCENT_CRIMSON)
+                            } else {
+                                ("PFL", ACCENT_AMBER)
+                            };
+                            if console_tactile_button_sized(ui, pfl_lbl, ch.solo, pfl_col, locked, Vec2::new(btn_w, 22.0)).clicked() {
                                 ch.solo = !ch.solo;
                                 changed = true;
                             }
@@ -621,6 +627,32 @@ pub fn render_workspace_inputs(
                 if console_tactile_button(ui, ord_lbl, ch.dyn_pre_eq, ACCENT_AMBER, locked).clicked() {
                     ch.dyn_pre_eq = !ch.dyn_pre_eq;
                     changed = true;
+                }
+                if console_tactile_button(ui, "MAIN L/R", ch.assign_main, ACCENT_BLUE, locked).clicked() {
+                    ch.assign_main = !ch.assign_main;
+                    changed = true;
+                }
+                ui.label(RichText::new("MUTE GRP:").monospace().size(8.5).color(TEXT_MUTED));
+                if console_tactile_button(ui, "-", ch.mute_group.is_none(), TEXT_SECONDARY, locked).clicked() {
+                    ch.mute_group = None;
+                    changed = true;
+                }
+                for mg in 0..4u8 {
+                    if console_tactile_button(ui, &format!("M{}", mg + 1), ch.mute_group == Some(mg), ACCENT_CRIMSON, locked).clicked() {
+                        ch.mute_group = Some(mg);
+                        changed = true;
+                    }
+                }
+                ui.label(RichText::new("BUS:").monospace().size(8.5).color(TEXT_MUTED));
+                if ch.bus_sends_db.len() < 4 {
+                    ch.bus_sends_db.resize(4, -96.0);
+                }
+                for (bi, send_val) in ch.bus_sends_db.iter_mut().enumerate().take(4usize) {
+                    let send_on = *send_val > -79.0;
+                    if console_tactile_button(ui, &format!("B{}", bi + 1), send_on, ACCENT_TEAL, locked).clicked() {
+                        *send_val = if send_on { -96.0 } else { 0.0 };
+                        changed = true;
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -807,18 +839,66 @@ pub fn render_workspace_inputs(
                             changed = true;
                         }
                     });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                        ui.label(RichText::new("ATK").monospace().size(8.5).color(TEXT_MUTED));
+                        if ui
+                            .add_enabled(
+                                !locked,
+                                egui::DragValue::new(&mut ch.comp_attack_ms)
+                                    .range(1.0..=150.0)
+                                    .speed(0.5)
+                                    .suffix("ms")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(RichText::new("REL").monospace().size(8.5).color(TEXT_MUTED));
+                        if ui
+                            .add_enabled(
+                                !locked,
+                                egui::DragValue::new(&mut ch.comp_release_ms)
+                                    .range(15.0..=800.0)
+                                    .speed(2.0)
+                                    .suffix("ms")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(RichText::new("MKUP").monospace().size(8.5).color(TEXT_MUTED));
+                        if ui
+                            .add_enabled(
+                                !locked,
+                                egui::DragValue::new(&mut ch.comp_makeup_db)
+                                    .range(-6.0..=15.0)
+                                    .speed(0.2)
+                                    .suffix("dB")
+                                    .max_decimals(1),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
                 });
             });
         }
 
-        // Sub-tab 2: Console VCA Master Control Groups (VCA 1..4)
+        // Sub-tab 2: Console VCA Masters + Mix Buses (1..4) + Mute Groups (1..4) (`HKM-002`)
         2 => {
             state.ensure_vca_defaults();
+            state.ensure_bus_defaults();
             let gap = 8.0_f32;
-            let bot_strip_h = 74.0_f32;
-            let vca_h = (total_h - bot_strip_h - gap).max(240.0);
+            let bus_strip_h = 132.0_f32;
+            let bot_strip_h = 68.0_f32;
+            let vca_h = (total_h - bot_strip_h - bus_strip_h - gap * 2.0).max(200.0);
             let col_w = ((total_w - gap * 3.0) / 4.0).max(150.0);
-            let fader_h = (vca_h - 122.0).clamp(90.0, 240.0);
+            let fader_h = (vca_h - 122.0).clamp(72.0, 210.0);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -893,6 +973,70 @@ pub fn render_workspace_inputs(
                                     changed = true;
                                 }
                             }
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(gap);
+            console_panel(ui, total_w, bus_strip_h, Some(ACCENT_TEAL), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(RichText::new("MIX BUSES (SUBGROUPS / AUX) & MUTE GROUPS").monospace().size(9.5).strong().color(ACCENT_TEAL));
+                    ui.add_space(8.0);
+                    for (mgi, mg_slot) in state.mute_groups.iter_mut().enumerate() {
+                        let mg_on = *mg_slot;
+                        if console_tactile_button(ui, &format!("MUTE GRP {}", mgi + 1), mg_on, ACCENT_CRIMSON, locked).clicked() {
+                            *mg_slot = !mg_on;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let bw = ((ui.available_width() - gap * 3.0) / 4.0).max(150.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (bi, b) in state.mix_buses.iter_mut().enumerate().take(4) {
+                        let bcol = strip_palette_color(&b.color_tag);
+                        let b_rms = if running && !b.mute {
+                            meters.bus_rms_db.get(bi).copied().unwrap_or(-60.0)
+                        } else {
+                            -60.0
+                        };
+                        let b_pk = if running && !b.mute {
+                            meters.bus_peak_db.get(bi).copied().unwrap_or(-60.0)
+                        } else {
+                            -60.0
+                        };
+                        console_well(ui, bw, 84.0, if b.mute { ACCENT_CRIMSON } else { bcol }, |ui| {
+                            let biw = ui.available_width();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&b.name).monospace().size(8.5).strong().color(bcol));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{:+.1}dB", b.level_db)).monospace().size(8.5).color(TEXT_PRIMARY));
+                                });
+                            });
+                            console_horizontal_led_meter(ui, b_rms, b_pk, biw, 5.0, 12);
+                            ui.add_space(2.0);
+                            if console_horizontal_fader(ui, &mut b.level_db, -48.0, 10.0, 0.0, biw, bcol, locked) {
+                                changed = true;
+                            }
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if console_tactile_button(ui, "CUT", b.mute, ACCENT_CRIMSON, locked).clicked() {
+                                    b.mute = !b.mute;
+                                    changed = true;
+                                }
+                                if console_tactile_button(ui, "PFL", b.solo, ACCENT_AMBER, locked).clicked() {
+                                    b.solo = !b.solo;
+                                    changed = true;
+                                }
+                                if console_tactile_button(ui, if b.assign_main { "SUB→PA" } else { "AUX" }, b.assign_main, ACCENT_EMERALD, locked).clicked() {
+                                    b.assign_main = !b.assign_main;
+                                    changed = true;
+                                }
+                            });
                         });
                     }
                 });
@@ -1074,6 +1218,7 @@ pub fn render_workspace_dsp(
                     ui.label(RichText::new("CLARITY KITCHEN").monospace().size(10.5).strong().color(ACCENT_BLUE_BRIGHT));
                     ui.add_space(6.0);
                     for (id, lbl) in [
+                        ("clean-punch", "CLEAN PUNCH"),
                         ("studio-clarity", "STUDIO"),
                         ("live-pa", "LIVE PA"),
                         ("club-bass", "CLUB BASS"),
@@ -2708,7 +2853,49 @@ pub fn render_workspace_outputs(
                 console_horizontal_led_meter(ui, z_rms, z_pk, iw, 6.0, 14);
                 ui.add_space(3.0);
                 console_gr_bar(ui, "LIM GR", z_gr, iw);
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let prot_on = z.protection.enabled;
+                    if console_tactile_button(
+                        ui,
+                        if prot_on { "PROTECT ON" } else { "PROTECT" },
+                        prot_on,
+                        ACCENT_EMERALD,
+                        locked,
+                    )
+                    .on_hover_text("Enforce mandatory HPF & non-bypassable ceiling on this zone (`R-1`)")
+                    .clicked()
+                    {
+                        z.protection.enabled = !prot_on;
+                        if z.protection.enabled {
+                            z.protection.driver_class = z.role.clone();
+                            z.protection.limiter_mandatory = true;
+                            z.protection.max_ceiling_db = z.limiter_ceiling_db.min(-0.2);
+                            z.protection.min_hpf_hz = if z.xover_enabled && z.hpf_enabled {
+                                z.hpf_hz
+                            } else {
+                                20.0
+                            };
+                            z.limiter_enabled = true;
+                        }
+                        changed = true;
+                    }
+                    if !z.matrix_enabled {
+                        let src_lbl = match z.bus_source {
+                            Some(bi) => format!("SRC: B{}", bi + 1),
+                            None => "SRC: MAIN".into(),
+                        };
+                        if console_tactile_button(ui, &src_lbl, z.bus_source.is_some(), ACCENT_TEAL, locked).clicked() {
+                            z.bus_source = match z.bus_source {
+                                None => Some(0),
+                                Some(b) if b < 3 => Some(b + 1),
+                                Some(_) => None,
+                            };
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
 
                 if sel.outputs_subtab == 0 {
                     ui.horizontal(|ui| {
@@ -2908,7 +3095,7 @@ pub fn render_workspace_routing(
             let card_h = if stacked { 220.0 } else { total_h };
 
             if stacked {
-                if render_patchbay_driver_panel(ui, left_w, card_h, state, locked, rescan, save_now) {
+                if render_patchbay_driver_panel(ui, left_w, card_h, state, devices, locked, rescan, save_now) {
                     changed = true;
                 }
                 ui.add_space(gap);
@@ -2928,7 +3115,7 @@ pub fn render_workspace_routing(
             } else {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    if render_patchbay_driver_panel(ui, left_w, total_h, state, locked, rescan, save_now) {
+                    if render_patchbay_driver_panel(ui, left_w, total_h, state, devices, locked, rescan, save_now) {
                         changed = true;
                     }
                     if render_patchbay_speakers_panel(
@@ -3292,7 +3479,7 @@ pub fn render_workspace_routing(
                         ("Optional Linear-Phase FIR", format!("{max_fir_ms:.2} ms"), ACCENT_BLUE_BRIGHT),
                         ("TOTAL DSP DELAY", format!("{total_dsp:.2} ms"), if total_dsp == 0.0 { ACCENT_EMERALD } else { ACCENT_AMBER }),
                         ("Active Driver Mode", format!("{} @ {} Hz", render_mode.to_uppercase(), sample_rate), TEXT_PRIMARY),
-                        ("WASAPI Capture / Aux Rings", "40 ms primary | 30 ms ±0.25 ms lock".into(), ACCENT_TEAL),
+                        ("WASAPI Capture / Aux Rings", "IAudioClient3 ~3ms | 8 ms primary | 14 ms ±0.25 ms lock".into(), ACCENT_TEAL),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).size(10.0).color(TEXT_SECONDARY));
@@ -3394,6 +3581,7 @@ fn render_patchbay_driver_panel(
     w: f32,
     h: f32,
     state: &mut ConsoleState,
+    devices: &[EngineDeviceInfo],
     locked: bool,
     rescan: &mut bool,
     save_now: &mut bool,
@@ -3436,7 +3624,48 @@ fn render_patchbay_driver_panel(
             ui.label(RichText::new("Zero-Latency (0.0 ms DSP)").size(10.0).color(ACCENT_EMERALD));
         });
 
-        ui.add_space(14.0);
+        ui.add_space(8.0);
+        ui.label(RichText::new("OUTPUT FAILOVER POLICY").monospace().size(8.5).color(TEXT_MUTED));
+        let fo_lbl = state
+            .failover_endpoint_id
+            .as_deref()
+            .and_then(|id| devices.iter().find(|d| d.id == id).map(|d| d.label.as_str()))
+            .unwrap_or("Fail Silent + Alarm (Safe)");
+        egui::ComboBox::from_id_salt("hkm_failover_target_cb")
+            .selected_text(RichText::new(short_name(fo_lbl, 24)).monospace().size(8.5))
+            .width((ui.available_width() - 4.0).max(160.0))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(state.failover_endpoint_id.is_none(), "Fail Silent + Alarm (Safe)").clicked() {
+                    state.failover_endpoint_id = None;
+                    changed = true;
+                }
+                for d in devices.iter().filter(|d| d.direction == "render" && d.id != state.output_endpoint_id) {
+                    let sel_d = state.failover_endpoint_id.as_deref() == Some(d.id.as_str());
+                    if ui.selectable_label(sel_d, &d.label).clicked() {
+                        state.failover_endpoint_id = Some(d.id.clone());
+                        changed = true;
+                    }
+                }
+            });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if console_led_switch(ui, &mut state.allow_default_failover, ACCENT_AMBER, locked) {
+                changed = true;
+            }
+            ui.label(RichText::new("Allow OS Default Failover").size(9.5).color(TEXT_SECONDARY));
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("C/LFE XOV:").monospace().size(8.5).color(TEXT_MUTED));
+            for hz in [80.0, 100.0, 120.0] {
+                if console_tactile_button(ui, &format!("{hz:.0}"), (state.center_lfe_xover_hz - hz).abs() < 1.0, ACCENT_TEAL, locked).clicked() {
+                    state.center_lfe_xover_hz = hz;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             if console_tactile_button(ui, "RESCAN HARDWARE", true, ACCENT_TEAL, false).clicked() {
@@ -3446,7 +3675,7 @@ fn render_patchbay_driver_panel(
                 *save_now = true;
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         ui.label(
             RichText::new("Only live Windows WASAPI & ASIO hardware endpoints appear. Toggle any secondary speaker ON for clock-locked multi-output routing.")
                 .size(9.0)

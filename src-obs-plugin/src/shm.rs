@@ -27,6 +27,14 @@ pub struct ObsShmLayout {
 }
 
 #[inline]
+pub fn validate_shm_header(magic: u32, version: u32, capacity_frames: u32, channels: u32) -> bool {
+    magic == OBS_SHM_MAGIC
+        && version == OBS_SHM_VERSION
+        && capacity_frames as usize == OBS_SHM_CAP_FRAMES
+        && channels == 2
+}
+
+#[inline]
 fn epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -58,6 +66,7 @@ mod win_imp {
         last_hb_ms: u64,
     }
 
+    // SAFETY: `ShmClient` owns the mapped handle/view and only reads `self.layout` from one worker thread.
     unsafe impl Send for ShmClient {}
 
     impl ShmClient {
@@ -68,6 +77,8 @@ mod win_imp {
         pub fn open_named(name: &str) -> Option<Self> {
             let size = std::mem::size_of::<ObsShmLayout>();
             let wide = to_wide(name);
+            // SAFETY: Maps `size_of::<ObsShmLayout>()` bytes from the named section, verifies non-null pointer
+            // and validates `magic`, `version`, `capacity_frames`, and `channels` before reading any PCM data.
             unsafe {
                 let (handle, access, writable) =
                     match OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr())) {
@@ -84,10 +95,8 @@ mod win_imp {
                     return None;
                 }
                 let l = &*(view.Value as *const ObsShmLayout);
-                if l.magic != OBS_SHM_MAGIC
-                    || l.version != OBS_SHM_VERSION
-                    || l.capacity_frames as usize != OBS_SHM_CAP_FRAMES
-                {
+                let ch = l.channels.load(Ordering::Acquire);
+                if !validate_shm_header(l.magic, l.version, l.capacity_frames, ch) {
                     let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(handle);
                     return None;
@@ -116,9 +125,20 @@ mod win_imp {
         /// Returns `(frames_read, sample_rate, producer_active, session_reset)`.
         pub fn poll_audio(&mut self, out: &mut Vec<f32>, max_frames: usize) -> (usize, u32, bool, bool) {
             out.clear();
+            let capped_max = max_frames.min(OBS_SHM_CAP_FRAMES);
             let now = epoch_ms();
+            // SAFETY: `self.layout` points to an immutable mapped `ObsShmLayout` verified in `open_named`.
+            // All header fields are re-validated before indexing `pcm[(idx & mask) * 2]`.
             unsafe {
                 let l = &*self.layout;
+                if !validate_shm_header(
+                    l.magic,
+                    l.version,
+                    l.capacity_frames,
+                    l.channels.load(Ordering::Acquire),
+                ) {
+                    return (0, 48_000, false, false);
+                }
                 if self.writable && now.saturating_sub(self.last_hb_ms) >= 100 {
                     l.reader_heartbeat_ms.store(now, Ordering::Relaxed);
                     self.last_hb_ms = now;
@@ -147,7 +167,7 @@ mod win_imp {
                     avail = wf.saturating_sub(self.read_frame) as usize;
                     reset = true;
                 }
-                let to_read = avail.min(max_frames);
+                let to_read = avail.min(capped_max);
                 if to_read == 0 {
                     return (0, sr, true, reset);
                 }
@@ -168,6 +188,7 @@ mod win_imp {
 
     impl Drop for ShmClient {
         fn drop(&mut self) {
+            // SAFETY: Decrements `reader_count` while view is still mapped, then unmaps view before closing handle.
             unsafe {
                 if self.writable && !self.layout.is_null() {
                     let rc = &(*self.layout).reader_count;
@@ -300,3 +321,23 @@ mod win_imp {
 pub use win_imp::ShmClient;
 #[cfg(all(test, windows))]
 pub use win_imp::TestShmWriter;
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn shm_header_validator_rejects_malformed_metadata() {
+        assert!(validate_shm_header(
+            OBS_SHM_MAGIC,
+            OBS_SHM_VERSION,
+            OBS_SHM_CAP_FRAMES as u32,
+            2
+        ));
+        assert!(!validate_shm_header(0xDEAD_BEEF, OBS_SHM_VERSION, OBS_SHM_CAP_FRAMES as u32, 2));
+        assert!(!validate_shm_header(OBS_SHM_MAGIC, 99, OBS_SHM_CAP_FRAMES as u32, 2));
+        assert!(!validate_shm_header(OBS_SHM_MAGIC, OBS_SHM_VERSION, 1024, 2));
+        assert!(!validate_shm_header(OBS_SHM_MAGIC, OBS_SHM_VERSION, OBS_SHM_CAP_FRAMES as u32, 8));
+        assert!(!validate_shm_header(OBS_SHM_MAGIC, OBS_SHM_VERSION, OBS_SHM_CAP_FRAMES as u32, 0));
+    }
+}

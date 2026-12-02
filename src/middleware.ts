@@ -27,10 +27,20 @@ function isAllowedHostOrLan(hostname: string): boolean {
   return false;
 }
 
+function ctEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /**
  * M-3 Defense-in-depth for the local/LAN HTTP API:
  * - Rejects arbitrary Host headers (prevents DNS-rebinding attacks against localhost).
  * - Validates Origin headers on mutating requests (prevents cross-site request forgery).
+ * - Requires HKM_DESKTOP_SECRET (when provisioned by the desktop launcher) and valid JSON Content-Type.
  */
 export function middleware(req: NextRequest) {
   const hostHeader = req.headers.get('host');
@@ -42,7 +52,26 @@ export function middleware(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Forbidden Host header.' }, { status: 403 });
   }
 
+  const desktopSecret = process.env.HKM_DESKTOP_SECRET || '';
+  if (desktopSecret) {
+    const provided = req.headers.get('x-hkm-desktop-secret') || '';
+    if (!ctEqual(provided, desktopSecret)) {
+      return NextResponse.json(
+        { ok: false, error: 'Desktop authentication required.' },
+        { status: 401 }
+      );
+    }
+  }
+
   if (MUTATING_METHODS.has(req.method.toUpperCase())) {
+    const contentLen = Number(req.headers.get('content-length') || '0');
+    const ct = (req.headers.get('content-type') || '').toLowerCase();
+    if (contentLen > 0 && !ct.includes('application/json')) {
+      return NextResponse.json(
+        { ok: false, error: 'Content-Type must be application/json.' },
+        { status: 415 }
+      );
+    }
     const origin = req.headers.get('origin');
     if (origin) {
       try {

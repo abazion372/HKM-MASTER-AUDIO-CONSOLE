@@ -73,15 +73,196 @@ pub struct GraphOutputs {
     pub aux: Vec<Vec<(f32, f32)>>,
     /// Stream/OBS bus.
     pub stream: Vec<(f32, f32)>,
+    /// Dedicated pre-fader PFL / Cue monitor bus (`HKM-001`, never affects PA!).
+    pub cue: Vec<(f32, f32)>,
     /// Populated ONLY when a studio WAV recording session is active (zero overhead when idle).
     pub record_tap_enabled: bool,
     pub pre_tap: Vec<(f32, f32)>,
     pub post_tap: Vec<(f32, f32)>,
 }
 
+/// Pre-allocated Stereo Mix Bus / Subgroup / Aux Bus node (`HKM-002`, zero runtime alloc!).
+struct MixBusNode {
+    active: bool,
+    assign_main: bool,
+    pfl_active: bool,
+    sends: Vec<Smoother>,
+    any_send_nonzero: bool,
+    comp: Compressor,
+    makeup: Smoother,
+    panner: StereoPanner,
+    fader: Smoother,
+    pub meter: Meter,
+    comp_gr: f32,
+}
+
+impl MixBusNode {
+    fn new(fs: f32) -> Self {
+        let mut comp = Compressor::new_with_sidechain_hpf(fs, Some(80.0));
+        comp.set_auto_makeup(false);
+        MixBusNode {
+            active: false,
+            assign_main: true,
+            pfl_active: false,
+            sends: (0..super::control::MAX_STRIPS)
+                .map(|_| Smoother::new(0.0, 0.015))
+                .collect(),
+            any_send_nonzero: false,
+            comp,
+            makeup: Smoother::new(1.0, 0.015),
+            panner: StereoPanner::new(),
+            fader: Smoother::new(1.0, 0.015),
+            meter: Meter::with_window(1024),
+            comp_gr: 0.0,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.comp.reset_state();
+        self.meter.reset();
+        self.comp_gr = 0.0;
+    }
+
+    fn apply(&mut self, cfg: &super::params::MixBusConfig, channels: &[super::params::InputChannel], bus_idx: usize, dsp_bypassed: bool) {
+        self.active = true;
+        self.assign_main = cfg.assign_main;
+        self.pfl_active = cfg.solo;
+
+        let mut any_nz = false;
+        for (si, send) in self.sends.iter_mut().enumerate() {
+            let db = channels
+                .get(si)
+                .and_then(|c| c.bus_sends_db.get(bus_idx).copied())
+                .unwrap_or(-96.0);
+            let lin = if !db.is_finite() || db <= -79.0 {
+                0.0
+            } else {
+                any_nz = true;
+                db_to_gain_f32(db.clamp(-78.0, 12.0) as f32)
+            };
+            send.set_target(lin);
+            if !send.is_settled() || send.value_f64() > 1e-7 {
+                any_nz = true;
+            }
+        }
+        self.any_send_nonzero = any_nz;
+
+        let pan = if cfg.pan.is_finite() { cfg.pan / 100.0 } else { 0.0 };
+        self.panner.set_pan(pan as f32);
+
+        let level_db = if cfg.level_db.is_finite() { cfg.level_db } else { 0.0 };
+        let muted = cfg.mute || level_db <= -47.5;
+        let fad_lin = if muted {
+            0.0
+        } else {
+            db_to_gain_f32(level_db.clamp(-48.0, 10.0) as f32)
+        };
+        self.fader.set_target(fad_lin);
+
+        let comp_on = !dsp_bypassed && cfg.comp_enabled && cfg.comp_ratio > 1.02;
+        self.comp.set_enabled(comp_on);
+        if comp_on {
+            self.comp.set_params(
+                cfg.comp_threshold_db.clamp(-60.0, 0.0) as f32,
+                4.0,
+                cfg.comp_ratio.clamp(1.0, 20.0) as f32,
+                (cfg.comp_attack_ms / 1000.0).clamp(0.001, 0.5) as f32,
+                (cfg.comp_release_ms / 1000.0).clamp(0.010, 2.0) as f32,
+                0.020,
+            );
+            self.makeup
+                .set_target(db_to_gain_f32(cfg.comp_makeup_db.clamp(-12.0, 18.0) as f32));
+        } else {
+            self.comp.set_params(0.0, 4.0, 1.0, 0.012, 0.14, 0.020);
+            self.makeup.set_target(1.0);
+        }
+    }
+
+    fn apply_inactive(&mut self) {
+        self.active = false;
+        self.assign_main = false;
+        self.pfl_active = false;
+        self.any_send_nonzero = false;
+        self.fader.set_target(0.0);
+        self.comp.set_enabled(false);
+        self.makeup.set_target(1.0);
+        self.meter.reset();
+        self.comp_gr = 0.0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process(
+        &mut self,
+        strip_outs: &[Vec<(f32, f32)>],
+        strip_count: usize,
+        n: usize,
+        out_buf: &mut Vec<(f32, f32)>,
+        cue_bus: &mut [(f32, f32)],
+        dt: f32,
+        fs: f64,
+    ) {
+        out_buf.clear();
+        out_buf.resize(n, (0.0, 0.0));
+        if !self.active || !self.any_send_nonzero {
+            self.meter.feed_silence(n);
+            self.comp_gr = 0.0;
+            return;
+        }
+        let count = strip_count.min(strip_outs.len()).min(self.sends.len());
+        for (si, send) in self.sends.iter_mut().enumerate().take(count) {
+            if send.is_settled() && send.value_f64() <= 1e-7 {
+                continue;
+            }
+            let src = &strip_outs[si];
+            if src.len() < n {
+                continue;
+            }
+            let alpha = send.sample_alpha(fs);
+            for (d, &(sl, sr)) in out_buf.iter_mut().zip(src.iter().take(n)) {
+                let g = send.next_sample(alpha) as f32;
+                d.0 += sl * g;
+                d.1 += sr * g;
+            }
+        }
+        if self.pfl_active {
+            for (dst, &(bl, br)) in cue_bus.iter_mut().zip(out_buf.iter()) {
+                dst.0 += bl;
+                dst.1 += br;
+            }
+        }
+        self.comp.tick(dt);
+        self.comp.process_block(out_buf);
+        self.comp_gr = -self.comp.reduction_db();
+        if !self.makeup.is_settled() || (self.makeup.value_f64() - 1.0).abs() > 1e-6 {
+            let a_mk = self.makeup.sample_alpha(fs);
+            for (l, r) in out_buf.iter_mut() {
+                let mk = self.makeup.next_sample(a_mk) as f32;
+                *l *= mk;
+                *r *= mk;
+            }
+        }
+        self.panner.process_block(out_buf);
+        let a_fad = self.fader.sample_alpha(fs);
+        for (l, r) in out_buf.iter_mut() {
+            let fg = self.fader.next_sample(a_fad) as f32;
+            *l *= fg;
+            *r *= fg;
+        }
+        if block_peak_abs(out_buf) < SILENCE_THRESH {
+            self.meter.feed_silence(n);
+        } else {
+            self.meter.feed(out_buf);
+        }
+    }
+}
+
 pub struct EngineGraph {
     pub control: Arc<ControlPlane>,
     pub strips: Vec<ChannelStrip>,
+    /// Heap-allocated Mix Buses / Subgroups (up to `MAX_BUSES = 4`).
+    mix_buses: Vec<MixBusNode>,
+    bus_outs: Vec<Vec<(f32, f32)>>,
+    any_mix_bus_active: bool,
     /// Heap-boxed so moving `EngineGraph` onto the render thread never blows a stack frame!
     pub master: Box<MasterChain>,
     rails: Vec<OutputRail>,
@@ -94,10 +275,15 @@ pub struct EngineGraph {
     tone_phase: f64,
     tone_gain: Smoother,
     monitor_gain: Smoother,
+    /// Dedicated fast linear gate for Emergency Mute (3.0 ms ramp, <=5 ms to -60 dB, HKM-005).
+    emergency_gate: f64,
+    emrg_buf: Vec<f32>,
     stream_gain: Smoother,
+    cue_gain: Smoother,
     /// Dedicated broadcast True-Peak Limiter for the pre-rail OBS/Stream bus (M-1).
     stream_limiter: TruePeakLimiter,
     stream_meter: Meter,
+    cue_meter: Meter,
     // routing state
     primary_channels: usize,
     source_mode: String,
@@ -106,13 +292,16 @@ pub struct EngineGraph {
     bus: Vec<(f32, f32)>,
     master_out: Vec<(f32, f32)>,
     monitor_feed: Vec<(f32, f32)>,
+    cue_scratch: Vec<(f32, f32)>,
     rail_scratch: Vec<(f32, f32)>,
-    /// Per-strip post-fader taps for independent `N x M` Matrix Routing (zero alloc!).
+    /// Per-strip post-fader taps for `N x M` Matrix Routing & Mix Bus sends (zero alloc!).
     strip_outs: Vec<Vec<(f32, f32)>>,
     any_matrix_rail: bool,
+    any_pfl_active: bool,
     fc_lpf: Biquad,
     fc_hpf: Biquad,
     fc_fs: f32,
+    fc_hz: f32,
     strip_count: usize,
     // analysis waveform feeds (bus = pre, master_out = post)
     pre_prod: Option<rtrb::Producer<(f32, f32)>>,
@@ -139,6 +328,13 @@ impl EngineGraph {
             strips: (0..super::control::MAX_STRIPS)
                 .map(|i| ChannelStrip::new(format!("strip-{i}")))
                 .collect(),
+            mix_buses: (0..super::control::MAX_BUSES)
+                .map(|_| MixBusNode::new(fs))
+                .collect(),
+            bus_outs: (0..super::control::MAX_BUSES)
+                .map(|_| Vec::with_capacity(CHUNK))
+                .collect(),
+            any_mix_bus_active: false,
             master: Box::new(MasterChain::new()),
             rails: (0..super::control::MAX_RAILS)
                 .map(|i| OutputRail::new(format!("rail-{i}")))
@@ -154,20 +350,26 @@ impl EngineGraph {
             tone_phase: 0.0,
             tone_gain: Smoother::new(0.0, 0.015),
             monitor_gain: Smoother::new(0.0, 0.015),
+            emergency_gate: 1.0,
+            emrg_buf: Vec::with_capacity(CHUNK),
             stream_gain: Smoother::new(0.0, 0.015),
+            cue_gain: Smoother::new(0.0, 0.010),
             stream_limiter: TruePeakLimiter::new(fs),
             stream_meter: Meter::new(),
+            cue_meter: Meter::with_window(1024),
             primary_channels: 2,
             source_mode,
             self_loopback_blocked: false,
             bus: Vec::with_capacity(CHUNK),
             master_out: Vec::with_capacity(CHUNK),
             monitor_feed: Vec::with_capacity(CHUNK),
+            cue_scratch: Vec::with_capacity(CHUNK),
             rail_scratch: Vec::with_capacity(CHUNK),
             strip_outs: (0..super::control::MAX_STRIPS)
                 .map(|_| Vec::with_capacity(CHUNK))
                 .collect(),
             any_matrix_rail: false,
+            any_pfl_active: false,
             fc_lpf: Biquad::new(BiquadCoeffs::design(
                 BiquadKind::Lowpass,
                 fs,
@@ -185,6 +387,7 @@ impl EngineGraph {
                 true,
             )),
             fc_fs: fs,
+            fc_hz: 120.0,
             strip_count: 0,
             pre_prod,
             post_prod,
@@ -195,6 +398,28 @@ impl EngineGraph {
         self.primary_channels = channels.clamp(1, 32);
     }
 
+    /// Flush all internal filter, compressor, delay, and limiter states across the
+    /// entire graph cleanly after an audio-thread panic unwind (`N-1`).
+    pub fn reset_dsp_state(&mut self) {
+        for s in self.strips.iter_mut() {
+            s.reset_state();
+        }
+        for b in self.mix_buses.iter_mut() {
+            b.reset_state();
+        }
+        self.master.reset_state();
+        for r in self.rails.iter_mut() {
+            r.reset_state();
+        }
+        self.stream_limiter.reset();
+        self.stream_meter.reset();
+        self.cue_meter.reset();
+        self.fc_lpf.reset();
+        self.fc_hpf.reset();
+        self.emergency_gate = 0.0;
+        self.emrg_buf.clear();
+    }
+
     /// Apply a new configuration snapshot lock-free & allocation-free on the render thread.
     /// NOTE: NEVER acquires any Mutex and NEVER allocates/drops ChannelStrips or OutputRails.
     pub fn apply_config(&mut self, cfg: &EngineConfig, ctx: &RoutingCtx) {
@@ -203,12 +428,18 @@ impl EngineGraph {
         self.primary_channels = ctx.primary_channels.clamp(1, 32);
 
         let live_fs = nominal_fs();
-        if (self.fc_fs - live_fs).abs() > 0.5 {
+        let want_fc_hz = if cfg.monitor.center_lfe_xover_hz.is_finite() {
+            cfg.monitor.center_lfe_xover_hz.clamp(40.0, 300.0) as f32
+        } else {
+            120.0
+        };
+        if (self.fc_fs - live_fs).abs() > 0.5 || (self.fc_hz - want_fc_hz).abs() > 0.5 {
             self.fc_fs = live_fs;
+            self.fc_hz = want_fc_hz;
             self.fc_lpf.coeffs = BiquadCoeffs::design(
                 BiquadKind::Lowpass,
                 live_fs,
-                120.0,
+                want_fc_hz,
                 BUTTERWORTH_Q_DB,
                 0.0,
                 true,
@@ -216,7 +447,7 @@ impl EngineGraph {
             self.fc_hpf.coeffs = BiquadCoeffs::design(
                 BiquadKind::Highpass,
                 live_fs,
-                120.0,
+                want_fc_hz,
                 BUTTERWORTH_Q_DB,
                 0.0,
                 true,
@@ -226,17 +457,47 @@ impl EngineGraph {
         // All MAX_STRIPS (64) strips are pre-allocated; inactive ones skip in 1 branch!
         self.strip_count = cfg.channels.len().min(super::control::MAX_STRIPS);
 
-        let any_solo = cfg.channels.iter().any(|c| c.solo);
+        // `HKM-001`: Solo is strictly non-destructive PFL/Cue by default!
+        // Only when `sip_mode_armed == true` does solo suppress unsoloed PA channels.
+        let any_sip_solo = cfg.monitor.sip_mode_armed && cfg.channels.iter().any(|c| c.solo);
+        let mut any_pfl = cfg.channels.iter().any(|c| c.solo);
         let desktop_bridge = cfg.source_mode == "desktop-audio" || cfg.source_mode == "pink-noise";
         for (i, strip) in self.strips.iter_mut().enumerate() {
             if let Some(ch) = cfg.channels.get(i) {
-                strip.apply(ch, any_solo, desktop_bridge && i == 0, cfg.dsp.bypassed);
+                let mg_muted = ch
+                    .mute_group
+                    .and_then(|g| cfg.mute_groups.get(g as usize).copied())
+                    .unwrap_or(false);
+                strip.apply_with_groups(
+                    ch,
+                    any_sip_solo,
+                    mg_muted,
+                    desktop_bridge && i == 0,
+                    cfg.dsp.bypassed,
+                );
                 strip.set_active(true);
             } else {
                 strip.set_active(false);
                 strip.set_dsp_bypass(cfg.dsp.bypassed);
             }
         }
+
+        // Configure up to MAX_BUSES (4) Mix Buses / Subgroups (`HKM-002`)
+        self.any_mix_bus_active = false;
+        for (bi, bus_node) in self.mix_buses.iter_mut().enumerate() {
+            if let Some(bcfg) = cfg.mix_buses.get(bi) {
+                bus_node.apply(bcfg, &cfg.channels, bi, cfg.dsp.bypassed);
+                if bus_node.any_send_nonzero {
+                    self.any_mix_bus_active = true;
+                }
+                if bus_node.pfl_active {
+                    any_pfl = true;
+                }
+            } else {
+                bus_node.apply_inactive();
+            }
+        }
+        self.any_pfl_active = any_pfl;
 
         self.master.apply(&cfg.dsp);
 
@@ -305,6 +566,16 @@ impl EngineGraph {
             .or_else(|| zone_slice.iter().position(|z| z.role == "main-lr"))
             .unwrap_or(0);
 
+        let mut claimed_hw_mask: u32 = 0;
+        let claim_mask = |mask: &mut u32, bits: u32| -> bool {
+            if (*mask & bits) != 0 {
+                false
+            } else {
+                *mask |= bits;
+                true
+            }
+        };
+
         for (i, zone) in zone_slice.iter().enumerate() {
             let route = if let Some(jack) = zone.output_jack_id.as_deref() {
                 let duplicate_jack = zone_slice[..i]
@@ -313,29 +584,44 @@ impl EngineGraph {
                 let jack_is_verified = cfg.verified_output_jack_ids.iter().any(|id| id == jack);
                 if !duplicate_jack && jack_is_verified && jack_belongs_to(jack, active_sink) {
                     match jack_slot_name(jack) {
-                        "front-lr" if ch_n >= 2 => {
+                        "front-lr" if ch_n >= 2 && claim_mask(&mut claimed_hw_mask, 0b11) => {
                             if self.primary_rail_idx.is_none() {
                                 self.primary_rail_idx = Some(i);
                             }
                             ZoneRoute::Jack { start_ch: 0 }
                         }
-                        "center-lfe" if ch_n >= 4 => ZoneRoute::JackCenterLfe {
-                            is_sub: zone.role == "sub",
-                        },
-                        "rear-lr" if ch_n >= 6 => ZoneRoute::Jack { start_ch: 4 },
-                        "side-lr" if ch_n >= 8 => ZoneRoute::Jack { start_ch: 6 },
+                        "center-lfe" if ch_n >= 4 => {
+                            let is_sub = zone.role == "sub";
+                            let bit = if is_sub { 1 << 3 } else { 1 << 2 };
+                            if claim_mask(&mut claimed_hw_mask, bit) {
+                                ZoneRoute::JackCenterLfe { is_sub }
+                            } else {
+                                ZoneRoute::Virtual
+                            }
+                        }
+                        "rear-lr" if ch_n >= 6 && claim_mask(&mut claimed_hw_mask, 0b11 << 4) => {
+                            ZoneRoute::Jack { start_ch: 4 }
+                        }
+                        "side-lr" if ch_n >= 8 && claim_mask(&mut claimed_hw_mask, 0b11 << 6) => {
+                            ZoneRoute::Jack { start_ch: 6 }
+                        }
                         s if s.starts_with("aux-") => {
                             let n = s[4..].parse::<usize>().ok();
                             match n
                                 .and_then(|n| n.checked_mul(2).and_then(|v| v.checked_add(6)))
                             {
-                                Some(start_ch) if start_ch + 1 < ch_n => ZoneRoute::Jack { start_ch },
+                                Some(start_ch)
+                                    if start_ch + 1 < ch_n
+                                        && claim_mask(&mut claimed_hw_mask, 0b11u32 << start_ch) =>
+                                {
+                                    ZoneRoute::Jack { start_ch }
+                                }
                                 _ => ZoneRoute::Virtual,
                             }
                         }
                         s if discrete_channel_slot(s).is_some() => {
                             if let Some((ch, feed)) = discrete_channel_slot(s) {
-                                if ch < ch_n {
+                                if ch < ch_n && claim_mask(&mut claimed_hw_mask, 1u32 << ch) {
                                     if ch == 0 && self.primary_rail_idx.is_none() {
                                         self.primary_rail_idx = Some(i);
                                     }
@@ -349,7 +635,9 @@ impl EngineGraph {
                         }
                         s if channel_pair_start(s).is_some() => {
                             let start_ch = channel_pair_start(s).unwrap_or(usize::MAX);
-                            if start_ch + 1 < ch_n {
+                            if start_ch + 1 < ch_n
+                                && claim_mask(&mut claimed_hw_mask, 0b11u32 << start_ch)
+                            {
                                 ZoneRoute::Jack { start_ch }
                             } else {
                                 ZoneRoute::Virtual
@@ -365,7 +653,8 @@ impl EngineGraph {
                     // The primary Main PA rail defaults to the first stereo
                     // pair. Other zones need a verified jack ID for discrete
                     // channel routing; role names never imply connector maps.
-                    if i == main_zone_idx && ch_n >= 1 {
+                    let need_bits = if ch_n == 1 { 0b01 } else { 0b11 };
+                    if i == main_zone_idx && ch_n >= 1 && claim_mask(&mut claimed_hw_mask, need_bits) {
                         self.primary_rail_idx = Some(i);
                         ZoneRoute::PrimaryStereo
                     } else {
@@ -421,6 +710,60 @@ impl EngineGraph {
         }
     }
 
+    /// Fault-latched, panic-fenced wrapper around `process_period` (`N-1`).
+    /// Returns `true` if audio executed cleanly, `false` if a fault occurred or is latched.
+    pub fn process_period_guarded(
+        &mut self,
+        frames: usize,
+        inputs: &[Vec<(f32, f32)>],
+        silence: &[(f32, f32)],
+        filled: &[bool; super::control::MAX_STRIPS],
+        out: &mut GraphOutputs,
+    ) -> bool {
+        if self.control.fault_latched.load(Ordering::Acquire) {
+            let used = frames * out.primary_channels.max(1);
+            if used <= out.primary.len() {
+                out.primary[..used].fill(0.0);
+            } else {
+                out.primary.fill(0.0);
+            }
+            for a in out.aux.iter_mut() {
+                a.clear();
+            }
+            out.stream.clear();
+            out.cue.clear();
+            return false;
+        }
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if self.control.inject_fault_once.swap(false, Ordering::AcqRel) {
+                panic!("injected EngineGraph::process_period fault");
+            }
+            self.process_period(frames, inputs, silence, filled, out);
+        }))
+        .is_ok();
+        if !ok {
+            let used = frames * out.primary_channels.max(1);
+            if used <= out.primary.len() {
+                out.primary[..used].fill(0.0);
+            } else {
+                out.primary.fill(0.0);
+            }
+            for a in out.aux.iter_mut() {
+                a.clear();
+            }
+            out.stream.clear();
+            out.cue.clear();
+            self.reset_dsp_state();
+            self.control.fault_latched.store(true, Ordering::Release);
+            self.control
+                .diagnostics
+                .panic_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+
     /// Process one render period in <=128-frame chunks (zero alloc, zero locks).
     pub fn process_period(
         &mut self,
@@ -456,10 +799,13 @@ impl EngineGraph {
         adaptive: &AdaptiveTargets,
         out: &mut GraphOutputs,
     ) {
-        // 1. Strips -> Stereo Bus
+        // 1. Strips -> Main Stereo Bus + Strip Taps + Pre-Fader PFL/Cue Bus
         self.bus.clear();
         self.bus.resize(n, (0.0, 0.0));
+        self.cue_scratch.clear();
+        self.cue_scratch.resize(n, (0.0, 0.0));
         let pink_mode = cfg.source_mode == "pink-noise";
+        let need_taps = self.any_matrix_rail || self.any_mix_bus_active;
         for (i, strip) in self.strips.iter_mut().enumerate() {
             if !strip.is_active() {
                 continue;
@@ -482,15 +828,38 @@ impl EngineGraph {
             if input.is_empty() {
                 continue;
             }
-            if self.any_matrix_rail {
-                strip.process_into_bus_with_tap(
-                    input,
-                    &mut self.bus,
-                    self.strip_outs.get_mut(i),
-                    dt,
-                );
+            let tap_opt = if need_taps {
+                self.strip_outs.get_mut(i)
             } else {
-                strip.process_into_bus(input, &mut self.bus, dt);
+                None
+            };
+            let cue_opt = if self.any_pfl_active {
+                Some(&mut self.cue_scratch[..])
+            } else {
+                None
+            };
+            strip.process_into_bus_with_taps(input, &mut self.bus, tap_opt, cue_opt, dt);
+        }
+
+        // 1a. Mix Buses / Subgroups / Aux Buses (`HKM-002` / `F-1`)
+        for bi in 0..super::control::MAX_BUSES {
+            let (bus_nodes_left, _) = self.mix_buses.split_at_mut(bi + 1);
+            let bus_node = &mut bus_nodes_left[bi];
+            let out_buf = &mut self.bus_outs[bi];
+            bus_node.process(
+                &self.strip_outs,
+                self.strip_count,
+                n,
+                out_buf,
+                &mut self.cue_scratch,
+                dt,
+                fs,
+            );
+            if bus_node.assign_main && bus_node.any_send_nonzero {
+                for (dst, &(bl, br)) in self.bus.iter_mut().zip(out_buf.iter()) {
+                    dst.0 += bl;
+                    dst.1 += br;
+                }
             }
         }
 
@@ -572,12 +941,22 @@ impl EngineGraph {
             }
         }
 
-        // 3. Per-sample smoothed Monitor Gain (ZERO zipper noise on volume drag!)
+        // 3. Per-sample smoothed Monitor Gain + 3.0 ms hard-ramp Emergency Mute Gate (`HKM-005`)
+        // Reaches < -60 dB in <= 3.0 ms (0.003 s linear ramp), independent of normal volume smoothing!
+        let emrg_step = 1.0 / (0.003 * fs).max(1.0);
+        let emrg_target = if cfg.monitor.emergency_mute { 0.0 } else { 1.0 };
+        self.emrg_buf.clear();
+        for _ in 0..n {
+            if cfg.monitor.emergency_mute {
+                self.emergency_gate = (self.emergency_gate - emrg_step).max(0.0);
+            } else {
+                self.emergency_gate = (self.emergency_gate + emrg_step).min(emrg_target);
+            }
+            self.emrg_buf.push(self.emergency_gate as f32);
+        }
+
         // In Wire Bypass mode, clamp monitor gain to <= 1.0 (unity) so bypass never clips!
-        let mon_target = if cfg.monitor.audible
-            && !cfg.monitor.emergency_mute
-            && !self.self_loopback_blocked
-        {
+        let mon_target = if cfg.monitor.audible && !self.self_loopback_blocked {
             let raw_g = db_to_gain_f32(cfg.monitor.level_db.clamp(-48.0, 6.0) as f32)
                 * if cfg.monitor.talkback_active { 0.2 } else { 1.0 };
             if dsp_bypassed { raw_g.min(1.0) } else { raw_g }
@@ -588,8 +967,8 @@ impl EngineGraph {
         let mon_start = self.monitor_gain.value();
         let a_mon = self.monitor_gain.sample_alpha(fs);
         self.monitor_feed.clear();
-        for &(ml, mr) in self.master_out.iter() {
-            let mg = self.monitor_gain.next_sample(a_mon) as f32;
+        for (i, &(ml, mr)) in self.master_out.iter().enumerate() {
+            let mg = (self.monitor_gain.next_sample(a_mon) as f32) * self.emrg_buf[i];
             self.monitor_feed.push((ml * mg, mr * mg));
         }
         let mon_end = self.monitor_gain.value();
@@ -614,11 +993,12 @@ impl EngineGraph {
             }
 
             if self.rails[rail_idx].is_matrix_enabled() {
-                // Independent N x M Matrix sub-mix from individual input strips,
-                // honoring per-sample smoothed Control Room Mute / Dim / Monitor Level (zero zipper!)
-                self.rails[rail_idx].mix_matrix_strips(
+                // Independent N x M Matrix sub-mix from individual input strips & Mix Buses,
+                // honoring per-sample smoothed Control Room Mute / Dim / Monitor Level & Emergency Mute!
+                self.rails[rail_idx].mix_matrix_inputs(
                     &self.strip_outs,
                     self.strip_count,
+                    &self.bus_outs,
                     n,
                     &mut self.rail_scratch,
                     fs,
@@ -626,9 +1006,21 @@ impl EngineGraph {
                 let inv_denom = if n > 1 { 1.0 / (n - 1) as f32 } else { 1.0 };
                 for (i, s) in self.rail_scratch.iter_mut().enumerate() {
                     let t = if n > 1 { i as f32 * inv_denom } else { 1.0 };
-                    let mg = mon_start + (mon_end - mon_start) * t;
+                    let mg = (mon_start + (mon_end - mon_start) * t) * self.emrg_buf[i];
                     s.0 *= mg;
                     s.1 *= mg;
+                }
+            } else if let Some(b_idx) = self.rails[rail_idx].bus_source() {
+                self.rail_scratch.clear();
+                if let Some(bus_buf) = self.bus_outs.get(b_idx as usize) {
+                    let allow = if !self.self_loopback_blocked { 1.0_f32 } else { 0.0_f32 };
+                    for (i, &(bl, br)) in bus_buf.iter().take(n).enumerate() {
+                        let eg = self.emrg_buf[i] * allow;
+                        self.rail_scratch.push((bl * eg, br * eg));
+                    }
+                }
+                if self.rail_scratch.len() < n {
+                    self.rail_scratch.resize(n, (0.0, 0.0));
                 }
             } else {
                 self.rail_scratch.clear();
@@ -747,7 +1139,7 @@ impl EngineGraph {
         // 5. Per-sample smoothed Stream/OBS Bus + Dedicated Broadcast True-Peak Limiter (M-1)
         // Independent of PA monitor level/mute (MUTE SAFE for OBS!) unless emergency_mute is engaged.
         let stream_on = cfg.monitor.stream_enabled && !cfg.monitor.emergency_mute;
-        let stream_target = if stream_on {
+        let stream_target = if cfg.monitor.stream_enabled {
             db_to_gain_f32(cfg.monitor.stream_gain_db.clamp(-36.0, 12.0) as f32)
         } else {
             0.0
@@ -755,8 +1147,8 @@ impl EngineGraph {
         self.stream_gain.set_target(stream_target);
         let a_str = self.stream_gain.sample_alpha(fs);
         let s_start = out.stream.len();
-        for &(ml, mr) in self.master_out.iter() {
-            let sg = self.stream_gain.next_sample(a_str) as f32;
+        for (i, &(ml, mr)) in self.master_out.iter().enumerate() {
+            let sg = (self.stream_gain.next_sample(a_str) as f32) * self.emrg_buf[i];
             out.stream.push((ml * sg, mr * sg));
         }
         let stream_slice = &mut out.stream[s_start..];
@@ -766,6 +1158,28 @@ impl EngineGraph {
         } else {
             self.stream_limiter.process_block(stream_slice);
             self.stream_meter.feed(stream_slice);
+        }
+
+        // 5b. Dedicated Pre-Fader PFL / Cue Monitor Bus (`HKM-001`, 100% isolated from PA!)
+        let cue_target = if self.any_pfl_active {
+            db_to_gain_f32(cfg.monitor.cue_gain_db.clamp(-48.0, 12.0) as f32)
+        } else {
+            0.0
+        };
+        self.cue_gain.set_target(cue_target);
+        let c_start = out.cue.len();
+        if !self.any_pfl_active && self.cue_gain.is_settled() {
+            out.cue.resize(c_start + n, (0.0, 0.0));
+            self.cue_meter.feed_silence(n);
+        } else {
+            let a_cue = self.cue_gain.sample_alpha(fs);
+            for &(cl, cr) in self.cue_scratch.iter().take(n) {
+                let cg = self.cue_gain.next_sample(a_cue) as f32;
+                let sl = (cl * cg).clamp(-0.992, 0.992);
+                let sr = (cr * cg).clamp(-0.992, 0.992);
+                out.cue.push((sl, sr));
+            }
+            self.cue_meter.feed(&out.cue[c_start..]);
         }
 
         // 6. Publish lock-free atomic meters
@@ -794,6 +1208,17 @@ impl EngineGraph {
             .store(self.stream_meter.read_peak_db().to_bits(), Ordering::Relaxed);
         m.stream_gr_db
             .store(self.stream_limiter.reduction_db().to_bits(), Ordering::Relaxed);
+        m.cue_rms_db
+            .store(self.cue_meter.read_rms_db().to_bits(), Ordering::Relaxed);
+        m.cue_peak_db
+            .store(self.cue_meter.read_peak_db().to_bits(), Ordering::Relaxed);
+        m.cue_active.store(self.any_pfl_active, Ordering::Relaxed);
+        for (bi, bus_node) in self.mix_buses.iter().enumerate() {
+            m.buses.rms_db[bi].store(bus_node.meter.read_rms_db().to_bits(), Ordering::Relaxed);
+            m.buses.peak_db[bi].store(bus_node.meter.read_peak_db().to_bits(), Ordering::Relaxed);
+            m.buses.comp_gr_db[bi].store(bus_node.comp_gr.to_bits(), Ordering::Relaxed);
+            m.buses.active[bi].store(bus_node.active, Ordering::Relaxed);
+        }
         let lim_gr = if defer_limiter_to_zone {
             self.primary_rail_idx
                 .and_then(|idx| self.rails.get(idx))
@@ -987,6 +1412,70 @@ impl GraphValidator {
             });
         }
 
+        // Duplicate physical hardware-channel collision detection on the primary endpoint (`M-2` residual)
+        let mut seen_hw_mask: u32 = 0;
+        let primary_slots = ctx.primary_channels.max(2);
+        for (zi, zone) in cfg.zones.iter().take(super::control::MAX_RAILS).enumerate() {
+            if let Some(jack) = zone.output_jack_id.as_deref() {
+                if cfg.verified_output_jack_ids.iter().any(|id| id == jack)
+                    && jack_belongs_to(jack, primary)
+                {
+                    let slot = jack_slot_name(jack);
+                    let mask_bits: u32 = match slot {
+                        "front-lr" => 0b11,
+                        "center-lfe" => if zone.role == "sub" { 1 << 3 } else { 1 << 2 },
+                        "rear-lr" => 0b11 << 4,
+                        "side-lr" => 0b11 << 6,
+                        s if s.starts_with("aux-") => s[4..]
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|n| n.checked_mul(2).and_then(|v| v.checked_add(6)))
+                            .filter(|&sc| sc + 1 < primary_slots)
+                            .map(|sc| 0b11u32 << sc)
+                            .unwrap_or(0),
+                        s if discrete_channel_slot(s).is_some() => discrete_channel_slot(s)
+                            .filter(|&(ch, _)| ch < primary_slots)
+                            .map(|(ch, _)| 1u32 << ch)
+                            .unwrap_or(0),
+                        s if channel_pair_start(s).is_some() => channel_pair_start(s)
+                            .filter(|&sc| sc + 1 < primary_slots)
+                            .map(|sc| 0b11u32 << sc)
+                            .unwrap_or(0),
+                        _ => 0,
+                    };
+                    if mask_bits != 0 {
+                        if (seen_hw_mask & mask_bits) != 0 {
+                            diagnostics.push(GraphDiagnostic {
+                                severity: DiagnosticSeverity::Warning,
+                                code: "duplicate-hw-channel",
+                                message: format!(
+                                    "Zone #{} ('{}', jack '{}') collides with an earlier hardware channel assignment; extra route isolated to Virtual.",
+                                    zi + 1,
+                                    zone.name,
+                                    slot
+                                ),
+                            });
+                        } else {
+                            seen_hw_mask |= mask_bits;
+                        }
+                    }
+                }
+            }
+            if let Some(prof) = zone.protection.as_ref().filter(|p| p.enabled && !p.commissioning_override) {
+                let amp_lim_off = zone.amp.as_ref().map(|a| !a.limiter_enabled).unwrap_or(false);
+                if prof.limiter_mandatory && amp_lim_off {
+                    diagnostics.push(GraphDiagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        code: "protection-profile-enforced",
+                        message: format!(
+                            "Zone '{}' ProtectionProfile ('{}') overrode disabled limiter -> forced ON.",
+                            zone.name, prof.driver_class
+                        ),
+                    });
+                }
+            }
+        }
+
         // Exact algorithmic latency budget (0 samples when zero_latency = true!)
         let lookahead_samples = if cfg.dsp.limiter.zero_latency {
             0
@@ -1130,6 +1619,7 @@ impl OfflineRenderer {
                 a.clear();
             }
             out.stream.clear();
+            out.cue.clear();
 
             let t0 = std::time::Instant::now();
             self.graph

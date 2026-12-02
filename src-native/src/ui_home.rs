@@ -473,8 +473,13 @@ pub fn render_overview_dashboard(
                         if console_tactile_button(ui, "FADER BANK", false, ACCENT_BLUE, false).clicked() {
                             act.navigate_to = Some(ConsoleTab::Inputs);
                         }
-                        if state.channels.iter().any(|c| c.solo) {
-                            ui.label(RichText::new("PFL ACTIVE").monospace().size(9.0).strong().color(ACCENT_AMBER));
+                        if state.channels.iter().any(|c| c.solo) || state.mix_buses.iter().any(|b| b.solo) {
+                            let (lbl, col) = if state.sip_mode_armed {
+                                ("SIP ARMED (PA!)", ACCENT_CRIMSON)
+                            } else {
+                                ("PFL CUE ACTIVE", ACCENT_AMBER)
+                            };
+                            ui.label(RichText::new(lbl).monospace().size(9.0).strong().color(col));
                         }
                     });
                 },
@@ -555,7 +560,9 @@ pub fn render_overview_dashboard(
                                     ch.mute = !ch.mute;
                                     act.changed = true;
                                 }
-                                if console_tactile_button(ui, "PFL", ch.solo, ACCENT_AMBER, locked).clicked() {
+                                let pfl_lbl = if state.sip_mode_armed { "SIP!" } else { "PFL" };
+                                let pfl_col = if state.sip_mode_armed { ACCENT_CRIMSON } else { ACCENT_AMBER };
+                                if console_tactile_button(ui, pfl_lbl, ch.solo, pfl_col, locked).clicked() {
                                     ch.solo = !ch.solo;
                                     act.changed = true;
                                 }

@@ -163,7 +163,11 @@ pub fn render_meters_dashboard(
                                 let status_lbl = if ch.mute {
                                     ("CUT", ACCENT_CRIMSON)
                                 } else if ch.solo {
-                                    ("PFL", ACCENT_AMBER)
+                                    if state.sip_mode_armed {
+                                        ("SIP!", ACCENT_CRIMSON)
+                                    } else {
+                                        ("PFL", ACCENT_AMBER)
+                                    }
                                 } else if pk > -60.0 && running {
                                     ("ON", ACCENT_EMERALD)
                                 } else {

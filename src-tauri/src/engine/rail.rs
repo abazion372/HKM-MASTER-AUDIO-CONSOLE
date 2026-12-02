@@ -316,6 +316,8 @@ pub struct OutputRail {
     fir: Option<Box<PartitionedFirConvolver>>,
     matrix_enabled: bool,
     matrix_sends: Vec<Smoother>,
+    matrix_bus_sends: [Smoother; super::control::MAX_BUSES],
+    bus_source: Option<u8>,
     delay: DelayLine,
     amp_gain: Smoother,
     bypass_mute_gain: Smoother,
@@ -374,6 +376,8 @@ impl OutputRail {
             matrix_sends: (0..super::control::MAX_STRIPS)
                 .map(|_| Smoother::new(0.0, GAIN_TAU))
                 .collect(),
+            matrix_bus_sends: std::array::from_fn(|_| Smoother::new(0.0, GAIN_TAU)),
+            bus_source: None,
             delay: DelayLine::new(fs, 2.0),
             amp_gain: Smoother::new(1.0, GAIN_TAU),
             bypass_mute_gain: Smoother::new(1.0, GAIN_TAU),
@@ -402,12 +406,18 @@ impl OutputRail {
         self.matrix_enabled
     }
 
-    /// Mix per-strip post-fader buffers into `dst` using per-sample smoothed `N x M`
-    /// matrix send gains (zero zipper noise, zero allocations!).
-    pub fn mix_matrix_strips(
+    #[inline]
+    pub fn bus_source(&self) -> Option<u8> {
+        self.bus_source
+    }
+
+    /// Mix per-strip post-fader buffers and Mix Bus outputs into `dst` using per-sample smoothed
+    /// `N x M` matrix send gains (zero zipper noise, zero allocations!).
+    pub fn mix_matrix_inputs(
         &mut self,
         strip_outs: &[Vec<(f32, f32)>],
         strip_count: usize,
+        bus_outs: &[Vec<(f32, f32)>],
         n: usize,
         dst: &mut Vec<(f32, f32)>,
         fs: f64,
@@ -432,6 +442,22 @@ impl OutputRail {
                 d.1 += sr * g;
             }
         }
+        let bcount = bus_outs.len().min(self.matrix_bus_sends.len());
+        for (bi, send) in self.matrix_bus_sends.iter_mut().enumerate().take(bcount) {
+            if send.is_settled() && send.value_f64() <= 1e-7 {
+                continue;
+            }
+            let src = &bus_outs[bi];
+            if src.len() < n {
+                continue;
+            }
+            let alpha = send.sample_alpha(fs);
+            for (d, &(bl, br)) in dst.iter_mut().zip(src.iter().take(n)) {
+                let g = send.next_sample(alpha) as f32;
+                d.0 += bl * g;
+                d.1 += br * g;
+            }
+        }
     }
 
     /// Rebind this pre-allocated rail slot to a different zone ID in-place
@@ -442,6 +468,11 @@ impl OutputRail {
         }
         self.zone_id.clear();
         self.zone_id.push_str(new_id);
+        self.reset_state();
+    }
+
+    /// Flush all rail filter/delay/limiter state cleanly after an engine fault unwind (`N-1`).
+    pub fn reset_state(&mut self) {
         for band in self.eq.iter_mut() {
             band.reset_and_snap();
         }
@@ -464,6 +495,7 @@ impl OutputRail {
         self.limiter.reset();
         self.meter.reset();
         self.clipping = false;
+        self.silent_samples = 0;
     }
 
     pub fn apply(&mut self, zone: &SpeakerZone) {
@@ -515,9 +547,22 @@ impl OutputRail {
             band.set(f, q, gain, GAIN_TAU);
         }
 
-        // Stage 5 Pro Crossover Library (6–48 dB/oct Linkwitz-Riley, Butterworth & Bessel;
-        // genuine zero-phase-shift bypass when OFF!)
-        let x = zone.crossover.clone().unwrap_or_default();
+        // Stage 5 Pro Crossover Library + Hardware ProtectionProfile enforcement (`R-1`).
+        let mut x = zone.crossover.clone().unwrap_or_default();
+        let prot = zone.protection.as_ref().filter(|p| p.enabled && !p.commissioning_override);
+        if let Some(p) = prot {
+            if p.min_hpf_hz.is_finite() && p.min_hpf_hz > 20.5 {
+                let min_f = p.min_hpf_hz.clamp(21.0, 12000.0);
+                if !x.enabled || !x.hpf_enabled {
+                    x.enabled = true;
+                    x.hpf_enabled = true;
+                    x.hpf_hz = min_f;
+                    x.hpf_slope = super::params::OutputCrossoverSlope::LR24;
+                } else {
+                    x.hpf_hz = x.hpf_hz.max(min_f);
+                }
+            }
+        }
         let invalid_passband =
             x.enabled && x.hpf_enabled && x.lpf_enabled && x.hpf_hz >= x.lpf_hz;
         let passband_valid = !invalid_passband;
@@ -591,8 +636,20 @@ impl OutputRail {
 
         // Per-rail N x M Matrix Send levels (per-sample smoothed, zero zipper noise!)
         self.matrix_enabled = zone.matrix_enabled;
+        self.bus_source = zone
+            .bus_source
+            .filter(|&b| (b as usize) < super::control::MAX_BUSES);
         for (i, send) in self.matrix_sends.iter_mut().enumerate() {
             let db = zone.matrix_sends_db.get(i).copied().unwrap_or(-96.0);
+            let lin = if !zone.matrix_enabled || !db.is_finite() || db <= -79.0 {
+                0.0
+            } else {
+                db_to_gain_f32(db.clamp(-78.0, 12.0) as f32)
+            };
+            send.set_target(lin);
+        }
+        for (i, send) in self.matrix_bus_sends.iter_mut().enumerate() {
+            let db = zone.matrix_bus_sends_db.get(i).copied().unwrap_or(-96.0);
             let lin = if !zone.matrix_enabled || !db.is_finite() || db <= -79.0 {
                 0.0
             } else {
@@ -632,11 +689,18 @@ impl OutputRail {
         self.bypass_mute_gain
             .set_target(if muted_or_standby { 0.0 } else { 1.0 });
 
-        self.limiter.configure(
-            amp.limiter_enabled,
-            amp.limiter_ceiling_db.clamp(-24.0, -0.2) as f32,
-            80.0,
-        );
+        let (eff_lim_enabled, eff_lim_ceiling) = if let Some(p) = prot {
+            let forced_lim = amp.limiter_enabled || p.limiter_mandatory;
+            let cap_ceil = if p.max_ceiling_db.is_finite() {
+                amp.limiter_ceiling_db.min(p.max_ceiling_db)
+            } else {
+                amp.limiter_ceiling_db
+            };
+            (forced_lim, cap_ceil.clamp(-24.0, -0.2) as f32)
+        } else {
+            (amp.limiter_enabled, amp.limiter_ceiling_db.clamp(-24.0, -0.2) as f32)
+        };
+        self.limiter.configure(eff_lim_enabled, eff_lim_ceiling, 80.0);
     }
 
     /// Process one <=128-frame chunk in place with click-free creative bypass.

@@ -225,6 +225,7 @@ pub(super) enum PrimaryHotCmd {
     AddSink(SinkWorker, String),
     RemoveSink(String),
     SetStreamSink(Option<SinkWorker>),
+    SetCueSink(Option<SinkWorker>),
     SetRecorder(Option<super::recorder::RecorderTap>),
 }
 
@@ -597,6 +598,78 @@ fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
 }
 
 // ---------------------------------------------------------------------------
+// Low-latency WASAPI Period Alignment & Error Diagnostics
+// ---------------------------------------------------------------------------
+
+/// Align desired ~3 ms WaveRT shared-mode period strictly to `fundamental` within `[min_p, max_p]`.
+/// Windows `IAudioClient3::InitializeSharedAudioStream` returns `AUDCLNT_E_INVALID_DEVICE_PERIOD`
+/// if `period_in_frames` is not an exact integer multiple of `fundamental`.
+pub(crate) fn align_iaudioclient3_period(
+    sample_rate: u32,
+    min_p: u32,
+    fund_p: u32,
+    max_p: u32,
+) -> u32 {
+    let min_v = min_p.max(1);
+    let max_v = max_p.max(min_v);
+    let fund = fund_p.max(1);
+    let want = (sample_rate.max(8_000) * 3 / 1000).max(min_v).min(max_v);
+    let steps = want.div_ceil(fund);
+    let mut aligned = steps.saturating_mul(fund).clamp(min_v, max_v);
+    if aligned % fund != 0 {
+        let down = (aligned / fund).saturating_mul(fund);
+        if down >= min_v {
+            aligned = down;
+        }
+    }
+    aligned.max(min_v)
+}
+
+/// Decode common Windows `AUDCLNT_E_*` (`0x888900xx`) HRESULTs into clear actionable diagnostics.
+pub(crate) fn describe_wasapi_hresult(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    let hint = if low.contains("88890004") {
+        "Device invalidated or unplugged — reconnect USB/audio cable"
+    } else if low.contains("88890008") {
+        "Driver rejected requested sample rate/bit format — verify Windows Sound sample rate matches 48 kHz"
+    } else if low.contains("8889000a") {
+        "Device in exclusive use by another app — uncheck Exclusive Mode in Windows Sound"
+    } else if low.contains("8889000f") {
+        "Windows audio endpoint not ready (USB suspend or busy) — replug USB or Rescan Hardware"
+    } else if low.contains("88890017") || low.contains("88890019") {
+        "Driver rejected low-latency buffer alignment or event callback"
+    } else if low.contains("88890021") {
+        "Driver rejected buffer duration"
+    } else {
+        ""
+    };
+    if hint.is_empty() {
+        raw.to_string()
+    } else {
+        format!("{hint} ({raw})")
+    }
+}
+
+#[cfg(windows)]
+fn hns_to_frames(hns: i64, sample_rate: u32, fallback_frames: u32, max_frames: u32) -> u32 {
+    if hns <= 0 {
+        return fallback_frames.min(max_frames.max(1)).max(1);
+    }
+    let calc = ((hns as u128).saturating_mul(sample_rate.max(8_000) as u128)) / 10_000_000;
+    (calc as u32).clamp(64, max_frames.max(64))
+}
+
+#[cfg(windows)]
+fn period_frames_for_client(client: &wasapi::AudioClient, sr: u32, buffer_frames: u32) -> u32 {
+    let fallback = (sr.max(8_000) / 100).clamp(128, buffer_frames.max(128));
+    if let Ok((def_hns, _min_hns)) = client.get_device_period() {
+        hns_to_frames(def_hns, sr, fallback, buffer_frames.max(128))
+    } else {
+        fallback
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WASAPI stream openers (windows) — ALWAYS invoked on the owning MTA thread!
 // Zero cross-thread COM pointer smuggling (no `unsafe impl Send`!).
 // ---------------------------------------------------------------------------
@@ -606,7 +679,8 @@ struct OpenStream {
     client: wasapi::AudioClient,
     format: DeviceFormat,
     buffer_frames: u32,
-    event: wasapi::Handle,
+    period_frames: u32,
+    event: Option<wasapi::Handle>,
     mode: &'static str,
 }
 
@@ -632,21 +706,71 @@ fn waveformat_to_device(fmt: &wasapi::WaveFormat) -> DeviceFormat {
 }
 
 #[cfg(windows)]
-fn open_capture_shared(endpoint_id: Option<&str>, _loopback: bool) -> Result<OpenStream, String> {
-    let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
-    let device = match endpoint_id {
-        Some(id) if !id.is_empty() && id != "default" && id != "communications" => enumerator
-            .get_device(id)
-            .map_err(|e| format!("capture device not found: {e}"))?,
-        _ => enumerator
-            .get_default_device(wasapi::Direction::Capture)
-            .map_err(|e| format!("default capture device unavailable: {e}"))?,
-    };
+fn try_open_capture_ladder(
+    device: &wasapi::Device,
+    loopback: bool,
+    allow_ll_raw: bool,
+) -> Result<OpenStream, String> {
     let mut last_err = String::new();
-    for &buf_hns in &[800_000i64, 500_000, 200_000, 0] {
+
+    // Stage 1: IAudioClient3 WaveRT ~3 ms low-latency shared stream (APO Raw -> standard).
+    // Note: IAudioClient3 does NOT support loopback or autoconvert, so gate with `!loopback && allow_ll_raw`.
+    if !loopback && allow_ll_raw {
+        for &try_raw in &[true, false] {
+            let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+                continue;
+            };
+            if try_raw {
+                let _ = client.set_properties(
+                    wasapi::AudioClientProperties::new()
+                        .set_category(wasapi::StreamCategory::Media)
+                        .set_option(wasapi::StreamOption::Raw),
+                );
+            }
+            let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) else {
+                continue;
+            };
+            let sr = mix.get_samplespersec().max(8_000);
+            if let Ok(p) = client.get_shared_mode_engine_period(&mix) {
+                let period = align_iaudioclient3_period(sr, p.min, p.fundamental, p.max);
+                match client.initialize_shared_audio_stream(&mix, wasapi::TimingMode::Events, period) {
+                    Ok(()) => {
+                        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                        let buffer_frames = client.get_buffer_size().unwrap_or(period * 2);
+                        return Ok(OpenStream {
+                            client,
+                            format: waveformat_to_device(&mix),
+                            buffer_frames,
+                            period_frames: period,
+                            event: Some(event),
+                            mode: "shared-ll",
+                        });
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: Native EventsShared (Raw=true/false, OS minimum buffer / 20 ms fallback — zero 80 ms bloat!).
+    let native_attempts: &[(bool, i64)] = if allow_ll_raw {
+        &[(true, 0), (false, 0), (false, 200_000)]
+    } else {
+        &[(false, 0), (false, 200_000)]
+    };
+    for &(try_raw, buf_hns) in native_attempts {
         let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
             continue;
         };
+        if try_raw {
+            let _ = client.set_properties(
+                wasapi::AudioClientProperties::new()
+                    .set_category(wasapi::StreamCategory::Media)
+                    .set_option(wasapi::StreamOption::Raw),
+            );
+        }
         let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) else {
             continue;
         };
@@ -658,11 +782,14 @@ fn open_capture_shared(endpoint_id: Option<&str>, _loopback: bool) -> Result<Ope
             Ok(()) => {
                 let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
                 let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                let dev_fmt = waveformat_to_device(&mix);
+                let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
                 return Ok(OpenStream {
                     client,
-                    format: waveformat_to_device(&mix),
+                    format: dev_fmt,
                     buffer_frames,
-                    event,
+                    period_frames: pf,
+                    event: Some(event),
                     mode: "shared",
                 });
             }
@@ -671,7 +798,149 @@ fn open_capture_shared(endpoint_id: Option<&str>, _loopback: bool) -> Result<Ope
             }
         }
     }
-    Err(format!("capture init failed: {last_err}"))
+
+    // Stage 3: EventsShared with Windows SRC `autoconvert: true` (rescues 0x88890008 unsupported format!).
+    for &buf_hns in &[0i64, 200_000] {
+        if let (Ok(mut client), true) = (
+            device.get_iaudioclient().map_err(|e| last_err = e.to_string()),
+            true,
+        ) {
+            if let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) {
+                let mode = wasapi::StreamMode::EventsShared {
+                    autoconvert: true,
+                    buffer_duration_hns: buf_hns,
+                };
+                match client.initialize_client(&mix, wasapi::Direction::Capture, mode, None) {
+                    Ok(()) => {
+                        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                        let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                        let dev_fmt = waveformat_to_device(&mix);
+                        let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
+                        return Ok(OpenStream {
+                            client,
+                            format: dev_fmt,
+                            buffer_frames,
+                            period_frames: pf,
+                            event: Some(event),
+                            mode: "shared",
+                        });
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+        }
+    }
+    for (store, valid, st, rate, ch) in [
+        (32usize, 32usize, wasapi::SampleType::Float, 48_000usize, 2usize),
+        (32, 32, wasapi::SampleType::Float, 48_000, 1),
+        (32, 32, wasapi::SampleType::Float, 44_100, 2),
+        (16, 16, wasapi::SampleType::Int, 48_000, 2),
+        (16, 16, wasapi::SampleType::Int, 44_100, 1),
+    ] {
+        let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+            continue;
+        };
+        let fmt = wasapi::WaveFormat::new(store, valid, st, rate, ch, None);
+        let mode = wasapi::StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 0,
+        };
+        match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
+            Ok(()) => {
+                let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                let dev_fmt = waveformat_to_device(&fmt);
+                let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
+                return Ok(OpenStream {
+                    client,
+                    format: dev_fmt,
+                    buffer_frames,
+                    period_frames: pf,
+                    event: Some(event),
+                    mode: "shared",
+                });
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    // Stage 4: PollingShared fallback (rescues drivers rejecting AUDCLNT_STREAMFLAGS_EVENTCALLBACK 0x88890017 / 0x88890019!).
+    for &autoconv in &[false, true] {
+        let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+            continue;
+        };
+        let fmt = if autoconv {
+            wasapi::WaveFormat::new(32, 32, wasapi::SampleType::Float, 48_000, 2, None)
+        } else {
+            match client.get_mixformat().map_err(|e| last_err = e.to_string()) {
+                Ok(m) => m,
+                Err(_) => continue,
+            }
+        };
+        let mode = wasapi::StreamMode::PollingShared {
+            autoconvert: autoconv,
+            buffer_duration_hns: 200_000,
+        };
+        match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
+            Ok(()) => {
+                let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                let dev_fmt = waveformat_to_device(&fmt);
+                let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
+                return Ok(OpenStream {
+                    client,
+                    format: dev_fmt,
+                    buffer_frames,
+                    period_frames: pf,
+                    event: None,
+                    mode: "shared-poll",
+                });
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    Err(last_err)
+}
+
+#[cfg(windows)]
+fn open_capture_shared(endpoint_id: Option<&str>, loopback: bool) -> Result<OpenStream, String> {
+    let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
+    let device = match endpoint_id {
+        Some(id) if !id.is_empty() && id != "default" && id != "communications" => enumerator
+            .get_device(id)
+            .map_err(|e| format!("capture device not found: {e}"))?,
+        _ => enumerator
+            .get_default_device(wasapi::Direction::Capture)
+            .map_err(|e| format!("default capture device unavailable: {e}"))?,
+    };
+    let label = device.get_friendlyname().unwrap_or_default();
+    let low = label.to_ascii_lowercase();
+    let is_vcab = super::graph::is_virtual_cable_label(&label);
+    let is_bt = low.contains("bluetooth") || low.contains("hands-free") || low.contains("headset");
+    let allow_ll_raw = !loopback && !is_vcab && !is_bt;
+
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        match try_open_capture_ladder(&device, loopback, allow_ll_raw) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                last_err = err;
+                let low_err = last_err.to_ascii_lowercase();
+                let transient = low_err.contains("88890004")
+                    || low_err.contains("8889000a")
+                    || low_err.contains("8889000f");
+                if attempt == 0 && transient {
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(format!(
+        "capture init failed: {}",
+        describe_wasapi_hresult(&last_err)
+    ))
 }
 
 #[cfg(windows)]
@@ -690,7 +959,7 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
 
     let mut last_err = String::new();
     for (store, valid, st, rate, dev_sample, align) in attempts {
-        for &buf_hns in &[800_000i64, 200_000] {
+        for &buf_hns in &[200_000i64, 0] {
             let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, include_tree)
             {
                 Ok(c) => c,
@@ -714,7 +983,8 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
                             block_align: align,
                         },
                         buffer_frames,
-                        event,
+                        period_frames: (rate / 100).clamp(128, buffer_frames.max(128)),
+                        event: Some(event),
                         mode: "process-loopback",
                     });
                 }
@@ -724,7 +994,10 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
             }
         }
     }
-    Err(format!("process loopback init failed: {last_err}"))
+    Err(format!(
+        "process loopback init failed: {}",
+        describe_wasapi_hresult(&last_err)
+    ))
 }
 
 #[cfg(windows)]
@@ -732,13 +1005,13 @@ fn prefill_shared_render_silence(
     render: &wasapi::AudioRenderClient,
     format: &DeviceFormat,
     buffer_frames: u32,
+    period_frames: u32,
 ) {
-    let n = (buffer_frames as usize).min(16_384);
-    if n == 0 || format.block_align == 0 {
+    // Only prefill 1 hardware period (never the full ring!) so wakeup #1 stays clean without queueing extra ms!
+    let n = (period_frames.min((buffer_frames / 2).max(128))).clamp(64, 2048) as usize;
+    if format.block_align == 0 {
         return;
     }
-    // Pre-filling the entire shared DMA ring with silence before `start_stream()`
-    // prevents wakeup #1 from demanding a full 60 ms burst that starves capture/aux rings!
     let zeros = vec![0u8; n * format.block_align];
     let _ = render.write_to_device(&zeros, None);
 }
@@ -759,14 +1032,64 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
     let allow_raw = !super::graph::is_virtual_cable_label(&label)
         && !low_lbl.contains("bluetooth")
         && !low_lbl.contains("hands-free");
-    let attempts: &[(bool, i64)] = if allow_raw {
-        &[(true, 600_000), (false, 600_000), (false, 200_000), (false, 0)]
-    } else {
-        &[(false, 400_000), (false, 200_000), (false, 0)]
-    };
 
     let mut last_err = String::new();
-    for &(try_raw, buf_hns) in attempts {
+
+    // Stage 1: IAudioClient3 WaveRT ~3 ms low-latency shared render
+    if allow_raw {
+        for &try_raw in &[true, false] {
+            let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+                continue;
+            };
+            if try_raw {
+                let _ = client.set_properties(
+                    wasapi::AudioClientProperties::new()
+                        .set_category(wasapi::StreamCategory::Media)
+                        .set_option(wasapi::StreamOption::Raw),
+                );
+            }
+            let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) else {
+                continue;
+            };
+            let sr = mix.get_samplespersec().max(8_000);
+            if let Ok(p) = client.get_shared_mode_engine_period(&mix) {
+                let period = align_iaudioclient3_period(sr, p.min, p.fundamental, p.max);
+                match client.initialize_shared_audio_stream(&mix, wasapi::TimingMode::Events, period) {
+                    Ok(()) => {
+                        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                        let buffer_frames = client.get_buffer_size().unwrap_or(period * 2);
+                        return Ok(OpenStream {
+                            client,
+                            format: waveformat_to_device(&mix),
+                            buffer_frames,
+                            period_frames: period,
+                            event: Some(event),
+                            mode: "shared-ll",
+                        });
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+        }
+    }
+
+    // Stage 2: EventsShared fallback (OS min buffer / 20 ms — no 60 ms latency!)
+    let attempts: &[(bool, bool, i64)] = if allow_raw {
+        &[
+            (true, false, 0),
+            (false, false, 0),
+            (false, false, 200_000),
+            (false, true, 0),
+        ]
+    } else {
+        &[
+            (false, false, 0),
+            (false, false, 200_000),
+            (false, true, 0),
+        ]
+    };
+
+    for &(try_raw, autoconv, buf_hns) in attempts {
         let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
             continue;
         };
@@ -781,18 +1104,21 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
             continue;
         };
         let mode = wasapi::StreamMode::EventsShared {
-            autoconvert: false,
+            autoconvert: autoconv,
             buffer_duration_hns: buf_hns,
         };
         match client.initialize_client(&mix, wasapi::Direction::Render, mode, None) {
             Ok(()) => {
                 let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
                 let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                let dev_fmt = waveformat_to_device(&mix);
+                let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
                 return Ok(OpenStream {
                     client,
-                    format: waveformat_to_device(&mix),
+                    format: dev_fmt,
                     buffer_frames,
-                    event,
+                    period_frames: pf,
+                    event: Some(event),
                     mode: "shared",
                 });
             }
@@ -801,7 +1127,38 @@ fn open_render_shared(endpoint_id: Option<&str>) -> Result<OpenStream, String> {
             }
         }
     }
-    Err(format!("shared render init failed: {last_err}"))
+
+    // Stage 3: PollingShared last-resort fallback
+    if let Ok(mut client) = device.get_iaudioclient() {
+        if let Ok(mix) = client.get_mixformat() {
+            let mode = wasapi::StreamMode::PollingShared {
+                autoconvert: true,
+                buffer_duration_hns: 200_000,
+            };
+            if client
+                .initialize_client(&mix, wasapi::Direction::Render, mode, None)
+                .is_ok()
+            {
+                if let Ok(buffer_frames) = client.get_buffer_size() {
+                    let dev_fmt = waveformat_to_device(&mix);
+                    let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
+                    return Ok(OpenStream {
+                        client,
+                        format: dev_fmt,
+                        buffer_frames,
+                        period_frames: pf,
+                        event: None,
+                        mode: "shared-poll",
+                    });
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "shared render init failed: {}",
+        describe_wasapi_hresult(&last_err)
+    ))
 }
 
 #[cfg(windows)]
@@ -874,7 +1231,8 @@ fn open_render(
                         client,
                         format: waveformat_to_device(&fmt),
                         buffer_frames,
-                        event,
+                        period_frames: buffer_frames.max(64),
+                        event: Some(event),
                         mode: "exclusive",
                     });
                 }
@@ -948,10 +1306,12 @@ impl ResamplerFeed {
     ) -> Self {
         let from_sr = from_rate.max(8000);
         let to_sr = to_rate.max(8000) as usize;
-        let t_ms = target_ms.clamp(8, 120);
-        let target = (to_sr * t_ms / 1000).max(256);
+        let t_ms = target_ms.clamp(3, 120);
+        let target = (to_sr * t_ms / 1000).max(128);
         let deadband = if t_ms >= 30 {
             (to_sr * 2 / 1000).max(48)
+        } else if t_ms <= 12 {
+            (to_sr / 2000).max(24)
         } else {
             (to_sr / 1000).max(32)
         };
@@ -1306,35 +1666,46 @@ pub fn start_capture(
                         .target_engine_rate
                         .load(Ordering::Relaxed)
                         .clamp(8_000, 384_000);
+                    let mut live_ring_ms = plane
+                        .capture_ring_target_ms
+                        .load(Ordering::Relaxed)
+                        .clamp(4, 40) as usize;
                     let mut resampler = ResamplerFeed::new_with_target(
                         stream.format.sample_rate,
                         live_target_rate,
                         cap_capacity,
-                        40,
+                        live_ring_ms,
                     );
                     let mut stream_lost = false;
                     let mut lost_reason: Option<String> = None;
                     let mut consecutive_errs = 0u32;
 
                     while !stop2.load(Ordering::Acquire) {
-                        // Track dynamic primary render sample-rate changes automatically!
+                        // Track dynamic primary render sample-rate or latency-mode changes automatically!
                         let cur_target = plane
                             .target_engine_rate
                             .load(Ordering::Relaxed)
                             .clamp(8_000, 384_000);
-                        if cur_target != live_target_rate {
+                        let cur_ring_ms = plane
+                            .capture_ring_target_ms
+                            .load(Ordering::Relaxed)
+                            .clamp(4, 40) as usize;
+                        if cur_target != live_target_rate || cur_ring_ms != live_ring_ms {
                             live_target_rate = cur_target;
+                            live_ring_ms = cur_ring_ms;
                             resampler = ResamplerFeed::new_with_target(
                                 stream.format.sample_rate,
                                 live_target_rate,
                                 cap_capacity,
-                                40,
+                                live_ring_ms,
                             );
                         }
 
-                        // Short 40 ms wait ensures fast shutdown AND drains virtual-cable
-                        // packets even if an event pulse is missed after power transitions!
-                        let _ = stream.event.wait_for_event(40);
+                        if let Some(ev) = stream.event.as_ref() {
+                            let _ = ev.wait_for_event(20);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
                         if stop2.load(Ordering::Acquire) {
                             break;
                         }
@@ -1457,6 +1828,9 @@ pub fn start_capture(
 struct FeedRingState {
     prebuffered: bool,
     needs_fade_in: bool,
+    /// Adaptive Glitch Guard: 0 ms out-of-box; automatically nudges up (+4 ms step, max 16 ms)
+    /// only if a given PC experiences a real underrun under heavy load.
+    extra_cushion_ms: usize,
 }
 
 #[cfg(windows)]
@@ -1471,6 +1845,7 @@ pub fn start_primary(
     mut feeds: Vec<CaptureWorker>,
     mut sinks: Vec<SinkWorker>,
     mut stream_sink: Option<SinkWorker>,
+    mut cue_sink: Option<SinkWorker>,
     config_generation: Arc<AtomicU64>,
 ) -> Result<PrimaryHandle, String> {
     if let Some(clsid) = super::asio::asio_clsid_from_endpoint(endpoint_id.as_deref()) {
@@ -1484,6 +1859,7 @@ pub fn start_primary(
             feeds,
             sinks,
             stream_sink,
+            cue_sink,
             config_generation,
         );
     }
@@ -1567,18 +1943,22 @@ pub fn start_primary(
                     primary_channels: init_channels,
                     aux: vec![Vec::with_capacity(max_chunk_frames); sinks.len().max(1)],
                     stream: Vec::with_capacity(max_chunk_frames),
+                    cue: Vec::with_capacity(max_chunk_frames),
                     record_tap_enabled: false,
                     pre_tap: Vec::with_capacity(max_chunk_frames),
                     post_tap: Vec::with_capacity(max_chunk_frames),
                 };
                 let mut recorder_tap: Option<super::recorder::RecorderTap> = None;
+                let mut fault_status_reported = false;
 
                 while !stop2.load(Ordering::Acquire) {
                     let stream = match stream_opt.take() {
                         Some(s) => s,
                         None => {
-                            // Try requested endpoint first; if permanently unplugged, self-heal
-                            // onto the Windows System Default speaker so service audio NEVER dies!
+                            // `HKM-007`: NEVER silently reroute PA audio onto the OS Default speaker
+                            // unless the operator explicitly opted into `allow_default_failover`!
+                            // Prefer retrying the requested endpoint or explicit `failover_endpoint_id`.
+                            let cfg_now = plane.load_config();
                             let opened = open_render(
                                 endpoint_id.as_deref(),
                                 exclusive,
@@ -1586,7 +1966,16 @@ pub fn start_primary(
                                 None,
                             )
                             .or_else(|req_err| {
-                                if endpoint_id.is_some() {
+                                if let Some(fo_ep) = cfg_now
+                                    .monitor
+                                    .failover_endpoint_id
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty() && *s != "none")
+                                {
+                                    open_render(Some(fo_ep), false, None, None).map_err(|fo_err| {
+                                        format!("{req_err} | failover '{fo_ep}': {fo_err}")
+                                    })
+                                } else if endpoint_id.is_some() && cfg_now.monitor.allow_default_failover {
                                     open_render(None, false, None, None).map_err(|def_err| {
                                         format!("{req_err} | default fallback: {def_err}")
                                     })
@@ -1653,6 +2042,17 @@ pub fn start_primary(
                     }
                     routing_ctx.primary_channels = channels;
                     let is_exclusive = stream.mode == "exclusive";
+                    let is_low_lat = stream.mode == "shared-ll";
+                    plane.capture_ring_target_ms.store(
+                        if is_exclusive {
+                            4
+                        } else if is_low_lat {
+                            8
+                        } else {
+                            14
+                        },
+                        Ordering::Relaxed,
+                    );
                     let exclusive_frames = (stream.buffer_frames as usize).max(1);
                     if is_exclusive && exclusive_frames > max_chunk_frames {
                         max_chunk_frames = exclusive_frames;
@@ -1663,19 +2063,19 @@ pub fn start_primary(
                         out.primary.resize(max_chunk_frames * channels, 0.0);
                     }
 
-                    // Shared mode uses a 40 ms capture-ring cushion matching `ResamplerFeed::new_with_target(..., 40)`
-                    // so heavy Windows background activity / Defender / charger transitions NEVER cause underruns!
-                    let (min_prebuffer, target_fill, hard_overrun) = if is_exclusive {
-                        let min_p = (rate as usize * 6 / 1000).max(192);
-                        let tgt = (rate as usize * 8 / 1000).max(256);
-                        let ovr = (rate as usize * 48 / 1000).max(tgt * 4);
-                        (min_p, tgt, ovr)
+                    // World-class ultra-low-latency base ring cushions (0 extra delay out of the box!):
+                    // Exclusive = 3/4 ms, IAudioClient3 WaveRT = 6/8 ms, Legacy Shared = 12/14 ms.
+                    // Any rare OS stall self-adapts cleanly via `FeedRingState::extra_cushion_ms`.
+                    let (base_min_ms, base_tgt_ms, hard_overrun_ms) = if is_exclusive {
+                        (3usize, 4usize, 28usize)
+                    } else if is_low_lat {
+                        (6usize, 8usize, 48usize)
                     } else {
-                        let min_p = (rate as usize * 36 / 1000).max(1024);
-                        let tgt = (rate as usize * 40 / 1000).max(1280);
-                        let ovr = (rate as usize * 160 / 1000).max(tgt * 3);
-                        (min_p, tgt, ovr)
+                        (12usize, 14usize, 72usize)
                     };
+                    let min_prebuffer = ((rate as usize * base_min_ms) / 1000).max(128);
+                    let target_fill = ((rate as usize * base_tgt_ms) / 1000).max(192);
+                    let hard_overrun = ((rate as usize * hard_overrun_ms) / 1000).max(target_fill * 3);
 
                     // Flush any stale capture backlog accumulated while the render stream was opening
                     // so sample #0 at startup is 100% synced with the live input signal (0 ms stale lag)!
@@ -1696,7 +2096,12 @@ pub fn start_primary(
                     }
 
                     if !is_exclusive {
-                        prefill_shared_render_silence(&render, &stream.format, stream.buffer_frames);
+                        prefill_shared_render_silence(
+                            &render,
+                            &stream.format,
+                            stream.buffer_frames,
+                            stream.period_frames,
+                        );
                     }
                     if let Err(e) = stream.client.start_stream() {
                         eprintln!("[hkm-audio] primary start_stream failed: {e}");
@@ -1710,9 +2115,12 @@ pub fn start_primary(
                     let mut consecutive_errs = 0u32;
 
                     while !stop2.load(Ordering::Acquire) {
-                        // 40 ms event timeout guarantees rapid shutdown without false underruns
-                        if stream.event.wait_for_event(40).is_err() {
-                            continue;
+                        if let Some(ev) = stream.event.as_ref() {
+                            if ev.wait_for_event(25).is_err() {
+                                continue;
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         if stop2.load(Ordering::Acquire) {
                             break;
@@ -1721,10 +2129,13 @@ pub fn start_primary(
                         let mut remaining = if is_exclusive {
                             exclusive_frames
                         } else {
-                            match stream.client.get_available_space_in_frames() {
-                                Ok(f) => {
+                            match stream.client.get_current_padding() {
+                                Ok(pad) => {
                                     consecutive_errs = 0;
-                                    f as usize
+                                    let avail = stream.buffer_frames.saturating_sub(pad);
+                                    let cap_q = (stream.period_frames.saturating_mul(2))
+                                        .clamp(stream.period_frames.max(128), stream.buffer_frames.max(1));
+                                    cap_q.saturating_sub(pad).min(avail) as usize
                                 }
                                 Err(e) => {
                                     consecutive_errs += 1;
@@ -1797,6 +2208,9 @@ pub fn start_primary(
                                 PrimaryHotCmd::SetStreamSink(opt) => {
                                     stream_sink = opt;
                                 }
+                                PrimaryHotCmd::SetCueSink(opt) => {
+                                    cue_sink = opt;
+                                }
                                 PrimaryHotCmd::SetRecorder(opt) => {
                                     recorder_tap = opt;
                                 }
@@ -1857,7 +2271,9 @@ pub fn start_primary(
                                 }
 
                                 if !st.prebuffered {
-                                    if avail >= min_prebuffer.max(frames) {
+                                    let eff_min = ((rate as usize * (base_min_ms + st.extra_cushion_ms)) / 1000)
+                                        .max(frames);
+                                    if avail >= eff_min {
                                         st.prebuffered = true;
                                         st.needs_fade_in = true;
                                     } else {
@@ -1886,6 +2302,7 @@ pub fn start_primary(
                                     fbuf.resize(frames, (0.0, 0.0));
                                     st.prebuffered = false;
                                     st.needs_fade_in = true;
+                                    st.extra_cushion_ms = (st.extra_cushion_ms + 4).min(16);
                                     plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -1915,37 +2332,37 @@ pub fn start_primary(
                                 }
                             }
 
-                            // Step 3: Run 64-bit DSP Graph behind a panic fence (safe-mute fallback!)
+                            // Step 3: Run 64-bit DSP Graph behind fault-latched panic fence (`N-1`)
                             let used = frames * channels;
                             out.primary[..used].fill(0.0);
                             for a in out.aux.iter_mut() {
                                 a.clear();
                             }
                             out.stream.clear();
+                            out.cue.clear();
                             out.record_tap_enabled = recorder_tap.is_some();
                             out.pre_tap.clear();
                             out.post_tap.clear();
-                            let dsp_ok =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    graph.process_period(
-                                        frames,
-                                        &strip_inputs,
-                                        &silence[..frames],
-                                        &filled_mask,
-                                        &mut out,
-                                    );
-                                }))
-                                .is_ok();
+                            let dsp_ok = graph.process_period_guarded(
+                                frames,
+                                &strip_inputs,
+                                &silence[..frames],
+                                &filled_mask,
+                                &mut out,
+                            );
                             if !dsp_ok {
-                                out.primary[..used].fill(0.0);
-                                for a in out.aux.iter_mut() {
-                                    a.clear();
+                                if !fault_status_reported {
+                                    fault_status_reported = true;
+                                    plane.set_status(|st| {
+                                        st.fault_latched = true;
+                                        st.last_error = Some(
+                                            "AUDIO FAULT LATCHED: Output muted safely — click RE-ARM to resume."
+                                                .into(),
+                                        );
+                                    });
                                 }
-                                out.stream.clear();
-                                plane
-                                    .diagnostics
-                                    .panic_recoveries
-                                    .fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                fault_status_reported = false;
                             }
 
                             // Count any non-finite or clipped output samples for diagnostics
@@ -2007,6 +2424,17 @@ pub fn start_primary(
                             if dsp_ok && !out.stream.is_empty() {
                                 if let Some(shm) = obs_shm.as_ref() {
                                     shm.push_block(&out.stream);
+                                }
+                            }
+
+                            // Step 6a: Push PFL / Cue Monitor Bus to optional headphone sink (`HKM-001`)
+                            if let Some(cs) = cue_sink.as_mut() {
+                                if let Some(prod) = cs.producer.as_mut() {
+                                    for s in out.cue.iter() {
+                                        if prod.push(*s).is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
 
@@ -2084,6 +2512,7 @@ pub fn start_primary(
     _feeds: Vec<CaptureWorker>,
     _sinks: Vec<SinkWorker>,
     _stream_sink: Option<SinkWorker>,
+    _cue_sink: Option<SinkWorker>,
     _config_generation: Arc<AtomicU64>,
 ) -> Result<PrimaryHandle, String> {
     Err("native audio requires Windows".into())
@@ -2325,7 +2754,7 @@ pub fn start_sink(
                 let mut inter: Vec<f32> = Vec::with_capacity(4096 * 8);
                 let mut bytes: Vec<u8> = Vec::with_capacity(4096 * 8 * 4);
                 let mut state = FeedRingState::default();
-                let mut resampler = SinkResampler::with_target_ms(30.0);
+                let mut resampler = SinkResampler::with_target_ms(14.0);
 
                 while !stop2.load(Ordering::Acquire) {
                     let stream = match stream_opt.take() {
@@ -2355,9 +2784,9 @@ pub fn start_sink(
                     };
                     let sink_sr = stream.format.sample_rate.max(8000);
                     let src_sr_init = plane.target_engine_rate.load(Ordering::Relaxed).max(8000) as usize;
-                    let target_fill = (src_sr_init * 30 / 1000).max(512);
-                    let min_prebuf = target_fill; // Re-center straight to exact 30.0 ms stage lock!
-                    let hard_overrun = (src_sr_init * 120 / 1000).max(target_fill * 3);
+                    let target_fill = (src_sr_init * 14 / 1000).max(384);
+                    let min_prebuf = target_fill; // Re-center straight to exact 14.0 ms stage lock!
+                    let hard_overrun = (src_sr_init * 72 / 1000).max(target_fill * 3);
                     // Flush stale sink frames before starting so aux/stream sinks stay 100% in sync!
                     let stale = cons.slots();
                     if stale > target_fill {
@@ -2370,7 +2799,12 @@ pub fn start_sink(
                     resampler.reset_keep_drift();
                     state.prebuffered = cons.slots() >= min_prebuf;
                     state.needs_fade_in = true;
-                    prefill_shared_render_silence(&render, &stream.format, stream.buffer_frames);
+                    prefill_shared_render_silence(
+                        &render,
+                        &stream.format,
+                        stream.buffer_frames,
+                        stream.period_frames,
+                    );
                     if stream.client.start_stream().is_err() {
                         sleep_interruptible(&stop2, backoff_ms);
                         continue;
@@ -2379,16 +2813,23 @@ pub fn start_sink(
                     let mut errs = 0u32;
 
                     while !stop2.load(Ordering::Acquire) {
-                        if stream.event.wait_for_event(40).is_err() {
-                            continue;
+                        if let Some(ev) = stream.event.as_ref() {
+                            if ev.wait_for_event(25).is_err() {
+                                continue;
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         if stop2.load(Ordering::Acquire) {
                             break;
                         }
-                        let mut remaining = match stream.client.get_available_space_in_frames() {
-                            Ok(f) => {
+                        let mut remaining = match stream.client.get_current_padding() {
+                            Ok(pad) => {
                                 errs = 0;
-                                f as usize
+                                let avail = stream.buffer_frames.saturating_sub(pad);
+                                let cap_q = (stream.period_frames.saturating_mul(2))
+                                    .clamp(stream.period_frames.max(128), stream.buffer_frames.max(1));
+                                cap_q.saturating_sub(pad).min(avail) as usize
                             }
                             Err(_) => {
                                 errs += 1;

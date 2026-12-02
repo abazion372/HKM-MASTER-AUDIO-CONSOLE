@@ -65,6 +65,13 @@ pub struct FastMeters {
     pub stream_rms_db: f32,
     pub stream_peak_db: f32,
     pub stream_gr_db: f32,
+    pub cue_rms_db: f32,
+    pub cue_peak_db: f32,
+    pub cue_active: bool,
+    pub bus_rms_db: Vec<f32>,
+    pub bus_peak_db: Vec<f32>,
+    pub bus_comp_gr_db: Vec<f32>,
+    pub fault_latched: bool,
     pub rail_telemetry: HashMap<String, RailMeter>,
     pub underruns: u64,
     pub overruns: u64,
@@ -88,6 +95,7 @@ struct RunningEngine {
     feeds: Vec<io::CaptureHandle>,
     sinks: Vec<io::SinkHandle>,
     stream_sink: Option<io::SinkHandle>,
+    cue_sink: Option<io::SinkHandle>,
     analyzer: Arc<Mutex<Analyzer>>,
     watchdog_stop: Arc<(Mutex<bool>, Condvar)>,
     watchdog_join: Option<std::thread::JoinHandle<()>>,
@@ -113,6 +121,9 @@ impl RunningEngine {
         }
         if let Some(ss) = self.stream_sink.as_mut() {
             ss.stop();
+        }
+        if let Some(cs) = self.cue_sink.as_mut() {
+            cs.stop();
         }
         if let Some(j) = self.watchdog_join.take() {
             let _ = j.join();
@@ -143,6 +154,30 @@ impl NativeEngine {
 
     pub fn is_running(&self) -> bool {
         self.plane.running.load(Ordering::Acquire)
+    }
+
+    /// Validate an `EngineConfig` in production (`HKM-006`) without COM calls.
+    pub fn validate_config(
+        &self,
+        cfg: &EngineConfig,
+        primary_endpoint: Option<String>,
+        primary_channels: usize,
+        sample_rate: u32,
+    ) -> graph::GraphValidationReport {
+        let ctx = graph::RoutingCtx {
+            primary_endpoint,
+            primary_channels: primary_channels.clamp(1, 32),
+            endpoint_labels: HashMap::new(),
+        };
+        graph::GraphValidator::validate(cfg, &ctx, sample_rate.max(8_000))
+    }
+
+    pub fn is_fault_latched(&self) -> bool {
+        self.plane.fault_latched.load(Ordering::Acquire)
+    }
+
+    pub fn rearm_fault(&self) {
+        self.plane.rearm_fault();
     }
 
     /// Force a full stream rebuild (used by `recoverAudioGraph`).
@@ -214,7 +249,13 @@ impl NativeEngine {
             .as_deref()
             .filter(|s| !s.is_empty() && *s != "none" && *s != primary_ep)
             .unwrap_or("");
-        let mut sig = format!("stream:{stream_ep};aux:");
+        let cue_ep = cfg
+            .monitor
+            .cue_endpoint_id
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "none" && *s != primary_ep)
+            .unwrap_or("");
+        let mut sig = format!("stream:{stream_ep};cue:{cue_ep};aux:");
         let mut aux: Vec<&str> = cfg
             .zones
             .iter()
@@ -459,6 +500,48 @@ impl NativeEngine {
                     }
                 }
             }
+
+            // Hot-swap dedicated PFL / Cue Monitor sink (`HKM-001`)
+            let desired_cue_ep: Option<String> = cfg
+                .monitor
+                .cue_endpoint_id
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "none" && *s != primary_ep && *s != "default")
+                .and_then(|s| {
+                    devices
+                        .iter()
+                        .find(|d| d.id == s && d.direction == "render")
+                        .map(|d| d.id.clone())
+                });
+            let cur_cue_ep = running.cue_sink.as_ref().map(|s| s.endpoint.as_str());
+            if cur_cue_ep != desired_cue_ep.as_deref() {
+                if let Some(mut old) = running.cue_sink.take() {
+                    let _ = running
+                        .primary
+                        .send_hot_cmd(io::PrimaryHotCmd::SetCueSink(None));
+                    old.stop();
+                }
+                if let Some(ep) = desired_cue_ep {
+                    let lbl = labels.get(&ep).cloned().unwrap_or_else(|| "PFL Cue Phones".to_string());
+                    match io::start_sink(Some(ep), lbl, self.plane.clone()) {
+                        Ok(mut sink) => {
+                            let worker = sink.take_worker();
+                            if running
+                                .primary
+                                .send_hot_cmd(io::PrimaryHotCmd::SetCueSink(Some(worker)))
+                            {
+                                running.cue_sink = Some(sink);
+                            } else {
+                                sink.stop();
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[hkm-audio] hot cue sink unavailable: {err}");
+                            warnings.push(format!("PFL Cue output unavailable: {err}"));
+                        }
+                    }
+                }
+            }
             running.aux_sig = new_aux_sig;
         }
 
@@ -490,34 +573,32 @@ impl NativeEngine {
                     return Ok((running, None));
                 }
 
-                // Attempt 3 (Self-Heal): if a custom/exclusive output endpoint failed,
-                // automatically fall back to Windows System Default Speaker in Shared mode
-                // so live audio NEVER drops out!
-                let has_custom_out = cfg.monitor.raw_output.enabled
-                    || cfg
-                        .monitor
-                        .output_endpoint_id
-                        .as_deref()
-                        .map(|s| !s.is_empty() && s != "default")
-                        .unwrap_or(false);
-                if has_custom_out {
-                    let mut fallback = cfg.clone();
-                    fallback.monitor.output_endpoint_id = None;
-                    fallback.monitor.raw_output.enabled = false;
-                    fallback.monitor.raw_output.endpoint_id = None;
-                    fallback.monitor.raw_output.exclusive = false;
-                    if let Ok(running) = self.build_streams(&fallback) {
-                        self.plane.store_config(fallback);
+                // Attempt 3 (`HKM-007` Failover Policy): ONLY fail over to an explicit
+                // operator-designated `failover_endpoint_id` — NEVER hijack OS default speaker silently!
+                let cur_primary = Self::resolve_primary_endpoint_str(cfg, None);
+                if let Some(fo_ep) = cfg
+                    .monitor
+                    .failover_endpoint_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != "none" && *s != "default" && *s != cur_primary)
+                {
+                    let mut failover_cfg = cfg.clone();
+                    failover_cfg.monitor.output_endpoint_id = Some(fo_ep.to_string());
+                    failover_cfg.monitor.raw_output.enabled = false;
+                    failover_cfg.monitor.raw_output.endpoint_id = None;
+                    failover_cfg.monitor.raw_output.exclusive = false;
+                    if let Ok(running) = self.build_streams(&failover_cfg) {
+                        self.plane.store_config(failover_cfg);
                         self.plane.recovery_count.fetch_add(1, Ordering::Relaxed);
                         let note = format!(
-                            "Selected output unavailable ({first_err}); self-healed to System Default Speaker."
+                            "ALARM: Primary output unavailable ({first_err}); switched to designated Failover output."
                         );
                         eprintln!("[hkm-audio] {note}");
                         return Ok((running, Some(note)));
                     }
                 }
 
-                // Attempt 4 (Transactional Rollback): restore previous known-good patch
+                // Attempt 4 (Transactional Rollback): restore previous known-good patch on output swap
                 if let Some(prev) = rollback_cfg {
                     if let Ok(running) = self.build_streams(prev) {
                         self.plane.store_config(prev.clone());
@@ -530,37 +611,75 @@ impl NativeEngine {
                     }
                 }
 
-                // Attempt 5 (Alternate Render Failover): if the OS default speaker itself is
-                // locked in WASAPI Exclusive mode by another application (0x8889000A), try
-                // any other available WASAPI render endpoint in Shared mode!
-                for dev in io::enumerate_devices()
-                    .into_iter()
-                    .filter(|d| d.direction == "render" && !d.id.starts_with(asio::ASIO_ENDPOINT_PREFIX))
-                {
-                    let mut alt = cfg.clone();
-                    alt.monitor.output_endpoint_id = Some(dev.id.clone());
-                    alt.monitor.raw_output.enabled = false;
-                    alt.monitor.raw_output.endpoint_id = None;
-                    alt.monitor.raw_output.exclusive = false;
-                    if let Ok(running) = self.build_streams(&alt) {
-                        self.plane.store_config(alt);
+                // Attempt 5 (Explicit Opt-In Default Failover ONLY): disabled by default (`HKM-007`)
+                let has_custom_out = cfg.monitor.raw_output.enabled
+                    || cfg
+                        .monitor
+                        .output_endpoint_id
+                        .as_deref()
+                        .map(|s| !s.is_empty() && s != "default")
+                        .unwrap_or(false);
+                if cfg.monitor.allow_default_failover && has_custom_out {
+                    let mut fallback = cfg.clone();
+                    fallback.monitor.output_endpoint_id = None;
+                    fallback.monitor.raw_output.enabled = false;
+                    fallback.monitor.raw_output.endpoint_id = None;
+                    fallback.monitor.raw_output.exclusive = false;
+                    if let Ok(running) = self.build_streams(&fallback) {
+                        self.plane.store_config(fallback);
                         self.plane.recovery_count.fetch_add(1, Ordering::Relaxed);
                         let note = format!(
-                            "Primary output busy ({first_err}); failed over to '{}'.",
-                            dev.label
+                            "Selected output unavailable ({first_err}); failed over to OS Default Speaker (opt-in enabled)."
                         );
                         eprintln!("[hkm-audio] {note}");
                         return Ok((running, Some(note)));
                     }
                 }
 
-                Err(first_err)
+                Err(format!(
+                    "Primary output unavailable ({first_err}). Engine halted safely (silent) — select another output or configure a Failover Target."
+                ))
             }
         }
     }
 
     /// Start the engine with a full config snapshot.
     pub fn start(&self, cfg: EngineConfig) -> Result<EngineStatus, String> {
+        let primary_ep = cfg
+            .monitor
+            .raw_output
+            .endpoint_id
+            .clone()
+            .filter(|_| cfg.monitor.raw_output.enabled)
+            .or_else(|| cfg.monitor.output_endpoint_id.clone())
+            .filter(|s| !s.is_empty() && s != "default");
+        let primary_ch = cfg.monitor.raw_output.channels.unwrap_or(2) as usize;
+        let report = self.validate_config(
+            &cfg,
+            primary_ep,
+            primary_ch,
+            self.plane.target_engine_rate.load(Ordering::Relaxed).max(44_100),
+        );
+        if !report.valid {
+            let errs: Vec<String> = report
+                .diagnostics
+                .iter()
+                .filter(|d| matches!(d.severity, graph::DiagnosticSeverity::Error))
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect();
+            let msg = if errs.is_empty() {
+                "Invalid audio routing/DSP configuration refused by GraphValidator.".into()
+            } else {
+                format!("GraphValidator refused start: {}", errs.join(" | "))
+            };
+            self.plane.running.store(false, Ordering::Release);
+            self.plane.set_status(|s| {
+                s.running = false;
+                s.last_error = Some(msg.clone());
+            });
+            return Err(msg);
+        }
+
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut old) = inner.take() {
             *self
@@ -625,6 +744,33 @@ impl NativeEngine {
     /// and ONLY rebuilds the primary stream when the primary speaker or exclusive
     /// mode itself actually changed!
     pub fn apply_config(&self, cfg: EngineConfig) -> EngineStatus {
+        let primary_ep = cfg
+            .monitor
+            .raw_output
+            .endpoint_id
+            .clone()
+            .filter(|_| cfg.monitor.raw_output.enabled)
+            .or_else(|| cfg.monitor.output_endpoint_id.clone())
+            .filter(|s| !s.is_empty() && s != "default");
+        let primary_ch = cfg.monitor.raw_output.channels.unwrap_or(2) as usize;
+        let report = self.validate_config(
+            &cfg,
+            primary_ep,
+            primary_ch,
+            self.plane.target_engine_rate.load(Ordering::Relaxed).max(44_100),
+        );
+        if !report.valid {
+            let errs: Vec<String> = report
+                .diagnostics
+                .iter()
+                .filter(|d| matches!(d.severity, graph::DiagnosticSeverity::Error))
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect();
+            let msg = format!("Config rejected by GraphValidator: {}", errs.join(" | "));
+            self.plane.set_status(|s| s.last_error = Some(msg));
+            return self.status();
+        }
+
         let capture_sig = Self::capture_signature(&cfg);
         self.plane.store_config(cfg.clone());
 
@@ -743,8 +889,13 @@ impl NativeEngine {
             underruns: self.plane.meters.underruns.load(Ordering::Relaxed),
             overruns: self.plane.meters.overruns.load(Ordering::Relaxed),
             recoveries: self.plane.recovery_count.load(Ordering::Relaxed),
+            fault_latched: self.plane.fault_latched.load(Ordering::Acquire),
             reported_latency_ms: period_ms + dsp_la_ms,
-            callback_stats: self.plane.diagnostics.snapshot(),
+            callback_stats: {
+                let mut cb = self.plane.diagnostics.snapshot();
+                cb.fault_latched = self.plane.fault_latched.load(Ordering::Acquire);
+                cb
+            },
             last_error: live_err,
         }
     }
@@ -853,7 +1004,7 @@ impl NativeEngine {
                 });
             match io::start_capture(
                 binding.clone(),
-                label,
+                label.clone(),
                 endpoint.clone(),
                 *loopback,
                 *process,
@@ -865,8 +1016,8 @@ impl NativeEngine {
                 Err(err) => {
                     // Don't kill the whole console if ONE secondary mic/app failed to open —
                     // record a clear error while keeping all other healthy inputs live!
-                    eprintln!("[hkm-audio] capture '{binding}' failed to open: {err}");
-                    capture_warnings.push(format!("Input '{binding}': {err}"));
+                    eprintln!("[hkm-audio] capture '{label}' ({binding}) failed to open: {err}");
+                    capture_warnings.push(format!("Input '{label}': {err}"));
                 }
             }
         }
@@ -948,6 +1099,30 @@ impl NativeEngine {
             }
         }
 
+        // ---- dedicated PFL / Cue Monitor sink (`HKM-001`) ----
+        let mut cue_sink = None;
+        if let Some(cue_ep) = cfg.monitor.cue_endpoint_id.as_deref() {
+            if !cue_ep.is_empty()
+                && cue_ep != "none"
+                && cue_ep != "default"
+                && Some(cue_ep) != resolved_primary_id.as_deref()
+            {
+                if let Some(dev) = devices
+                    .iter()
+                    .find(|d| d.id == cue_ep && d.direction == "render")
+                {
+                    let label = format!("PFL Cue ({})", dev.label);
+                    match io::start_sink(Some(dev.id.clone()), label, self.plane.clone()) {
+                        Ok(s) => cue_sink = Some(s),
+                        Err(err) => {
+                            eprintln!("[hkm-audio] cue sink '{cue_ep}' unavailable: {err}");
+                            capture_warnings.push(format!("PFL Cue output unavailable: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+
         // ---- analysis rings + graph + primary render ----
         let (pre_prod, pre_cons) = rtrb::RingBuffer::new(control::ANALYSIS_FRAMES * 4);
         let (post_prod, post_cons) = rtrb::RingBuffer::new(control::ANALYSIS_FRAMES * 4);
@@ -963,6 +1138,7 @@ impl NativeEngine {
         let sink_workers: Vec<io::SinkWorker> =
             sinks.iter_mut().map(|s| s.take_worker()).collect();
         let stream_worker = stream_sink.as_mut().map(|s| s.take_worker());
+        let cue_worker = cue_sink.as_mut().map(|s| s.take_worker());
 
         let primary = io::start_primary(
             primary_endpoint.clone(),
@@ -974,6 +1150,7 @@ impl NativeEngine {
             feed_workers,
             sink_workers,
             stream_worker,
+            cue_worker,
             config_generation,
         )
         .inspect_err(|_| {
@@ -985,6 +1162,9 @@ impl NativeEngine {
             }
             if let Some(ss) = stream_sink.as_mut() {
                 ss.stop();
+            }
+            if let Some(cs) = cue_sink.as_mut() {
+                cs.stop();
             }
         })?;
 
@@ -1083,6 +1263,7 @@ impl NativeEngine {
             feeds,
             sinks,
             stream_sink,
+            cue_sink,
             analyzer,
             watchdog_stop,
             watchdog_join,
@@ -1153,10 +1334,27 @@ impl NativeEngine {
             stream_rms_db: f(&m.stream_rms_db),
             stream_peak_db: f(&m.stream_peak_db),
             stream_gr_db: f(&m.stream_gr_db),
+            cue_rms_db: f(&m.cue_rms_db),
+            cue_peak_db: f(&m.cue_peak_db),
+            cue_active: m.cue_active.load(Ordering::Relaxed),
+            bus_rms_db: (0..control::MAX_BUSES)
+                .map(|i| f(&m.buses.rms_db[i]))
+                .collect(),
+            bus_peak_db: (0..control::MAX_BUSES)
+                .map(|i| f(&m.buses.peak_db[i]))
+                .collect(),
+            bus_comp_gr_db: (0..control::MAX_BUSES)
+                .map(|i| f(&m.buses.comp_gr_db[i]))
+                .collect(),
+            fault_latched: self.plane.fault_latched.load(Ordering::Acquire),
             rail_telemetry: rails,
             underruns: m.underruns.load(Ordering::Relaxed),
             overruns: m.overruns.load(Ordering::Relaxed),
-            callback_stats: self.plane.diagnostics.snapshot(),
+            callback_stats: {
+                let mut cb = self.plane.diagnostics.snapshot();
+                cb.fault_latched = self.plane.fault_latched.load(Ordering::Acquire);
+                cb
+            },
         }
     }
 
@@ -1192,7 +1390,9 @@ impl NativeEngine {
         s.underruns = self.plane.meters.underruns.load(Ordering::Relaxed);
         s.overruns = self.plane.meters.overruns.load(Ordering::Relaxed);
         s.recoveries = self.plane.recovery_count.load(Ordering::Relaxed);
+        s.fault_latched = self.plane.fault_latched.load(Ordering::Acquire);
         s.callback_stats = self.plane.diagnostics.snapshot();
+        s.callback_stats.fault_latched = s.fault_latched;
         s
     }
 

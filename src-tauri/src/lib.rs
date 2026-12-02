@@ -91,7 +91,8 @@ async fn desktop_api_request(
     let base = server
         .base_url()
         .ok_or_else(|| "Console server is not running.".to_string())?;
-    http_api::dispatch(&state.http, &base, method, path, body).await
+    let secret = server.desktop_secret();
+    http_api::dispatch(&state.http, &base, method, path, body, secret.as_deref()).await
 }
 
 #[tauri::command]

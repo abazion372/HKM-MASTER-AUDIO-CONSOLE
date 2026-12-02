@@ -6,6 +6,8 @@
  * originate from the browser, so direct localhost URLs are safe here.
  */
 
+import { audioStore } from './hkm-store';
+
 const WS_SERVICE_ORIGIN = process.env.HKM_WS_SERVICE ?? 'http://127.0.0.1:3030';
 
 export interface RemoteClientPublicInfo {
@@ -24,9 +26,19 @@ async function relay(
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2500);
+    const headers: Record<string, string> = {};
+    if (init?.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const secret = process.env.HKM_DESKTOP_SECRET;
+    if (secret) {
+      headers['x-hkm-desktop-secret'] = secret;
+    } else {
+      headers['x-hkm-session-token'] = audioStore.ensureStore().remoteAccess.sessionToken;
+    }
     const res = await fetch(`${WS_SERVICE_ORIGIN}/internal/${action}`, {
       method: init?.method ?? 'POST',
-      headers: init?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      headers,
       body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
       signal: controller.signal,
       cache: 'no-store',

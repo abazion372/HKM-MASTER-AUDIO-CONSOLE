@@ -37,6 +37,7 @@ struct ServerSpawnConfig {
     work_dir: PathBuf,
     log_path: PathBuf,
     port: u16,
+    desktop_secret: String,
 }
 
 #[derive(Default)]
@@ -45,9 +46,55 @@ pub struct ManagedServer {
     config: Arc<Mutex<Option<ServerSpawnConfig>>>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     base_url: Mutex<Option<String>>,
+    desktop_secret: Mutex<Option<String>>,
+}
+
+fn generate_desktop_secret_hex() -> String {
+    let mut buf = [0u8; 32];
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+        }
+        // SAFETY: `buf` is a 32-byte writable stack slice; RtlGenRandom (`SystemFunction036`) fills it synchronously.
+        let ok = unsafe { SystemFunction036(buf.as_mut_ptr(), buf.len() as u32) } != 0;
+        if ok {
+            return buf.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = String::with_capacity(64);
+    for round in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(round);
+        h.write_u32(std::process::id());
+        let val = h.finish();
+        out.push_str(&format!("{val:016x}"));
+    }
+    out
 }
 
 impl ManagedServer {
+    pub fn ensure_desktop_secret(&self) -> String {
+        if let Ok(mut guard) = self.desktop_secret.lock() {
+            if let Some(s) = guard.as_ref() {
+                return s.clone();
+            }
+            let s = std::env::var("HKM_DESKTOP_SECRET")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(generate_desktop_secret_hex);
+            *guard = Some(s.clone());
+            return s;
+        }
+        generate_desktop_secret_hex()
+    }
+
+    pub fn desktop_secret(&self) -> Option<String> {
+        self.desktop_secret.lock().ok().and_then(|g| g.clone())
+    }
+
     pub fn set_base_url(&self, url: String) {
         if let Ok(mut guard) = self.base_url.lock() {
             *guard = Some(url);
@@ -119,6 +166,7 @@ pub async fn ensure_server(app: &AppHandle) -> Result<String, String> {
 
     let port = pick_free_port(DEFAULT_PORT);
     let url = format!("http://127.0.0.1:{}", port);
+    let desktop_secret = state.ensure_desktop_secret();
     let log_path = std::env::temp_dir().join("hkm-audio-system-server-boot.log");
 
     let mut last_errors: Vec<String> = Vec::new();
@@ -130,6 +178,7 @@ pub async fn ensure_server(app: &AppHandle) -> Result<String, String> {
             work_dir: work_dir.clone(),
             log_path: log_path.clone(),
             port,
+            desktop_secret: desktop_secret.clone(),
         };
 
         let mut child = match spawn_server_child(&cfg) {
@@ -194,6 +243,7 @@ fn spawn_server_child(cfg: &ServerSpawnConfig) -> Result<Child, String> {
         .env("NODE_ENV", "production")
         .env("PORT", cfg.port.to_string())
         .env("HOSTNAME", "127.0.0.1")
+        .env("HKM_DESKTOP_SECRET", &cfg.desktop_secret)
         .env("NEXT_TELEMETRY_DISABLED", "1")
         // Lower memory ceiling for low-RAM PCs (2GB-4GB RAM systems)
         .env("BUN_JSC_forceRAMSize", "536870912")

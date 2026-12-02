@@ -1,13 +1,14 @@
 # HKM Audio System
 
-**Church Audio Intelligence & DSP Platform**
+**Pure-Native Windows Audio Console, Loudspeaker Processor & Broadcast Engine**
 
-A native Windows audio console for church teams, with a Rust/WASAPI signal engine, process-aware desktop capture, per-zone DSP, feedback analysis, and remote companion control. The Next.js web build supplies the control surface; real-time audio processing and Windows connector discovery require the **Windows desktop app** via Tauri 2.
+A pure-Rust native Windows pro-audio console (`src-native/`, GPU-accelerated `egui` UI) built directly over HKM's deterministic real-time DSP engine (`src-tauri/src/engine/`): `IAudioClient3` low-latency WASAPI WaveRT (~3 ms), exclusive WASAPI & Steinberg ASIO support, Windows per-process/app loopback capture, 64 input strips, 4 stereo Mix Buses (Subgroups & Aux) + 4 VCAs + 4 Mute Groups, dedicated pre-fader **Cue/PFL** bus, 24-filter Acoustic Feedback Suppressor (AFS), N×M Matrix mixer, 6–48 dB/oct crossovers & linear-phase FIR per output rail, mandatory hardware `ProtectionProfile` enforcement, lossless 24-bit/16-bit WAV & FLAC recording, and a zero-latency lock-free Shared-Memory OBS Studio source plugin (`src-obs-plugin/`).
+
+*(Note: The older Tauri + Next.js + Bun WebSocket mobile-companion console under `src/`, `src-tauri/`, and `mini-services/` remains in the repository as a **legacy stack** sharing the exact same Rust DSP engine. See [SECURITY.md](SECURITY.md).)*
 
 [![CI](https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/actions/workflows/ci.yml/badge.svg)](https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-informational.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2B-0078D6?logo=windows)](https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE)
-[![Next.js 16](https://img.shields.io/badge/Next.js-16-black?logo=next.js)](https://nextjs.org)
 
 ---
 
@@ -33,52 +34,44 @@ A native Windows audio console for church teams, with a Rust/WASAPI signal engin
 
 ## Overview
 
-HKM Audio System gives front-of-house (FOH) operators a console for capture, mixing, main-bus DSP, output EQ and crossover, amplifier controls, endpoint routing, feedback analysis, MIDI control, and phone-based companion operation. On Windows, the native Rust engine owns audio capture, DSP, and WASAPI rendering. A browser build can display the control surface, but it does not run the native real-time audio engine.
+HKM Audio System (`hkm-console-v2`) is a zero-WebView2, zero-Node, single-executable Windows audio console (`src-native/`) running **100% natively in Rust** with:
 
-The application is a standard Next.js web app during development, and the exact same build is wrapped by a Tauri 2 shell that ships as a Windows NSIS installer with a bundled self-contained server runtime.
+- **Signal precision (`L-6`):** 64-bit (`f64`) internal Cytomic TPT-SVF filters, dynamics, accumulators, and resampling math with 32-bit (`f32`) inter-stage audio buffers (`0.00 ms` algorithmic DSP latency out of the box, or optional `5.0 ms` mastering lookahead limiting).
+- **Mixing & Routing Architecture:** Up to `64` input strips (preamp, HPF, 3-band EQ, 12-pedal FX inserts, controllable VCA strip compressor, pan, fader), `4` VCA groups, `4` Mute Groups, `4` Stereo Mix Buses (switchable Subgroup -> Main L/R or independent Aux -> Output Rail), a true dedicated pre-fader **Cue/PFL** bus (never mutes Main PA unless explicit **SIP ARM** is engaged), N×M Crosspoint Matrix + Mix-Minus (N-1), and an independent True-Peak-limited Broadcast/OBS Stream Bus.
+- **Speaker Protection:** Non-defeatable DAC safety ceiling (`0.992` / `-0.07 dBFS`), per-zone `ProtectionProfile` (mandatory minimum HPF and ceiling clamping), protection-safe snapshot recall, `3.0 ms` hard-ramp Emergency Mute, production `GraphValidator` checks, and a fault-latched panic-unwind fence requiring explicit operator Re-Arm.
 
 ## Features
 
 | Area | Capabilities |
 |---|---|
-| **Mixer & DSP** | Input strips, main-bus processing, output-rail EQ, crossover, level, delay, polarity, mute, and limiter controls |
-| **Audio capture** | Native WASAPI endpoint and process-loopback capture, with per-process inclusion or exclusion |
-| **Feedback analysis** | Live feedback detection and risk analysis on captured audio |
-| **Output routing** | Patchbay over operating-system playback endpoints; Windows jack targets appear only when current endpoint and connector metadata are reported |
-| **MIDI** | MIDI mapping editor for outboard gear and DSP control |
-| **Hardware recognition** | Audio endpoint recognition/detection helpers for recognized interfaces |
-| **Presets & venues** | Preset library with venue-scoped configuration |
-| **Automations** | Automation engine for scripted console actions |
-| **Remote companion** | FOH desktop ↔ mobile companion pairing over WebSocket with token-based security and kick control |
-| **AI assistance** | AI-powered help and analysis endpoints |
-| **Operations** | Audit log, health monitoring, version tracking, keyboard shortcuts |
+| **Pure-Native Console (`src-native/`)** | Adaptive multi-display/multi-DPI `egui` GPU console (`~12 MB` binary, scrollable `Control Room`, `Overview`, `Meters`, `Inputs`, `DSP`, `Output EQ`, `Crossover`, `Outputs`, `Routing`, `Shows`) |
+| **Low-Latency Audio I/O** | `IAudioClient3` (~3 ms WaveRT) shared low-latency mode, Raw stream option, 5-stage `0x888900xx` capture recovery ladder, adaptive `4–8 ms` sync ring, WASAPI Exclusive, Steinberg ASIO, Windows process loopback |
+| **Mixing, Buses & Cue** | 64 strips, 4 stereo Mix Buses (Subgroups/Aux), 4 VCAs, 4 Mute Groups, dedicated non-destructive PFL/Cue monitor bus & endpoint (`HKM-001`), opt-in guarded SIP |
+| **Loudspeaker & Room DSP** | 8-band Master PEQ, 31-band GEQ, 24-notch Acoustic Feedback Suppressor (AFS), optional Clarity Kitchen (OFF by default for pure flat response), per-rail 20-band EQ, 6–48 dB/oct LR/BW/Bessel crossovers, All-Pass, linear-phase FIR, `ProtectionProfile` |
+| **Broadcast & Recording** | Dedicated OBS Stream Bus + lock-free Named Shared Memory bridge (`Local\HKM_Broadcast_Audio_v1`) + native 64-bit `hkm_audio_source.dll` OBS Studio plugin (`src-obs-plugin/`), lossless 24/16-bit FLAC & WAV recorder (`recorder.rs`), OBS WebSocket v5 remote (DPAPI-encrypted password) |
+| **Output Failover & Safety** | Explicit Failover Target or fail-silent + alarm (`HKM-007`), `GraphValidator` startup & apply gating (`HKM-006`), discrete 5.1/7.1 jack collision guard (`M-2`), fault-latched unwind recovery (`N-1`) |
+| **Legacy Companion Stack** | Next.js 16 + Tauri 2 + Bun WebSocket relay (`src/`, `src-tauri/`, `mini-services/audio-ws/`) hardened with per-launch `HKM_DESKTOP_SECRET` |
 
 ## Architecture
 
 ```
-                +-----------------------------------------------+
-                |              HKM Audio System                  |
-                |                                               |
-  Browser  ---> |  Next.js 16 App Router (development port 3900) |
-  / Tauri       |   ├─ src/hkm/  (console UI, audio, midi,      |
-  WebView       |   │             plugins, store)                |
-                |   ├─ /api/*    (14 REST namespaces)            |
-                |   └─ Prisma + SQLite (scaffold auth models)    |
-                |                                               |
-                |   JSON store: db/hkm-state.json               |
-                |   (single source of truth, shared)            |
-                |        ^            ^                         |
-                |        |            |                         |
-                |  Next.js API   Bun WebSocket mini-service     |
-                |                 (port 3030)                   |
-                |                 /ws?role=desktop              |
-                |                 /ws?role=mobile&token=...     |
-                +-----------------------------------------------+
++-------------------------------------------------------------------------+
+|                 HKM Audio System v2.1 (Active: src-native/)             |
+|                                                                         |
+|  WASAPI / IAudioClient3 / ASIO / Process Loopback                       |
+|   └─> Wait-free rtrb rings (adaptive 4–8 ms target, glitch-guarded)     |
+|        └─> MMCSS Pro Audio Render Thread (EngineGraph, fault-latched)   |
+|             ├─ 64 Strips -> Main L/R + 4 Mix Buses + N×M Matrix + Cue   |
+|             ├─ MasterChain (DC block, AFS, Comp, 31-GEQ, Protection)    |
+|             ├─ 32 OutputRails (EQ, LR/BW/BS xover, FIR, TruePeakLim)    |
+|             ├─ OBS Shared Memory Bridge (Local\HKM_Broadcast_Audio_v1)  |
+|             └─ Lossless FLAC / WAV Writer Thread (recorder.rs)          |
++-------------------------------------------------------------------------+
 
-  Windows desktop: Tauri 2 shell (NSIS installer)
-   ├─ WebView2 renders the Next.js control surface
-   ├─ Rust WASAPI engine owns capture, DSP and rendering
-   └─ Bundled server runtime runs the Next.js standalone UI/API locally
+Active Cargo Builds:
+- `src-native/Cargo.toml`      -> `hkm-audio-system.exe` (pure native UI + engine)
+- `src-obs-plugin/Cargo.toml`  -> `hkm_audio_source.dll` (native OBS Studio C-ABI plugin)
+- `src-tauri/Cargo.toml`       -> legacy Tauri shell + shared `engine/` source module
 ```
 
 Output endpoints are enumerated from Windows at runtime. Jack targets require

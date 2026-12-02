@@ -89,6 +89,9 @@ mod win_imp {
             let high = ((size as u64) >> 32) as u32;
             let low = (size as u64 & 0xFFFF_FFFF) as u32;
             let wide = to_wide(name);
+            // SAFETY: `wide` is NUL-terminated UTF-16 matching `size_of::<ObsShmLayout>()` bytes.
+            // `MapViewOfFile` result is checked non-null before casting to `*mut ObsShmLayout`, and
+            // cross-process fields use atomic ordering.
             unsafe {
                 let handle = CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
@@ -108,8 +111,9 @@ mod win_imp {
                 let sr = sample_rate.clamp(8_000, 384_000);
                 let sid = epoch_ms().max(1);
                 let l = &*layout;
-                let fresh_init =
-                    l.magic != OBS_SHM_MAGIC || l.version != OBS_SHM_VERSION || l.capacity_frames != OBS_SHM_CAP_FRAMES as u32;
+                let fresh_init = l.magic != OBS_SHM_MAGIC
+                    || l.version != OBS_SHM_VERSION
+                    || l.capacity_frames != OBS_SHM_CAP_FRAMES as u32;
                 if fresh_init {
                     std::ptr::write_bytes(view.Value as *mut u8, 0, size);
                     (*layout).magic = OBS_SHM_MAGIC;
@@ -133,6 +137,7 @@ mod win_imp {
 
         pub fn set_sample_rate(&self, sample_rate: u32) {
             let sr = sample_rate.clamp(8_000, 384_000);
+            // SAFETY: `self.layout` remains mapped & aligned until `Drop`.
             unsafe {
                 (*self.layout).sample_rate.store(sr, Ordering::Release);
             }
@@ -144,6 +149,8 @@ mod win_imp {
             if block.is_empty() {
                 return;
             }
+            // SAFETY: Single owning producer holds `&mut *self.layout` to a live mapped `ObsShmLayout`;
+            // `(w & mask) * 2 + 1 < OBS_SHM_CAP_FRAMES * 2` holds because `OBS_SHM_CAP_FRAMES` is 16384 (2^14).
             unsafe {
                 let l = &mut *self.layout;
                 let mut w = l.write_frame.load(Ordering::Relaxed);
@@ -161,12 +168,14 @@ mod win_imp {
         }
 
         pub fn snapshot_status(&self) -> ObsBridgeStatus {
+            // SAFETY: `self.layout` is mapped and valid while `self` is alive.
             unsafe { status_from_layout(&*self.layout) }
         }
     }
 
     impl Drop for ObsShmProducer {
         fn drop(&mut self) {
+            // SAFETY: Unmaps view before closing mapping handle; zeroes raw pointers after free.
             unsafe {
                 if !self.layout.is_null() {
                     (*self.layout).active.store(0, Ordering::Release);
@@ -190,6 +199,8 @@ mod win_imp {
     pub fn query_bridge_status_named(name: &str) -> ObsBridgeStatus {
         let size = std::mem::size_of::<ObsShmLayout>();
         let wide = to_wide(name);
+        // SAFETY: Opens read-only view of mapped `ObsShmLayout`, validates magic/version/capacity,
+        // extracts atomic counters, and unmaps/closes handles before returning.
         unsafe {
             let Ok(handle) = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(wide.as_ptr())) else {
                 return ObsBridgeStatus::default();
@@ -200,7 +211,10 @@ mod win_imp {
                 return ObsBridgeStatus::default();
             }
             let l = &*(view.Value as *const ObsShmLayout);
-            let status = if l.magic == OBS_SHM_MAGIC && l.version == OBS_SHM_VERSION {
+            let status = if l.magic == OBS_SHM_MAGIC
+                && l.version == OBS_SHM_VERSION
+                && l.capacity_frames as usize == OBS_SHM_CAP_FRAMES
+            {
                 status_from_layout(l)
             } else {
                 ObsBridgeStatus::default()
@@ -237,12 +251,15 @@ mod win_imp {
         read_frame: u64,
     }
 
+    // SAFETY: `ObsShmReader` only accesses `self.layout` on its owning consumer thread; atomic fields
+    // synchronize cross-process memory ordering.
     unsafe impl Send for ObsShmReader {}
 
     impl ObsShmReader {
         pub fn open_named(name: &str) -> Option<Self> {
             let size = std::mem::size_of::<ObsShmLayout>();
             let wide = to_wide(name);
+            // SAFETY: Maps `size_of::<ObsShmLayout>()` bytes, checks non-null pointer and validates magic/version/capacity.
             unsafe {
                 let (handle, access, writable) =
                     match OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr())) {
@@ -259,7 +276,10 @@ mod win_imp {
                     return None;
                 }
                 let l = &*(view.Value as *const ObsShmLayout);
-                if l.magic != OBS_SHM_MAGIC || l.version != OBS_SHM_VERSION {
+                if l.magic != OBS_SHM_MAGIC
+                    || l.version != OBS_SHM_VERSION
+                    || l.capacity_frames as usize != OBS_SHM_CAP_FRAMES
+                {
                     let _ = UnmapViewOfFile(view);
                     let _ = CloseHandle(handle);
                     return None;
@@ -283,6 +303,7 @@ mod win_imp {
 
         pub fn poll_frames(&mut self, out: &mut Vec<f32>) -> (usize, u32) {
             out.clear();
+            // SAFETY: `self.layout` is mapped until `Drop`; `(slot & mask) * 2 + 1` stays within `pcm`.
             unsafe {
                 let l = &*self.layout;
                 if self.writable {

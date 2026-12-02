@@ -681,10 +681,23 @@ impl HkmNativeConsoleApp {
 
         ui.add_space(5.0);
 
-        // Card 3: CONTROL ROOM MONITOR & TRIM (72 px)
-        console_panel(ui, inner_w, 72.0, Some(ACCENT_TEAL), |ui| {
+        // Card 3: CONTROL ROOM MONITOR, TRIM & PFL CUE (`HKM-001`)
+        console_panel(ui, inner_w, 134.0, Some(ACCENT_TEAL), |ui| {
             let cw = ui.available_width();
-            ui.label(RichText::new("MONITOR & INPUT TRIM").monospace().size(8.5).strong().color(ACCENT_TEAL));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("MONITOR & PFL CUE").monospace().size(8.5).strong().color(ACCENT_TEAL));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let sip_lbl = if self.state.sip_mode_armed { "SIP!" } else { "PFL" };
+                    let sip_col = if self.state.sip_mode_armed { ACCENT_CRIMSON } else { ACCENT_AMBER };
+                    if console_tactile_button(ui, sip_lbl, self.state.sip_mode_armed, sip_col, locked)
+                        .on_hover_text("Toggle between safe non-destructive PFL Cue (amber) and Solo-In-Place PA mode (crimson)")
+                        .clicked()
+                    {
+                        self.state.sip_mode_armed = !self.state.sip_mode_armed;
+                        self.config_dirty = true;
+                    }
+                });
+            });
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("MON").monospace().size(8.5).color(TEXT_MUTED));
@@ -705,6 +718,39 @@ impl HkmNativeConsoleApp {
                     ui.label(RichText::new(format!("{:+.0}dB", self.state.input_trim_db)).monospace().size(8.5).color(TEXT_PRIMARY));
                 });
             });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("CUE").monospace().size(8.5).color(if self.meters.cue_active { ACCENT_AMBER } else { TEXT_MUTED }));
+                if console_horizontal_fader(ui, &mut self.state.cue_gain_db, -48.0, 12.0, 0.0, cw - 78.0, ACCENT_AMBER, locked) {
+                    self.config_dirty = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:+.0}dB", self.state.cue_gain_db)).monospace().size(8.5).color(ACCENT_AMBER));
+                });
+            });
+            ui.add_space(3.0);
+            let cur_cue_lbl = self
+                .state
+                .cue_endpoint_id
+                .as_deref()
+                .and_then(|id| self.devices.iter().find(|d| d.id == id).map(|d| d.label.as_str()))
+                .unwrap_or("Cue Bus (Meter Only)");
+            egui::ComboBox::from_id_salt("hkm_cue_ep_cb")
+                .selected_text(RichText::new(cur_cue_lbl).monospace().size(8.0))
+                .width(cw)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(self.state.cue_endpoint_id.is_none(), "Cue Bus (Meter Only)").clicked() {
+                        self.state.cue_endpoint_id = None;
+                        self.config_dirty = true;
+                    }
+                    for d in self.devices.iter().filter(|d| d.direction == "render" && d.id != self.state.output_endpoint_id) {
+                        let sel_d = self.state.cue_endpoint_id.as_deref() == Some(d.id.as_str());
+                        if ui.selectable_label(sel_d, &d.label).clicked() {
+                            self.state.cue_endpoint_id = Some(d.id.clone());
+                            self.config_dirty = true;
+                        }
+                    }
+                });
         });
 
         ui.add_space(5.0);
@@ -1179,13 +1225,28 @@ impl eframe::App for HkmNativeConsoleApp {
                             self.tab = ConsoleTab::Routing;
                             self.sel.routing_subtab = 4;
                         }
-                        if self.state.channels.iter().any(|c| c.solo)
-                            && console_tactile_button(ui, "PFL CLR", true, ACCENT_AMBER, self.sel.locked).clicked()
+                        let any_pfl = self.state.channels.iter().any(|c| c.solo)
+                            || self.state.mix_buses.iter().any(|b| b.solo);
+                        if any_pfl
+                            && console_tactile_button(
+                                ui,
+                                if self.state.sip_mode_armed { "SIP CLR!" } else { "PFL CLR" },
+                                true,
+                                if self.state.sip_mode_armed { ACCENT_CRIMSON } else { ACCENT_AMBER },
+                                self.sel.locked,
+                            )
+                            .clicked()
                         {
                             for c in &mut self.state.channels {
                                 c.solo = false;
                             }
+                            for b in &mut self.state.mix_buses {
+                                b.solo = false;
+                            }
                             self.config_dirty = true;
+                        }
+                        if self.state.sip_mode_armed {
+                            ui.label(RichText::new("SIP ARMED").monospace().size(8.5).strong().color(ACCENT_CRIMSON));
                         }
 
                         // Recessed OLED Telemetry Strip (or active Toast)
@@ -1382,6 +1443,31 @@ impl eframe::App for HkmNativeConsoleApp {
 
                 let mut changed = false;
                 let mut render_body = |ui: &mut egui::Ui| {
+                    if self.engine.is_fault_latched() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(230, 57, 70, 52))
+                            .stroke(Stroke::new(1.5_f32, ACCENT_CRIMSON))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("● AUDIO FAULT LATCHED: Output muted safely after DSP unwind recovery")
+                                            .monospace()
+                                            .size(9.5)
+                                            .strong()
+                                            .color(ACCENT_CRIMSON),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if console_tactile_button(ui, "RE-ARM ENGINE", true, ACCENT_EMERALD, false).clicked() {
+                                            self.engine.rearm_fault();
+                                            self.last_error = None;
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(5.0);
+                    }
                     if let Some(err) = self.last_error.clone() {
                         egui::Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(230, 57, 70, 28))

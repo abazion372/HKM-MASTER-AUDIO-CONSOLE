@@ -28,11 +28,14 @@ pub struct ChannelStrip {
     eq_high: SmoothBiquad,
     pub fx: FxRack,
     comp: Compressor,
+    comp_makeup: Smoother,
     panner: StereoPanner,
     fader: Smoother,
     bypass_fader: Smoother,
     pub meter: Meter,
     comp_gr: f32,
+    pub pfl_active: bool,
+    pub assign_main: bool,
     dyn_pre_eq: bool,
     order_xfade_pos: usize,
     order_xfade_len: usize,
@@ -52,7 +55,7 @@ impl ChannelStrip {
         let mut hpf = SmoothBiquad::new(BiquadKind::Highpass, fs, 20.0, BUTTERWORTH_Q_DB, 0.0, true);
         hpf.snap_bypassed(true);
         let mut comp = Compressor::new(fs);
-        comp.set_auto_makeup(true);
+        comp.set_auto_makeup(false);
         ChannelStrip {
             id,
             preamp: Smoother::new(1.0, GAIN_TAU),
@@ -64,11 +67,14 @@ impl ChannelStrip {
             eq_high: SmoothBiquad::new(BiquadKind::Highshelf, fs, 8000.0, 0.71, 0.0, false),
             fx: FxRack::new(),
             comp,
+            comp_makeup: Smoother::new(1.0, COMP_TAU),
             panner: StereoPanner::new(),
             fader: Smoother::new(0.0, GAIN_TAU),
             bypass_fader: Smoother::new(0.0, GAIN_TAU),
             meter: Meter::with_window(1024),
             comp_gr: 0.0,
+            pfl_active: false,
+            assign_main: true,
             dyn_pre_eq: false,
             order_xfade_pos: 0,
             order_xfade_len: 0,
@@ -107,6 +113,21 @@ impl ChannelStrip {
         bridge_strip: bool,
         dsp_bypassed: bool,
     ) {
+        self.apply_with_groups(ch, any_solo, false, bridge_strip, dsp_bypassed);
+    }
+
+    /// Apply channel parameters with explicit Solo-In-Place / Mute-Group control.
+    /// NOTE: `any_sip_solo` MUST be `false` during normal PFL/Cue mode so engaging PFL
+    /// never suppresses other channels on the Main PA mix (`HKM-001`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_with_groups(
+        &mut self,
+        ch: &InputChannel,
+        any_sip_solo: bool,
+        mute_group_muted: bool,
+        bridge_strip: bool,
+        dsp_bypassed: bool,
+    ) {
         let fs = nominal_fs();
         let nyq = fs * 0.48;
         let gain_db = if ch.gain_db.is_finite() { ch.gain_db } else { 24.0 };
@@ -120,6 +141,8 @@ impl ChannelStrip {
         self.preamp
             .set_target(db_to_gain_f32(preamp_db as f32) * sign);
 
+        self.pfl_active = ch.solo;
+        self.assign_main = ch.assign_main.unwrap_or(true);
         self.dsp_bypassed = dsp_bypassed;
         let hpf_hz = if ch.hpf_hz.is_finite() && ch.hpf_hz > 21.0 {
             ch.hpf_hz.clamp(21.0, nyq as f64)
@@ -144,14 +167,24 @@ impl ChannelStrip {
 
         let thr = ch.comp_threshold_db.unwrap_or(-18.0).clamp(-60.0, 0.0);
         let ratio = ch.comp_ratio.unwrap_or(3.0).clamp(1.0, 20.0);
+        let atk_s = (ch.comp_attack_ms.unwrap_or(12.0) / 1000.0).clamp(0.0005, 0.5);
+        let rel_s = (ch.comp_release_ms.unwrap_or(140.0) / 1000.0).clamp(0.010, 2.0);
+        let makeup_db = ch.comp_makeup_db.unwrap_or(0.0).clamp(-12.0, 18.0);
+        let auto_makeup = ch.comp_auto_makeup.unwrap_or(false);
         // Strip compressor ONLY runs when explicitly enabled so full-range music,
         // desktop audio, and virtual-cable feeds are NEVER silently squashed!
+        // Auto-makeup defaults to FALSE so set threshold & ratio match textbook curves (HKM-011).
         let comp_needed =
             !dsp_bypassed && ch.comp_enabled.unwrap_or(false) && thr < -0.5 && ratio > 1.05;
-        self.comp.set_auto_makeup(true);
+        self.comp.set_auto_makeup(auto_makeup);
         self.comp
-            .set_params(thr as f32, 8.0, ratio as f32, 0.012, 0.14, COMP_TAU);
+            .set_params(thr as f32, 2.0, ratio as f32, atk_s as f32, rel_s as f32, COMP_TAU);
         self.comp.set_enabled(comp_needed);
+        self.comp_makeup.set_target(if comp_needed {
+            db_to_gain_f32(makeup_db as f32)
+        } else {
+            1.0
+        });
         if self.dyn_pre_eq != ch.dyn_pre_eq {
             self.dyn_pre_eq = ch.dyn_pre_eq;
             if self.active && !dsp_bypassed {
@@ -163,9 +196,10 @@ impl ChannelStrip {
         let pan = if ch.pan.is_finite() { ch.pan / 100.0 } else { 0.0 };
         self.panner.set_pan(pan as f32);
 
-        // fader with mute/solo suppression (-47.5 dB kill floor)
+        // fader with mute / mute-group / optional SIP solo suppression (-47.5 dB kill floor)
         let fader_db = if ch.fader_db.is_finite() { ch.fader_db } else { -48.0 };
-        let suppressed = ch.mute || (any_solo && !ch.solo) || fader_db <= -47.5;
+        let suppressed =
+            ch.mute || mute_group_muted || (any_sip_solo && !ch.solo) || fader_db <= -47.5;
         let fader_lin = if suppressed {
             0.0
         } else {
@@ -184,10 +218,22 @@ impl ChannelStrip {
         }
     }
 
+    /// Reset dynamic/filter internal integrators cleanly after an unwind fault (`N-1`).
+    pub fn reset_state(&mut self) {
+        self.hpf.reset_and_snap();
+        self.eq_low.reset_and_snap();
+        self.eq_mid.reset_and_snap();
+        self.eq_high.reset_and_snap();
+        self.comp.reset_state();
+        self.meter.reset();
+        self.comp_gr = 0.0;
+        self.silent_samples = 0;
+    }
+
     /// Process one <=128-frame chunk with per-sample smoothing (zero zipper noise!);
     /// adds directly into the stereo bus accumulator.
     pub fn process_into_bus(&mut self, input: &[(f32, f32)], bus: &mut [(f32, f32)], dt: f32) {
-        self.process_into_bus_with_tap(input, bus, None, dt);
+        self.process_into_bus_with_taps(input, bus, None, None, dt);
     }
 
     /// Process one <=128-frame chunk into `bus` AND optionally capture this strip's
@@ -196,7 +242,20 @@ impl ChannelStrip {
         &mut self,
         input: &[(f32, f32)],
         bus: &mut [(f32, f32)],
+        strip_tap: Option<&mut Vec<(f32, f32)>>,
+        dt: f32,
+    ) {
+        self.process_into_bus_with_taps(input, bus, strip_tap, None, dt);
+    }
+
+    /// Full strip processor supporting `bus` (Main L/R if `assign_main`), `strip_tap`
+    /// (for Matrix & Mix Bus sends), and pre-fader `cue_bus` (for PFL headphone cue!).
+    pub fn process_into_bus_with_taps(
+        &mut self,
+        input: &[(f32, f32)],
+        bus: &mut [(f32, f32)],
         mut strip_tap: Option<&mut Vec<(f32, f32)>>,
+        mut cue_bus: Option<&mut [(f32, f32)]>,
         dt: f32,
     ) {
         if let Some(tap) = strip_tap.as_mut() {
@@ -280,6 +339,14 @@ impl ChannelStrip {
             if self.active {
                 self.meter.feed(&self.dry);
             }
+            if self.pfl_active {
+                if let Some(cue) = cue_bus.as_mut() {
+                    for (dst, &(rl, rr)) in cue.iter_mut().zip(self.dry.iter()) {
+                        dst.0 += rl;
+                        dst.1 += rr;
+                    }
+                }
+            }
             self.comp_gr = 0.0;
             return;
         }
@@ -315,6 +382,15 @@ impl ChannelStrip {
             // Pre-fader meter tap (post-preamp, matching hardware consoles)
             self.meter.feed(&self.scratch);
         }
+        // Pre-fader PFL / Cue tap (post-preamp & polarity, independent of mute/fader!)
+        if self.pfl_active {
+            if let Some(cue) = cue_bus.as_mut() {
+                for (dst, &(pl, pr)) in cue.iter_mut().zip(self.scratch.iter()) {
+                    dst.0 += pl;
+                    dst.1 += pr;
+                }
+            }
+        }
 
         // Skip wet DSP + pan completely if fader is fully muted & settled
         if self.fader.is_settled()
@@ -333,8 +409,19 @@ impl ChannelStrip {
             self.order_prev.clear();
             self.order_prev.extend_from_slice(&self.scratch);
         }
+        let apply_comp_makeup = |scratch: &mut [(f32, f32)], mk: &mut Smoother, fs_f64: f64| {
+            if !mk.is_settled() || (mk.value_f64() - 1.0).abs() > 1e-6 {
+                let a_mk = mk.sample_alpha(fs_f64);
+                for (l, r) in scratch.iter_mut() {
+                    let g = mk.next_sample(a_mk) as f32;
+                    *l *= g;
+                    *r *= g;
+                }
+            }
+        };
         if self.dyn_pre_eq {
             self.comp.process_block(&mut self.scratch);
+            apply_comp_makeup(&mut self.scratch, &mut self.comp_makeup, fs);
             self.eq_low.process_block(&mut self.scratch);
             self.eq_mid.process_block(&mut self.scratch);
             self.eq_high.process_block(&mut self.scratch);
@@ -345,6 +432,7 @@ impl ChannelStrip {
             self.eq_high.process_block(&mut self.scratch);
             self.fx.process(&mut self.scratch, dt);
             self.comp.process_block(&mut self.scratch);
+            apply_comp_makeup(&mut self.scratch, &mut self.comp_makeup, fs);
         }
         if order_fading {
             let len_f = self.order_xfade_len as f32;
@@ -381,9 +469,11 @@ impl ChannelStrip {
                     *slot = (out_l, out_r);
                 }
             }
-            if let Some(dst) = bus.get_mut(i) {
-                dst.0 += out_l;
-                dst.1 += out_r;
+            if self.assign_main {
+                if let Some(dst) = bus.get_mut(i) {
+                    dst.0 += out_l;
+                    dst.1 += out_r;
+                }
             }
         }
     }

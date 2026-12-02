@@ -418,7 +418,7 @@ const server = Bun.serve<WsSocketData>({
         return new Response('Forbidden WebSocket origin', { status: 403 });
       }
 
-      // H-2: Never grant desktop authority from the query string alone.
+      // H-2 / N-3: Never grant desktop authority from query string or HTTP Origin header.
       // Desktop role requires real loopback socket AND secret / sessionToken authentication.
       let verifiedRole: ClientRole = 'mobile';
       if (requestedRole === 'desktop') {
@@ -431,7 +431,7 @@ const server = Bun.serve<WsSocketData>({
         const sessionToken = audioStore.ensureStore().remoteAccess.sessionToken;
         const secretOk = DESKTOP_SECRET
           ? safeEqual(providedSecret, DESKTOP_SECRET)
-          : safeEqual(token, sessionToken) || Boolean(origin && isAllowedOrigin(origin, 'desktop'));
+          : safeEqual(token, sessionToken);
         if (!secretOk) {
           return new Response('Desktop authentication required', { status: 401 });
         }
@@ -458,6 +458,12 @@ const server = Bun.serve<WsSocketData>({
         const hdr = req.headers.get('x-hkm-desktop-secret') || '';
         if (!safeEqual(hdr, DESKTOP_SECRET)) {
           return Response.json({ ok: false, error: 'Invalid internal secret.' }, { status: 401 });
+        }
+      } else {
+        const hdrTok = req.headers.get('x-hkm-session-token') || '';
+        const sessionToken = audioStore.ensureStore().remoteAccess.sessionToken;
+        if (!safeEqual(hdrTok, sessionToken)) {
+          return Response.json({ ok: false, error: 'Internal authentication required.' }, { status: 401 });
         }
       }
 
