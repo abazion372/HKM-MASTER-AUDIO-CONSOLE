@@ -340,7 +340,7 @@ mod win64_asio {
                         break;
                     }
                 }
-                if fi < super::control::MAX_FEEDS {
+                if fi < super::super::control::MAX_FEEDS {
                     st.plane.meters.feed_latency_ms[fi].store(
                         f32::to_bits(cons.slots() as f32 * 1000.0 / st.sample_rate.max(1) as f32),
                         Ordering::Relaxed,
@@ -381,7 +381,7 @@ mod win64_asio {
                     filled_mask[si] = true;
                     // Per-strip input latency telemetry: live ring occupancy +
                     // device-side open-time estimate (feeds lag ASIO-direct inputs).
-                    if fi < super::control::MAX_FEEDS {
+                    if fi < super::super::control::MAX_FEEDS {
                         let ring_ms = f32::from_bits(
                             st.plane.meters.feed_latency_ms[fi].load(Ordering::Relaxed),
                         );

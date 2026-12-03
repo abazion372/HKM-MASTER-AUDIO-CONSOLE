@@ -348,7 +348,7 @@ impl ClarityModel {
                 glue_pct: 0.0,
                 space_pct: 0.0,
                 small_speaker_guard: false,
-                auto_loudness_match: true,
+                auto_loudness_match: false,
             },
             "pc-speaker-pro" => ClarityModel {
                 enabled: true,
@@ -3058,7 +3058,7 @@ mod audit_defaults_tests {
 
         // Engine defaults must agree (both sides ship protection ON).
         let ec = st.to_engine_config();
-        let engine_default = engine::params::EngineConfig::default();
+        let engine_default = crate::engine::params::EngineConfig::default();
         assert_eq!(ec.dsp.limiter.enabled, engine_default.dsp.limiter.enabled);
         assert!((ec.dsp.limiter.ceiling_db - engine_default.dsp.limiter.ceiling_db).abs() < 1e-9);
 
@@ -3085,8 +3085,10 @@ mod audit_defaults_tests {
     /// removal (it previously existed only in the Next.js UI).
     #[test]
     fn input_delay_ms_maps_into_engine_config_clamped() {
-        let mut st = ConsoleState::default();
-        st.channels = vec![ChannelModel::from_hardware(0, "cap-1".into(), "Mic 1".into(), true)];
+        let mut st = ConsoleState {
+            channels: vec![ChannelModel::from_hardware(0, "cap-1".into(), "Mic 1".into(), true)],
+            ..Default::default()
+        };
         st.channels[0].input_delay_ms = 12.5;
         let ec = st.to_engine_config();
         assert!((ec.channels[0].input_delay_ms - 12.5).abs() < 1e-9);

@@ -602,9 +602,9 @@ fn apply_fade_in(buf: &mut [(f32, f32)], valid_frames: usize) {
 /// Underrun adaptation: the cushion grows +4 ms per underrun (capped at 16 ms)
 /// and the clean-pull streak resets (it grew only, never shrank, before v2.2.0).
 #[inline]
-pub fn cushion_after_underrun(extra_cushion_ms: &mut u32, clean_ms: &mut u32) {
+pub fn cushion_after_underrun(extra_cushion_ms: &mut u32, clean_us: &mut u32) {
     *extra_cushion_ms = (*extra_cushion_ms + 4).min(16);
-    *clean_ms = 0;
+    *clean_us = 0;
 }
 
 /// Clean-pull adaptation: after 10 s of continuous clean pulls the cushion
@@ -613,14 +613,15 @@ pub fn cushion_after_underrun(extra_cushion_ms: &mut u32, clean_ms: &mut u32) {
 #[inline]
 pub fn cushion_after_clean_pull(
     extra_cushion_ms: &mut u32,
-    clean_ms: &mut u32,
+    clean_us: &mut u32,
     frames: usize,
     rate: u32,
 ) {
-    *clean_ms += frames.saturating_mul(1000) / (rate as usize).max(1);
-    if *clean_ms >= 10_000 && *extra_cushion_ms > 0 {
+    let delta_us = ((frames as u64).saturating_mul(1_000_000) / (rate as u64).max(1)) as u32;
+    *clean_us = clean_us.saturating_add(delta_us);
+    if *clean_us >= 10_000_000 && *extra_cushion_ms > 0 {
         *extra_cushion_ms = extra_cushion_ms.saturating_sub(4);
-        *clean_ms = 0;
+        *clean_us = 0;
     }
 }
 
@@ -1897,12 +1898,12 @@ struct FeedRingState {
     needs_fade_in: bool,
     /// Adaptive Glitch Guard: 0 ms out-of-box; automatically nudges up (+4 ms step, max 16 ms)
     /// only if a given PC experiences a real underrun under heavy load.
-    extra_cushion_ms: usize,
-    /// Milliseconds of continuous clean (full) pulls since the last underrun.
-    /// After 10 s clean, the glitch-guard cushion decays back down (-4 ms step)
-    /// so a single transient OS stall never permanently raises input latency
-    /// (the old ratchet only ever grew — inputs drifted apart over a session).
-    clean_ms: usize,
+    extra_cushion_ms: u32,
+    /// Microseconds of continuous clean (full) pulls since the last underrun.
+    /// After 10 s clean (`10_000_000` us), the glitch-guard cushion decays back
+    /// down (-4 ms step) so a single transient OS stall never permanently raises
+    /// input latency (the old ratchet only ever grew — inputs drifted apart).
+    clean_us: u32,
 }
 
 #[cfg(windows)]
@@ -2343,7 +2344,7 @@ pub fn start_primary(
                                 }
 
                                 if !st.prebuffered {
-                                    let eff_min = ((rate as usize * (base_min_ms + st.extra_cushion_ms)) / 1000)
+                                    let eff_min = ((rate as usize * (base_min_ms + st.extra_cushion_ms as usize)) / 1000)
                                         .max(frames);
                                     if avail >= eff_min {
                                         st.prebuffered = true;
@@ -2382,14 +2383,14 @@ pub fn start_primary(
                                     fbuf.resize(frames, (0.0, 0.0));
                                     st.prebuffered = false;
                                     st.needs_fade_in = true;
-                                    cushion_after_underrun(&mut st.extra_cushion_ms, &mut st.clean_ms);
+                                    cushion_after_underrun(&mut st.extra_cushion_ms, &mut st.clean_us);
                                     plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
                                 } else {
                                     // Adaptive cushion decay: 10 s of continuous clean pulls
                                     // shrinks the glitch-guard cushion back toward 0 ms.
                                     cushion_after_clean_pull(
                                         &mut st.extra_cushion_ms,
-                                        &mut st.clean_ms,
+                                        &mut st.clean_us,
                                         frames,
                                         rate,
                                     );

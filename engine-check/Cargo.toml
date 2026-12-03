@@ -10,10 +10,18 @@ arc-swap = "1"
 rtrb = "0.4"
 rubato = "0.16"
 rustfft = "6"
+flac-codec = "1.3"
 
 
 [target.'cfg(windows)'.dependencies]
+winreg = "0.52"
 wasapi = "0.28"
-windows = { version = "0.58", features = ["Win32_System_Threading"] }
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+] }
 
 [workspace]

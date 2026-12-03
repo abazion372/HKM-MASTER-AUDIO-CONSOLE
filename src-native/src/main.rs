@@ -549,9 +549,9 @@ impl HkmNativeConsoleApp {
                 // Honest DSP latency: engine-reported (period + rail LA), NOT a
                 // UI-flag guess (external audit LAT-6 / gap NEW-1).
                 let dsp_ms = if self.running {
-                    self.engine_dsp_ms as f64
+                    self.engine_dsp_ms
                 } else {
-                    0.0
+                    0.0_f32
                 };
                 self.hist.push_telemetry(
                     self.diag.cpu_load_pct,
@@ -1578,7 +1578,6 @@ impl eframe::App for HkmNativeConsoleApp {
                             &self.spectrum,
                             self.running,
                             self.sample_rate,
-                            self.engine_dsp_ms,
                             &mut navigate_to,
                         ),
                         ConsoleTab::OutputEq => render_workspace_output_eq(
@@ -1615,6 +1614,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             self.running,
                             &self.render_mode,
                             self.sample_rate,
+                            self.engine_dsp_ms,
                             &mut rescan,
                             &mut save_now,
                             &mut trigger_sweep,

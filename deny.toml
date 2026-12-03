@@ -1,0 +1,42 @@
+# cargo-deny configuration for HKM Audio System (pure-Rust v2.3.0+)
+# Covers both src-native (hkm-console-v2) and src-obs-plugin (hkm-audio-source).
+
+[graph]
+all-features = false
+
+[advisories]
+# Strict vulnerability checking: known security CVEs / unsoundness fail CI.
+# Ignore only upstream transitive unmaintained warnings with no fixed upgrade:
+ignore = [
+    "RUSTSEC-2024-0436", # paste (transitive macOS metal/objc dep via eframe/winit; no CVE)
+    "RUSTSEC-2026-0192", # ttf-parser (transitive via ab_glyph -> epaint -> egui 0.31; no CVE)
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

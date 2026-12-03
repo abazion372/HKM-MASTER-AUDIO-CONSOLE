@@ -1221,7 +1221,6 @@ pub fn render_workspace_dsp(
     spectrum: &SpectrumData,
     running: bool,
     sample_rate: u32,
-    engine_dsp_ms: f32,
     navigate_to: &mut Option<ConsoleTab>,
 ) -> bool {
     let mut changed = false;
@@ -3374,6 +3373,7 @@ pub fn render_workspace_routing(
     running: bool,
     render_mode: &str,
     sample_rate: u32,
+    engine_dsp_ms: f32,
     rescan: &mut bool,
     save_now: &mut bool,
     trigger_sweep: &mut bool,
