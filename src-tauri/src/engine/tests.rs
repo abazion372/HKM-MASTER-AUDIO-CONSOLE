@@ -5364,6 +5364,263 @@ fn audit_power_amp_full_range_and_zero_vocal_ducking() {
     }
 }
 
+#[test]
+fn audit_five_parallel_independent_output_bus_chains() {
+    set_nominal_fs(48_000.0);
+    let tone = |freq: f64, amp: f32, n: usize, blk: usize| -> Vec<(f32, f32)> {
+        (0..n)
+            .map(|i| {
+                let idx = blk * n + i;
+                let s = (amp as f64 * (2.0 * PI * freq * idx as f64 / 48_000.0).sin()) as f32;
+                (s, s)
+            })
+            .collect()
+    };
+
+    let mut cfg = EngineConfig {
+        channels: vec![
+            InputChannel {
+                id: "ch1".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                assign_main: Some(false),
+                bus_sends_db: vec![0.0, -96.0, -96.0, -96.0, -96.0, -96.0, -96.0, -96.0],
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch2".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                assign_main: Some(false),
+                bus_sends_db: vec![-96.0, 0.0, -96.0, -96.0, -96.0, -96.0, -96.0, -96.0],
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch3".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                assign_main: Some(false),
+                pan: -100.0, // hard left before hitting Spk 3 mono-sum RailDsp
+                bus_sends_db: vec![-96.0, -96.0, 0.0, -96.0, -96.0, -96.0, -96.0, -96.0],
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch4".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                assign_main: Some(false),
+                bus_sends_db: vec![-96.0, -96.0, -96.0, 0.0, -96.0, -96.0, -96.0, -96.0],
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch5".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                assign_main: Some(false),
+                bus_sends_db: vec![-96.0, -96.0, -96.0, -96.0, 0.0, -96.0, -96.0, -96.0],
+                ..Default::default()
+            },
+        ],
+        mix_buses: (0..5)
+            .map(|bi| MixBusConfig {
+                id: format!("bus-{}", bi + 1),
+                name: format!("Bus {}", bi + 1),
+                level_db: 0.0,
+                assign_main: false,
+                ..Default::default()
+            })
+            .collect(),
+        zones: vec![
+            // Speaker 1: Bus 0 -> Per-Rail DSP (+6 dB trim) -> EQ flat -> Xover off -> Amp 0 dB
+            SpeakerZone {
+                id: "spk-1".into(),
+                name: "Speaker 1".into(),
+                role: "aux".into(),
+                bus_source: Some(0),
+                hardware_output_id: Some("aux-1".into()),
+                dsp: Some(RailDspConfig {
+                    enabled: true,
+                    input_trim_db: 6.0,
+                    ..Default::default()
+                }),
+                amp: Some(OutputAmpConfig {
+                    limiter_enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            // Speaker 2: Bus 1 -> Per-Rail DSP (4:1 Comp compressing -6 dBFS tone)
+            SpeakerZone {
+                id: "spk-2".into(),
+                name: "Speaker 2".into(),
+                role: "aux".into(),
+                bus_source: Some(1),
+                hardware_output_id: Some("aux-2".into()),
+                dsp: Some(RailDspConfig {
+                    enabled: true,
+                    comp_enabled: true,
+                    comp_threshold_db: -24.0,
+                    comp_ratio: 4.0,
+                    comp_attack_ms: 4.0,
+                    comp_release_ms: 80.0,
+                    ..Default::default()
+                }),
+                amp: Some(OutputAmpConfig {
+                    limiter_enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            // Speaker 3: Bus 2 -> Per-Rail DSP (Stereo width 0.0 collapses L to L+R equally)
+            SpeakerZone {
+                id: "spk-3".into(),
+                name: "Speaker 3".into(),
+                role: "aux".into(),
+                bus_source: Some(2),
+                hardware_output_id: Some("aux-3".into()),
+                dsp: Some(RailDspConfig {
+                    enabled: true,
+                    stereo_width: 0.0,
+                    ..Default::default()
+                }),
+                amp: Some(OutputAmpConfig {
+                    limiter_enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            // Speaker 4: Bus 3 -> Per-Rail Xover 100 Hz HPF attenuates 40 Hz; Speaker 4 input is 1500 Hz -> passes cleanly
+            SpeakerZone {
+                id: "spk-4".into(),
+                name: "Speaker 4".into(),
+                role: "aux".into(),
+                bus_source: Some(3),
+                hardware_output_id: Some("aux-4".into()),
+                dsp: Some(RailDspConfig {
+                    enabled: true,
+                    clarity: ClarityConfig {
+                        enabled: true,
+                        profile: "clean-punch".into(),
+                        focus_pct: 40.0,
+                        air_silk_pct: 25.0,
+                        deep_bass_pct: 30.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                crossover: Some(OutputCrossoverConfig {
+                    enabled: true,
+                    hpf_enabled: true,
+                    hpf_hz: 120.0,
+                    hpf_slope: OutputCrossoverSlope::LR24,
+                    ..Default::default()
+                }),
+                amp: Some(OutputAmpConfig {
+                    limiter_enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            // Speaker 5: Bus 4 -> Per-Rail DSP Noise Gate at -20 dB suppresses -35 dBFS signal
+            SpeakerZone {
+                id: "spk-5".into(),
+                name: "Speaker 5".into(),
+                role: "aux".into(),
+                bus_source: Some(4),
+                hardware_output_id: Some("aux-5".into()),
+                dsp: Some(RailDspConfig {
+                    enabled: true,
+                    gate_enabled: true,
+                    gate_threshold_db: -20.0,
+                    gate_range_db: -40.0,
+                    ..Default::default()
+                }),
+                amp: Some(OutputAmpConfig {
+                    limiter_enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut ctx = RoutingCtx {
+        primary_endpoint: None,
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    for ai in 1..=5 {
+        ctx.endpoint_labels.insert(format!("aux-{ai}"), format!("Speaker {ai}"));
+    }
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane);
+    graph.apply_config(&cfg, &ctx);
+
+    let n = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); n];
+    let mut filled = [false; MAX_STRIPS];
+    for f in filled.iter_mut().take(5) {
+        *f = true;
+    }
+    let mut out = GraphOutputs {
+        primary: vec![0.0; n * 2],
+        primary_channels: 2,
+        aux: vec![Vec::new(); 5],
+        ..Default::default()
+    };
+
+    let mut aux_l_sq = [0.0_f64; 5];
+    let mut aux_r_sq = [0.0_f64; 5];
+    for blk in 0..96usize {
+        let mut inputs = vec![Vec::new(); MAX_STRIPS];
+        inputs[0] = tone(100.0, 0.20, n, blk);  // -> Spk 1 (+6 dB => ~0.40 peak)
+        inputs[1] = tone(250.0, 0.50, n, blk);  // -> Spk 2 (-6 dBFS comp'd well below 0.50)
+        inputs[2] = tone(600.0, 0.20, n, blk);  // -> Spk 3 (hard-left -> mono width=0 sums L=R=0.10)
+        inputs[3] = tone(1500.0, 0.20, n, blk); // -> Spk 4 (1500 Hz passes 120 Hz HPF + clean punch)
+        inputs[4] = tone(4000.0, 0.017, n, blk);// -> Spk 5 (-35 dBFS gated below -20 dB threshold)
+
+        out.primary.fill(0.0);
+        for a in out.aux.iter_mut() {
+            a.clear();
+        }
+        graph.process_period(n, &inputs, &silence, &filled, &mut out);
+
+        if blk >= 64 {
+            for (ai, buf) in out.aux.iter().enumerate() {
+                for &(l, r) in buf {
+                    aux_l_sq[ai] += (l as f64).powi(2);
+                    aux_r_sq[ai] += (r as f64).powi(2);
+                }
+            }
+        }
+    }
+
+    let _ = &mut cfg;
+    let rms_db = |sq: f64| 10.0 * (sq / (32.0 * n as f64)).max(1e-30).log10();
+    // 1. Spk 1 boosted by +6 dB via its dedicated RailDsp trim (0.20 * 2 = 0.40 peak -> ~ -11 dBFS RMS)
+    let spk1_db = rms_db(aux_l_sq[0]);
+    assert!((spk1_db - (-10.97)).abs() < 0.3, "Speaker 1 RailDsp +6 dB trim mismatch: {spk1_db:.2} dB");
+    // 2. Spk 2 compressed by its dedicated RailDsp compressor (-6 dBFS peak = -9 dBFS RMS -> suppressed well below -18 dBFS)
+    let spk2_db = rms_db(aux_l_sq[1]);
+    assert!(spk2_db < -16.0, "Speaker 2 RailDsp compressor failed to compress: {spk2_db:.2} dB");
+    // 3. Spk 3 RailDsp mono width=0.0 sums hard-left channel cleanly onto both L and R equally
+    assert!((rms_db(aux_l_sq[2]) - rms_db(aux_r_sq[2])).abs() < 0.1, "Speaker 3 RailDsp width=0 failed mono sum");
+    assert!(rms_db(aux_r_sq[2]) > -25.0, "Speaker 3 right channel remained silent on mono collapse");
+    // 4. Spk 4 passes 1500 Hz through Clean Punch + 120 Hz HPF cleanly near input -17 dBFS RMS
+    assert!(rms_db(aux_l_sq[3]) > -19.0, "Speaker 4 output unexpectedly attenuated: {:.2} dB", rms_db(aux_l_sq[3]));
+    // 5. Spk 5 RailDsp Noise Gate attenuates -35 dBFS tone well below -65 dBFS
+    let spk5_db = rms_db(aux_l_sq[4]);
+    assert!(spk5_db < -65.0, "Speaker 5 RailDsp noise gate failed to gate quiet input: {spk5_db:.2} dB");
+}
+
 
 
 

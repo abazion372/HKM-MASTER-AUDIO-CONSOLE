@@ -39,9 +39,9 @@ use ui_home::{render_overview_dashboard, OverviewHistory};
 use ui_meters::render_meters_dashboard;
 use ui_shows::render_shows_dashboard;
 use ui_stages::{
-    render_workspace_crossover, render_workspace_dsp, render_workspace_inputs,
-    render_workspace_output_eq, render_workspace_outputs, render_workspace_routing,
-    BroadcastUiCtx, CalibrationUiState, SpectrumData, UiSelection,
+    render_workspace_broadcast, render_workspace_crossover, render_workspace_dsp,
+    render_workspace_inputs, render_workspace_output_eq, render_workspace_outputs,
+    render_workspace_routing, BroadcastUiCtx, CalibrationUiState, SpectrumData, UiSelection,
 };
 use updater::{AutoUpdater, UpdateStatus, CURRENT_VERSION};
 use widgets::*;
@@ -1042,8 +1042,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             ui.close_menu();
                         }
                         if ui.button("Broadcast Stream, WAV REC & OBS Remote").clicked() {
-                            self.tab = ConsoleTab::Routing;
-                            self.sel.routing_subtab = 4;
+                            self.tab = ConsoleTab::Broadcast;
                             ui.close_menu();
                         }
                         if ui.button("Feedback Suppression (AFS Pro)").clicked() {
@@ -1210,8 +1209,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             ("● REC".to_string(), false, TEXT_MUTED)
                         };
                         if console_tactile_button(ui, &rec_lbl, rec_act, rec_col, false).clicked() {
-                            self.tab = ConsoleTab::Routing;
-                            self.sel.routing_subtab = 4;
+                            self.tab = ConsoleTab::Broadcast;
                         }
                         let obs_top = self.obs_client.snapshot();
                         let (obs_lbl, obs_act, obs_col) = if obs_top.streaming {
@@ -1222,8 +1220,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             ("OBS".to_string(), false, TEXT_MUTED)
                         };
                         if console_tactile_button(ui, &obs_lbl, obs_act, obs_col, false).clicked() {
-                            self.tab = ConsoleTab::Routing;
-                            self.sel.routing_subtab = 4;
+                            self.tab = ConsoleTab::Broadcast;
                         }
                         let any_pfl = self.state.channels.iter().any(|c| c.solo)
                             || self.state.mix_buses.iter().any(|b| b.solo);
@@ -1362,11 +1359,11 @@ impl eframe::App for HkmNativeConsoleApp {
             });
 
         // -------------------------------------------------------------------
-        // 3. LEFT CONSOLE BEZEL NAVIGATION SPINE (`76 px` fixed, vertical scroll on compact screens)
+        // 3. LEFT CONSOLE BEZEL NAVIGATION SPINE (`84 px` grouped, vertical scroll on compact screens)
         // -------------------------------------------------------------------
         let mut open_cal_shortcut = false;
         egui::SidePanel::left("hkm_console_nav_spine")
-            .exact_width(76.0)
+            .exact_width(84.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -1553,6 +1550,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             &self.spectrum,
                             self.running,
                             self.sample_rate,
+                            &mut navigate_to,
                         ),
                         ConsoleTab::OutputEq => render_workspace_output_eq(
                             ui,
@@ -1591,6 +1589,16 @@ impl eframe::App for HkmNativeConsoleApp {
                             &mut rescan,
                             &mut save_now,
                             &mut trigger_sweep,
+                            &mut navigate_to,
+                            &mut toast_out,
+                        ),
+                        ConsoleTab::Broadcast => render_workspace_broadcast(
+                            ui,
+                            &mut self.state,
+                            &self.devices,
+                            &self.meters,
+                            self.running,
+                            self.sel.locked,
                             BroadcastUiCtx {
                                 rec_status: &rec_status_snap,
                                 obs_status: &obs_status_snap,
@@ -1603,7 +1611,6 @@ impl eframe::App for HkmNativeConsoleApp {
                                 stop_rec: &mut stop_rec,
                                 open_rec_folder: &mut open_rec_folder,
                             },
-                            &mut navigate_to,
                             &mut toast_out,
                         ),
                         ConsoleTab::Shows => render_shows_dashboard(

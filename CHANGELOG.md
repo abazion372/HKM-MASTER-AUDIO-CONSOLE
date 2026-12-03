@@ -5,6 +5,16 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.6] - 2026-12-03 — 8-Bus Parallel Architecture, Per-Speaker DSP & Switch/Tab UX Overhaul
+
+### Architecture & DSP
+- **8 Independent Stereo Output Buses:** Upgraded `MAX_BUSES` from `4` to `8`, added `B1..B8` strip sends, Speaker `SRC` bus selector, and a 1-click `5-BUS PARALLEL SPLIT` preset for independent parallel speaker/zone routing (`Inputs -> Mixer -> 5+ Output Buses -> Per-Speaker Chain`).
+- **Dedicated Per-Speaker DSP:** Added `RailDspConfig` / `RailDspProcessor` running per-speaker Trim, Stereo Width, Gate, Compressor, and Clarity **before** the per-rail 20-band EQ, Crossover, and Amplifier stages, with a `DSP TARGET:` selector (`MASTER BUS (SHARED)` vs `SPK 1..N`) in the DSP workspace.
+
+### Console UI & Navigation
+- **High-Visibility Labeled Switches:** Upgraded `console_led_switch` from `38x19` to a `58x22` rounded pill with explicit bold `"ON"` / `"OFF"` labels, `PointingHand` hover cursors, tooltips, and higher-contrast tactile buttons (`console_tactile_button_sized` and `console_sub_tabs`).
+- **Reorganized Navigation & De-clumped Workspaces:** Grouped left nav spine into `MONITOR` / `SIGNAL` / `SYSTEM`, promoted a dedicated top-level `Broadcast` tab (`OBS Bridge`, `Studio FLAC/WAV Recorder`, `OBS Remote`), focused `Routing` into 4 clean subtabs (`Patchbay`, `N x M Matrix`, `Room Cal`, `Diagnostics`), and added clearer `MUTE`, `STANDBY`, `LIMITER`, `POL Ø` labels and `[DSP] [EQ] [XOV]` quick-jump buttons.
+
 ## [2.1.5] - 2026-12-02 — External Audit Remediation & Low-Latency IAudioClient3 Overhaul
 
 ### Security & Safety (`HKM-001`..`HKM-015`, `N-1`..`N-5`, `R-1`, `M-2`..`M-5`)
