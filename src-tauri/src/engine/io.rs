@@ -595,6 +595,35 @@ fn apply_fade_in(buf: &mut [(f32, f32)], valid_frames: usize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Glitch-guard cushion adaptation (external audit LAT-2/LAT-3, pure & tested)
+// ---------------------------------------------------------------------------
+
+/// Underrun adaptation: the cushion grows +4 ms per underrun (capped at 16 ms)
+/// and the clean-pull streak resets (it grew only, never shrank, before v2.2.0).
+#[inline]
+pub fn cushion_after_underrun(extra_cushion_ms: &mut u32, clean_ms: &mut u32) {
+    *extra_cushion_ms = (*extra_cushion_ms + 4).min(16);
+    *clean_ms = 0;
+}
+
+/// Clean-pull adaptation: after 10 s of continuous clean pulls the cushion
+/// decays by 4 ms, so a single OS stall no longer permanently raises one
+/// input above the others (inputs drift apart -> per-input latency offset).
+#[inline]
+pub fn cushion_after_clean_pull(
+    extra_cushion_ms: &mut u32,
+    clean_ms: &mut u32,
+    frames: usize,
+    rate: u32,
+) {
+    *clean_ms += frames.saturating_mul(1000) / (rate as usize).max(1);
+    if *clean_ms >= 10_000 && *extra_cushion_ms > 0 {
+        *extra_cushion_ms = extra_cushion_ms.saturating_sub(4);
+        *clean_ms = 0;
+    }
+}
+
 #[cfg(windows)]
 fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
     let deadline = Instant::now() + Duration::from_millis(total_ms);
@@ -2353,17 +2382,17 @@ pub fn start_primary(
                                     fbuf.resize(frames, (0.0, 0.0));
                                     st.prebuffered = false;
                                     st.needs_fade_in = true;
-                                    st.extra_cushion_ms = (st.extra_cushion_ms + 4).min(16);
-                                    st.clean_ms = 0;
+                                    cushion_after_underrun(&mut st.extra_cushion_ms, &mut st.clean_ms);
                                     plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
                                 } else {
                                     // Adaptive cushion decay: 10 s of continuous clean pulls
                                     // shrinks the glitch-guard cushion back toward 0 ms.
-                                    st.clean_ms += frames.saturating_mul(1000) / (rate as usize).max(1);
-                                    if st.clean_ms >= 10_000 && st.extra_cushion_ms > 0 {
-                                        st.extra_cushion_ms = st.extra_cushion_ms.saturating_sub(4);
-                                        st.clean_ms = 0;
-                                    }
+                                    cushion_after_clean_pull(
+                                        &mut st.extra_cushion_ms,
+                                        &mut st.clean_ms,
+                                        frames,
+                                        rate,
+                                    );
                                 }
                             }
 

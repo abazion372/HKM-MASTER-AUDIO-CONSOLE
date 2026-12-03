@@ -454,10 +454,18 @@ pub fn render_workspace_inputs(
 
                     console_panel(ui, col_w, card_h, Some(if is_sel { ACCENT_BLUE_BRIGHT } else { strip_col }), |ui| {
                         let iw = ui.available_width();
-                        let kind_sub = if ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID {
-                            "LOOPBACK CAPTURE"
+                        // LAT-6: live per-strip input latency (ring occupancy + device
+                        // estimate) straight from engine telemetry — previously this
+                        // existed only in the removed web UI, never in the native console.
+                        let in_lat_ms = if running {
+                            meters.channel_latency_ms.get(i).copied().unwrap_or(0.0)
                         } else {
-                            "WASAPI HARDWARE"
+                            0.0
+                        };
+                        let kind_sub = if ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID {
+                            format!("LOOPBACK · IN {in_lat_ms:.1}ms")
+                        } else {
+                            format!("WASAPI · IN {in_lat_ms:.1}ms")
                         };
                         let eq_on = ch.eq_low_db.abs() > 0.1 || ch.eq_mid_db.abs() > 0.1 || ch.eq_high_db.abs() > 0.1 || ch.hpf_hz > 25.0;
                         let vca_lbl = ch.vca_group.map(|g| format!("V{}", g + 1));
@@ -474,7 +482,7 @@ pub fn render_workspace_inputs(
                             iw,
                             &format!("IN {:02}", i + 1),
                             &short_name(&ch.name, 19),
-                            kind_sub,
+                            &kind_sub,
                             strip_col,
                             is_sel,
                             &badges,
@@ -719,6 +727,29 @@ pub fn render_workspace_inputs(
                         if console_encoder(ui, "PAN", &mut ch.pan, -1.0, 1.0, 0.0, "", ACCENT_EMERALD, 44.0, locked) {
                             changed = true;
                         }
+                    });
+                    ui.add_space(8.0);
+                    // Input latency alignment (engine feature since v2.2.0; the knob
+                    // lived only in the removed web UI — now on the native console).
+                    // Delays THIS strip (0..=250 ms, dual-tap crossfaded) so faster
+                    // sources time-align with loopback/process-loopback feeds.
+                    ui.horizontal(|ui| {
+                        if console_encoder(ui, "IN DELAY", &mut ch.input_delay_ms, 0.0, 250.0, 0.0, "ms", ACCENT_TEAL, 44.0, locked) {
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                        let lat_col = if running {
+                            let live_ms = meters.channel_latency_ms.get(ch_idx).copied().unwrap_or(0.0);
+                            if live_ms > 0.5 { ACCENT_AMBER } else { ACCENT_EMERALD }
+                        } else {
+                            ACCENT_EMERALD
+                        };
+                        let lat_txt = if running {
+                            format!("IN LAT {:.1}ms", meters.channel_latency_ms.get(ch_idx).copied().unwrap_or(0.0))
+                        } else {
+                            "IN LAT --".into()
+                        };
+                        ui.label(RichText::new(lat_txt).monospace().size(9.5).strong().color(lat_col));
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -1175,6 +1206,7 @@ pub fn render_workspace_dsp(
     spectrum: &SpectrumData,
     running: bool,
     sample_rate: u32,
+    engine_dsp_ms: f32,
 ) -> bool {
     let mut changed = false;
     render_workspace_header(
@@ -3462,7 +3494,9 @@ pub fn render_workspace_routing(
                 console_panel(ui, half_w, total_h, Some(ACCENT_EMERALD), |ui| {
                     ui.label(RichText::new("ZERO-LATENCY OUT-OF-BOX AUDIT").monospace().size(10.5).strong().color(ACCENT_EMERALD));
                     ui.add_space(10.0);
-                    let lim_ms = if state.zero_latency_mode || !state.limiter_enabled { 0.0 } else { 5.0 };
+                    // LAT-6: engine-reported algorithmic path latency (render period +
+                    // the ALWAYS-ON 5 ms rail lookahead), never a UI-flag guess.
+                    let lim_ms = if running { engine_dsp_ms as f64 } else { 0.0 };
                     let max_z_delay = state.zones.iter().map(|z| z.delay_ms).fold(0.0_f64, f64::max);
                     let max_fir_ms = state
                         .zones
@@ -3488,6 +3522,19 @@ pub fn render_workspace_routing(
                             });
                         });
                         ui.add_space(7.0);
+                    }
+                    // LAT-1: honest loopback disclosure — the default desktop-audio
+                    // source carries ~1 OS period (~10 ms on Windows) that the DSP
+                    // number above does NOT include (it is pre-capture).
+                    if state.source_mode == "desktop-audio" {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(
+                                "DESKTOP LOOPBACK adds ~1 OS period (~10 ms) BEFORE this DSP path — align faster sources with IN DELAY (Inputs › Path Processing).",
+                            )
+                            .size(8.5)
+                            .color(ACCENT_AMBER),
+                        );
                     }
                 });
 
@@ -3621,7 +3668,10 @@ fn render_patchbay_driver_panel(
             if console_led_switch(ui, &mut state.zero_latency_mode, ACCENT_EMERALD, locked) {
                 changed = true;
             }
-            ui.label(RichText::new("Zero-Latency (0.0 ms DSP)").size(10.0).color(ACCENT_EMERALD));
+            // Honest label (external audit LAT-6/NEW-1): this toggle only switches
+            // the STREAM limiter curve — PA rails ALWAYS run the 5 ms lookahead
+            // mastering curve, so "0.0 ms DSP" was never true with rails active.
+            ui.label(RichText::new("Stream ZL (PA rails stay 5 ms LA)").size(10.0).color(ACCENT_EMERALD));
         });
 
         ui.add_space(8.0);

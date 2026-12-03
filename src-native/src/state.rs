@@ -131,6 +131,12 @@ pub struct ChannelModel {
     pub comp_release_ms: f64,
     #[serde(default)]
     pub comp_makeup_db: f64,
+    /// Input latency alignment delay (ms, 0..=250). Delays THIS strip so faster
+    /// sources (ASIO direct / low-latency mics) can be time-aligned with slower
+    /// feeds (loopback / process-loopback / virtual-cable) for zero-offset mixing.
+    /// Applied by the engine with a dual-tap crossfading DelayLine before the preamp.
+    #[serde(default)]
+    pub input_delay_ms: f64,
 }
 
 fn default_comp_attack_ms() -> f64 {
@@ -206,6 +212,7 @@ impl ChannelModel {
             comp_attack_ms: 12.0,
             comp_release_ms: 140.0,
             comp_makeup_db: 0.0,
+            input_delay_ms: 0.0,
         }
     }
 
@@ -305,7 +312,10 @@ pub struct ClarityModel {
 
 impl Default for ClarityModel {
     fn default() -> Self {
-        Self::preset("clean-punch")
+        // External audit Q-1: the console boots reference-pure (bit-transparent).
+        // "CLEAN PUNCH" remains a one-click preset — punch comes from the v2.2.0
+        // limiter/PA curve, not from colouring the default session.
+        Self::preset("reference-pure")
     }
 }
 
@@ -617,7 +627,7 @@ impl ZoneModel {
             super_bass_boost_db: 0.0,
             super_bass_mode: 2,
             super_bass_hpf_hz: 28.0,
-            limiter_enabled: false,
+            limiter_enabled: true,
             limiter_ceiling_db: -0.3,
             standby: false,
             hardware_output_id: dev.id.clone(),
@@ -1522,7 +1532,7 @@ impl Default for ConsoleState {
             comp_attack_ms: 12.0,
             comp_release_ms: 140.0,
             comp_makeup_db: 0.0,
-            limiter_enabled: false,
+            limiter_enabled: true,
             limiter_ceiling_db: -0.3,
             limiter_release_ms: 80.0,
             zero_latency_mode: true,
@@ -2290,8 +2300,10 @@ impl ConsoleState {
         self.master_delay_ms = 0.0;
         self.clarity = ClarityModel::preset("reference-pure");
         self.comp_enabled = false;
-        self.limiter_enabled = false;
-        self.limiter_ceiling_db = -1.0;
+        // Clean reset = unity gains, NOT protection removal (audit D-1:
+        // fail safe by default — a mandatory limiter is not a "colour").
+        self.limiter_enabled = true;
+        self.limiter_ceiling_db = -0.3;
         self.geq31_enabled = false;
         self.geq31_gains.fill(0.0);
         for z in &mut self.zones {
@@ -2299,7 +2311,7 @@ impl ConsoleState {
             if !z.protection.enabled || z.protection.commissioning_override {
                 z.limiter_enabled = false;
             }
-            z.limiter_ceiling_db = -1.0;
+            z.limiter_ceiling_db = -0.3;
             z.polarity_inverted = false;
             z.mute = false;
             z.standby = false;
@@ -2369,6 +2381,7 @@ impl ConsoleState {
                         slots,
                     }),
                     dyn_pre_eq: c.dyn_pre_eq,
+                    input_delay_ms: c.input_delay_ms.clamp(0.0, 250.0),
                     assign_main: Some(c.assign_main),
                     mute_group: c.mute_group,
                     bus_sends_db: c.bus_sends_db.clone(),
@@ -2717,6 +2730,21 @@ impl ConsoleState {
                     parsed.audio_profile_rev = 2;
                     let _ = parsed.save_to_disk();
                 }
+                if parsed.audio_profile_rev < 3 {
+                    // One-time safety upgrade (external audit D-1): out-of-the-box
+                    // limiters ON on every rail. Punch comes from the transparent
+                    // v2.2.0 PA curve (5 ms lookahead rails, -0.3 dBFS ceilings),
+                    // never from removing protection. Operators who genuinely need
+                    // a raw rail must use the explicit commissioning override.
+                    parsed.limiter_enabled = true;
+                    for z in &mut parsed.zones {
+                        if !z.protection.commissioning_override {
+                            z.limiter_enabled = true;
+                        }
+                    }
+                    parsed.audio_profile_rev = 3;
+                    let _ = parsed.save_to_disk();
+                }
                 return parsed;
             }
         }
@@ -2841,4 +2869,83 @@ pub fn protect_secret(plain: &str) -> String {
 #[cfg(not(windows))]
 pub fn unprotect_secret(stored: &str) -> String {
     stored.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// v2.3.0 — Console-side safe-defaults agreement tests (external audit D-1/Q-1)
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod audit_defaults_tests {
+    use super::*;
+
+    fn test_device(idx: usize) -> crate::engine::params::EngineDeviceInfo {
+        crate::engine::params::EngineDeviceInfo {
+            id: format!("dev-{idx}"),
+            label: format!("Test Speaker {idx}"),
+            direction: "render".into(),
+            channels: 2,
+            sample_rate: 48_000,
+            is_default: idx == 0,
+            is_loopback: false,
+        }
+    }
+
+    /// D-1: the console's out-of-the-box session must be protected — master AND
+    /// zone limiters ON, protection profile ON — and must AGREE with the engine's
+    /// own defaults (the console always pushes a full EngineConfig, so a fresh
+    /// session inherits the console defaults, not the engine ones).
+    #[test]
+    fn console_defaults_are_safe_and_agree_with_engine() {
+        let st = ConsoleState::default();
+        assert!(st.limiter_enabled, "master limiter must default ON (D-1)");
+        assert!((st.limiter_ceiling_db + 0.3).abs() < 1e-9);
+        assert_eq!(st.source_mode, "desktop-audio");
+
+        // Q-1: the default session is reference-pure (bit-transparent clarity).
+        assert_eq!(st.clarity.profile, "reference-pure");
+        assert!(!st.clarity.enabled);
+        assert!(st.clarity.focus_pct.abs() < 1e-9);
+        assert!(st.clarity.air_silk_pct.abs() < 1e-9);
+        assert!(st.clarity.deep_bass_pct.abs() < 1e-9);
+        assert!(!st.clarity.auto_loudness_match);
+
+        // Engine defaults must agree (both sides ship protection ON).
+        let ec = st.to_engine_config();
+        let engine_default = engine::params::EngineConfig::default();
+        assert_eq!(ec.dsp.limiter.enabled, engine_default.dsp.limiter.enabled);
+        assert!((ec.dsp.limiter.ceiling_db - engine_default.dsp.limiter.ceiling_db).abs() < 1e-9);
+
+        // Zone factory: a freshly detected speaker is protected out of the box.
+        let z = ZoneModel::from_hardware_device(0, &test_device(0), true, 1);
+        assert!(z.limiter_enabled, "zone limiter must default ON (D-1)");
+        assert!((z.limiter_ceiling_db + 0.3).abs() < 1e-9);
+        assert!(z.protection.enabled, "zone protection profile must default ON (D-1)");
+        assert!(z.protection.limiter_mandatory);
+    }
+
+    /// D-1 / migration: clean-unity reset is a gain reset, NOT a protection bypass.
+    #[test]
+    fn clean_unity_reset_keeps_protection_defaults() {
+        let mut st = ConsoleState::default();
+        st.reset_clean_unity();
+        assert!(st.limiter_enabled, "clean reset must not disarm the master limiter");
+        assert!((st.limiter_ceiling_db + 0.3).abs() < 1e-9);
+        assert_eq!(st.clarity.profile, "reference-pure");
+    }
+
+    /// LAT alignment plumbing: per-strip input delay maps 1:1 into the engine
+    /// config (clamped 0..=250 ms) so the IN DELAY knob survives the web-stack
+    /// removal (it previously existed only in the Next.js UI).
+    #[test]
+    fn input_delay_ms_maps_into_engine_config_clamped() {
+        let mut st = ConsoleState::default();
+        st.channels = vec![ChannelModel::from_hardware(0, "cap-1".into(), "Mic 1".into(), true)];
+        st.channels[0].input_delay_ms = 12.5;
+        let ec = st.to_engine_config();
+        assert!((ec.channels[0].input_delay_ms - 12.5).abs() < 1e-9);
+
+        st.channels[0].input_delay_ms = 999.0; // hand-edited state file
+        let ec = st.to_engine_config();
+        assert!((ec.channels[0].input_delay_ms - 250.0).abs() < 1e-9, "must clamp to 250 ms");
+    }
 }

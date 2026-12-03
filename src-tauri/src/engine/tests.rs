@@ -589,30 +589,9 @@ fn serde_deserializes_exact_frontend_payload_including_superbass_and_slopes() {
     assert_eq!(cfg.zones[0].crossover.as_ref().unwrap().lpf_slope, OutputCrossoverSlope::BW18);
 
     // Also verify real persisted db/hkm-state.json if present on disk!
-    let state_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../db/hkm-state.json");
-    if let Ok(raw) = std::fs::read_to_string(&state_path) {
-        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
-            let real_payload = serde_json::json!({
-                "sourceMode": "live-mic",
-                "channels": doc.get("channels").cloned().unwrap_or(serde_json::json!([])),
-                "dsp": doc.get("dsp").cloned().unwrap_or(serde_json::json!({})),
-                "zones": doc.get("zones").cloned().unwrap_or(serde_json::json!([])),
-                "monitor": {
-                    "audible": true,
-                    "levelDb": 0,
-                    "talkbackActive": false,
-                    "emergencyMute": false,
-                    "outputEndpointId": null,
-                    "streamEndpointId": null,
-                    "rawOutput": { "enabled": false, "endpointId": null, "channels": null, "exclusive": false }
-                }
-            });
-            let parsed: EngineConfig = serde_json::from_value(real_payload)
-                .expect("Real db/hkm-state.json MUST deserialize into EngineConfig cleanly!");
-            assert!(!parsed.channels.is_empty());
-            assert!(!parsed.zones.is_empty());
-        }
-    }
+    // (Removed with the v2.3.0 web-stack removal — the pure-Rust console persists
+    // to %APPDATA%\HKM Audio System\console-v2.json; the engine-facing payload
+    // round-trip above still proves EngineConfig deserializes cleanly.)
 }
 
 #[test]
@@ -5402,3 +5381,85 @@ fn audit_power_amp_full_range_and_zero_vocal_ducking() {
 
 
 
+
+// ---------------------------------------------------------------------------
+// v2.3.0 — external-audit gap closure (HKM_REMEDIATION_PLAN vs v2.2.0)
+// ---------------------------------------------------------------------------
+
+/// D-1: engine-side out-of-the-box defaults must be SAFE — limiter ON, transparent
+/// ceiling, mandatory protection profile ON. The engine and the native console
+/// defaults must agree (the console always pushes a full EngineConfig, so the
+/// effective runtime default is only safe if BOTH sides ship protection on).
+#[test]
+fn audit_d1_out_of_the_box_defaults_are_safe_on_both_sides() {
+    set_nominal_fs(48_000.0);
+    let cfg = EngineConfig::default();
+    assert!(
+        cfg.dsp.limiter.enabled,
+        "engine default limiter must be ON (D-1)"
+    );
+    assert!((cfg.dsp.limiter.ceiling_db + 0.3).abs() < 1e-9);
+    let prot = ProtectionProfile::default();
+    assert!(
+        prot.enabled,
+        "default ProtectionProfile must be enabled (D-1): fresh sessions get the mandatory rail"
+    );
+    assert!(prot.limiter_mandatory);
+    assert!((prot.min_hpf_hz - 20.0).abs() < 1e-9);
+    assert!((prot.max_ceiling_db + 0.2).abs() < 1e-9);
+    // A default-configured zone maps to a FORCED-on rail limiter: the protection
+    // profile forces limiting even if a hand-edited config file disabled it.
+    let mut zone = SpeakerZone::default();
+    zone.id = "z-audit-d1".into();
+    zone.amp = Some(OutputAmpConfig::default());
+    // Deliberately disable the zone limiter: the mandatory protection profile
+    // must force it back on (this is the exact D-1 out-of-the-box scenario).
+    zone.amp.as_mut().unwrap().limiter_enabled = false;
+    zone.protection = Some(prot);
+    let mut rail = OutputRail::new(zone.id.clone());
+    rail.apply(&zone);
+    assert!(
+        rail.limiter_enabled(),
+        "protection-mandatory rail limiter must be forced ON even when the zone limiter flag is off"
+    );
+}
+
+/// LAT-2/LAT-3: the glitch-guard cushion must GROW on underrun (+4 ms, capped
+/// 16 ms) and DECAY after 10 s of continuous clean pulls (-4 ms steps) — the
+/// pre-v2.2.0 ratchet grew only and permanently raised one input above the rest.
+#[test]
+fn audit_lat3_cushion_ratchets_up_on_underrun_and_decays_after_stability() {
+    let mut extra = 0_u32;
+    let mut clean = 0_u32;
+    // Underruns stack the cushion, capped at 16 ms.
+    for _ in 0..10 {
+        super::io::cushion_after_underrun(&mut extra, &mut clean);
+    }
+    assert_eq!(extra, 16, "cushion must cap at 16 ms");
+    assert_eq!(clean, 0, "underrun resets the clean-pull streak");
+    // 9.9 s of clean pulls at 48 kHz / 128 frames must NOT decay yet.
+    let frames = 128_usize;
+    let rate = 48_000_u32;
+    let pulls = (9_900 * rate as usize) / (frames * 1000);
+    for _ in 0..pulls {
+        super::io::cushion_after_clean_pull(&mut extra, &mut clean, frames, rate);
+    }
+    assert_eq!(extra, 16, "no decay before 10 s of clean pulls");
+    // Cross 10 s: one more second of clean pulls steps the cushion back down.
+    let pulls2 = (1_000 * rate as usize) / (frames * 1000);
+    for _ in 0..pulls2 {
+        super::io::cushion_after_clean_pull(&mut extra, &mut clean, frames, rate);
+    }
+    assert_eq!(extra, 12, "cushion must decay by 4 ms after 10 s clean");
+    assert_eq!(clean, 0, "decay consumes the streak");
+    // A fresh underrun mid-decay re-raises and re-resets.
+    super::io::cushion_after_underrun(&mut extra, &mut clean);
+    assert_eq!(extra, 16);
+    // Decay never goes below zero.
+    let mut zero = 0_u32;
+    let mut zc = 0_u32;
+    for _ in 0..(11_000 * rate as usize) / (frames * 1000) {
+        super::io::cushion_after_clean_pull(&mut zero, &mut zc, frames, rate);
+    }
+    assert_eq!(zero, 0, "cushion decay saturates at 0 ms");
+}

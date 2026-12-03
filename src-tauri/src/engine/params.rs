@@ -982,7 +982,10 @@ pub struct ProtectionProfile {
 impl Default for ProtectionProfile {
     fn default() -> Self {
         ProtectionProfile {
-            enabled: false,
+            // Out-of-the-box protection ON (external audit D-1 / ground rule:
+            // "fail safe by default" — punch comes from the transparent v2.2.0
+            // PA curve, never from removing the loudspeaker safety rail).
+            enabled: true,
             driver_class: default_driver_class(),
             min_hpf_hz: 20.0,
             max_ceiling_db: default_max_ceiling_db(),

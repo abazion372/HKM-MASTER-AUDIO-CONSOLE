@@ -238,6 +238,11 @@ struct HkmNativeConsoleApp {
     // Cached live telemetry & sparklines
     meters: FastMeters,
     telemetry: SignalTelemetry,
+    /// Engine-reported algorithmic path latency (render period + rail/master
+    /// lookahead) — external audit LAT-6/NEW-1: the console used to GUESS this
+    /// from UI flags ("0.0 ms") while the engine unconditionally ran 5 ms rail
+    /// lookahead. This is the honest, measured number.
+    engine_dsp_ms: f32,
     spectrum: SpectrumData,
     hist: OverviewHistory,
     diag: CallbackStats,
@@ -286,6 +291,7 @@ impl HkmNativeConsoleApp {
             last_error: None,
             meters: FastMeters::default(),
             telemetry: SignalTelemetry::default(),
+            engine_dsp_ms: 0.0,
             spectrum: SpectrumData::default(),
             hist: OverviewHistory::default(),
             diag: CallbackStats::default(),
@@ -410,11 +416,13 @@ impl HkmNativeConsoleApp {
                         .render_mode
                         .unwrap_or_else(|| "shared".to_string());
                     self.sample_rate = status.sample_rate.max(44_100);
+                    self.engine_dsp_ms = status.reported_latency_ms;
                     self.last_error = status.last_error;
                     self.set_toast(format!(
-                        "Audio ONLINE ({} · {} kHz · 0.0 ms DSP)",
+                        "Audio ONLINE ({} · {} kHz · {:.1} ms engine-path)",
                         self.render_mode.to_uppercase(),
-                        self.sample_rate / 1000
+                        self.sample_rate / 1000,
+                        self.engine_dsp_ms
                     ));
                 }
                 ControlEvent::Started(Err(err)) => {
@@ -432,6 +440,7 @@ impl HkmNativeConsoleApp {
                         .render_mode
                         .unwrap_or_else(|| "shared".to_string());
                     self.sample_rate = status.sample_rate.max(44_100);
+                    self.engine_dsp_ms = status.reported_latency_ms;
                     self.last_error = status.last_error;
                 }
                 ControlEvent::DevicesScanned(devs) => {
@@ -503,6 +512,15 @@ impl HkmNativeConsoleApp {
             if self.last_telemetry_at.elapsed() >= Duration::from_millis(120) {
                 self.last_telemetry_at = Instant::now();
                 self.telemetry = self.engine.telemetry();
+                // LAT-6: refresh the engine-reported path latency (the honest
+                // number — capture cushion changes and rail lookahead included).
+                let status = self.engine.status();
+                self.engine_dsp_ms = status.reported_latency_ms;
+                if let Some(rm) = status.render_mode.as_deref() {
+                    if !rm.is_empty() {
+                        self.render_mode = rm.to_string();
+                    }
+                }
                 if self.state.afs.ring_out_mode
                     || (self.state.afs.lock_live_to_fixed_seq > 0
                         && !self.config_dirty
@@ -527,10 +545,12 @@ impl HkmNativeConsoleApp {
                     };
                 }
                 self.diag = self.meters.callback_stats;
-                let dsp_ms = if self.state.zero_latency_mode || !self.state.limiter_enabled {
-                    0.0
+                // Honest DSP latency: engine-reported (period + rail LA), NOT a
+                // UI-flag guess (external audit LAT-6 / gap NEW-1).
+                let dsp_ms = if self.running {
+                    self.engine_dsp_ms as f64
                 } else {
-                    5.0
+                    0.0
                 };
                 self.hist.push_telemetry(
                     self.diag.cpu_load_pct,
@@ -1259,7 +1279,13 @@ impl eframe::App for HkmNativeConsoleApp {
                                 if let Some((toast, _)) = &self.status_toast {
                                     ui.label(RichText::new(format!("● {toast}")).monospace().size(9.0).color(ACCENT_EMERALD));
                                 } else {
-                                    let lat = if self.state.zero_latency_mode { "0.0ms" } else { "5.0ms" };
+                                    // LAT-6: engine-reported algorithmic path latency
+                                    // (render period + 5 ms rail lookahead), not a guess.
+                                    let lat = if self.running {
+                                        format!("{:.1}ms", self.engine_dsp_ms)
+                                    } else {
+                                        "0.0ms".to_string()
+                                    };
                                     let lufs = if self.running && self.telemetry.short_term_lufs > -85.0 {
                                         format!("{:.1}LU", self.telemetry.short_term_lufs)
                                     } else {
@@ -1506,6 +1532,7 @@ impl eframe::App for HkmNativeConsoleApp {
                                 self.running,
                                 &self.render_mode,
                                 self.sample_rate,
+                                self.engine_dsp_ms,
                             );
                             if a.save_now {
                                 save_now = true;
@@ -1553,6 +1580,7 @@ impl eframe::App for HkmNativeConsoleApp {
                             &self.spectrum,
                             self.running,
                             self.sample_rate,
+                            self.engine_dsp_ms,
                         ),
                         ConsoleTab::OutputEq => render_workspace_output_eq(
                             ui,

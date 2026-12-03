@@ -152,6 +152,7 @@ pub fn render_overview_dashboard(
     engine_running: bool,
     render_mode: &str,
     sample_rate: u32,
+    engine_dsp_ms: f32,
 ) -> OverviewActions {
     let mut act = OverviewActions {
         changed: false,
@@ -245,10 +246,10 @@ pub fn render_overview_dashboard(
         .filter(|z| z.routed_enabled || z.hardware_output_id == state.output_endpoint_id)
         .map(|z| z.delay_ms)
         .fold(0.0_f64, f64::max);
-    let dsp_ms = (if state.zero_latency_mode || !state.limiter_enabled {
-        0.0
+    let dsp_ms = (if engine_running {
+        engine_dsp_ms as f64
     } else {
-        5.0
+        0.0
     }) + state.master_delay_ms
         + max_zone_delay;
 
@@ -283,10 +284,24 @@ pub fn render_overview_dashboard(
             "DSP LATENCY",
             &format!("{dsp_ms:.2}"),
             "ms",
-            if dsp_ms <= 0.01 { "0.00ms LIVE" } else { "INTENTIONAL" },
-            if dsp_ms <= 0.01 { ACCENT_EMERALD } else { ACCENT_AMBER },
+            if !engine_running {
+                "STANDBY"
+            } else {
+                // Engine-reported path (render period + rail LA) + intentional
+                // alignment delays — external audit LAT-6: never a UI-flag guess.
+                "ENGINE + ALIGN"
+            },
+            if !engine_running || dsp_ms <= 0.01 {
+                ACCENT_EMERALD
+            } else {
+                ACCENT_AMBER
+            },
             &hist.latency,
-            if dsp_ms <= 0.01 { ACCENT_EMERALD } else { ACCENT_AMBER },
+            if !engine_running || dsp_ms <= 0.01 {
+                ACCENT_EMERALD
+            } else {
+                ACCENT_AMBER
+            },
             kpi_w,
             kpi_h,
         );
