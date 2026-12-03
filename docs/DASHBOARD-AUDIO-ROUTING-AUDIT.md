@@ -1,3 +1,6 @@
+> Historical audit (web-console era). The Next.js/Tauri web console and its
+> port-3900 surface were removed completely in v2.3.0; kept for the record.
+
 # Dashboard and Output DSP Audit
 
 **Scope:** Windows desktop audio endpoint discovery, discrete speaker routing,

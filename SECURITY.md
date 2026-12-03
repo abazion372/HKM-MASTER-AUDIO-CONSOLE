@@ -1,34 +1,31 @@
 # Security Policy
 
-## Supported Versions
+## Supported versions
 
-| Version | Supported |
-|---------|-----------|
-| 2.0.x   | Yes (Active Native Broadcast Console — zero open HTTP/WS ports) |
-| 1.4.x   | Security fixes only (Legacy Tauri/Next stack) |
-| < 1.4   | No |
+| Version | Status |
+|---------|--------|
+| 2.3.x   | Active — pure-Rust console (`src-native`), no in-app listening sockets |
+| 2.0.x–2.2.x | Legacy hybrid (native console + web stack) — security fixes only |
+| 1.4.x   | Legacy Tauri/Next stack — security fixes only |
 
-## Reporting a Vulnerability
+## Attack surface (v2.3.0)
 
-**Do not open a public GitHub issue for security vulnerabilities.**
+- **v2.3.0 removed the entire web stack** (Next.js console + HTTP API, bun WebSocket companion relay, Capacitor mobile app). The console now has **zero listening sockets** — there is no HTTP, WebSocket, or RPC server inside the product.
+- The only outbound network surface is the **OBS WebSocket v5 client** (`src-native/src/obs_ws.rs`, connects to OBS on the LAN, challenge-response authenticated, password encrypted at rest with Windows DPAPI) and the **auto-updater** (`src-native/src/updater.rs`, GitHub Releases over TLS, Minisign/Ed25519 signature verification before any install).
+- Loudspeaker/loudness protection is enforced **engine-side** (`rail.rs` mandatory limiter + protective HPF) and cannot be bypassed by console state; the only escape hatch is an explicit `commissioning_override` in the session file, which is logged and never set by UI.
+- Panic fences latch the DSP to silence until an operator re-arms.
 
-Please report privately using one of:
+## Reporting a vulnerability
 
-- GitHub's private vulnerability reporting: **Security tab → Report a vulnerability** on this repository
-- Email the maintainer via the address listed on the GitHub profile (`abazion372`)
+Use the private GitHub vulnerability reporting flow on this repository. Please
+include reproduction steps, affected binary version (About dialog), and whether
+the OBS WebSocket client or updater is involved. Do not open public issues for
+security problems.
 
-Include in your report:
+## Scope
 
-1. A description of the vulnerability and its impact
-2. Steps or proof-of-concept to reproduce it
-3. Affected version(s) (see the app version in the console or `package.json`)
-4. Any suggested remediation
-
-You should receive an acknowledgment within 72 hours. Please avoid public disclosure until a fix is released.
-
-## Scope Notes
-
-- **v2.0.x Native Console (`src-native`)**: Runs offline/local pure-Rust DSP and native GPU console with zero open HTTP/WebSocket ports.
-- **v1.4.x Legacy Web/Tauri Companion**: Binds WebSocket to `127.0.0.1` by default (`HKM_WS_HOST`), verifies desktop identity via per-launch secret or session token, validates HTTP `Host`/`Origin` via middleware, uses strict per-role allowlists blocking remote protection edits, and enforces PIN rate-limiting with constant-time comparisons.
-- Remote companion pairing uses short-lived tokens; token handling weaknesses are in scope.
-- Dependency vulnerabilities (npm/Rust) are in scope and will be patched via dependency bumps.
+- Memory safety issues in the DSP/render path (including `unsafe` blocks — each must carry a `SAFETY` justification)
+- Weaknesses in OBS WebSocket authentication or stored-credential handling
+- Updater signature verification weaknesses
+- CI/signing-key hygiene (private keys must never be committed)
+- Out of scope: OBS itself, the operating system, users' OBS WebSocket passwords shared deliberately

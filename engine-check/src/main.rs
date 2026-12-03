@@ -1,4 +1,4 @@
-#[path = "../../src-tauri/src/engine/mod.rs"]
+#[path = "../../src-native/src/engine/mod.rs"]
 pub mod engine;
 
 fn main() {

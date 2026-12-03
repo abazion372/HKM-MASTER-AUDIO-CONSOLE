@@ -1,7 +1,7 @@
 //! Pure-Rust cryptographic auto-updater for HKM Audio System v2.0.
 //!
 //! Uses the EXACT same GitHub Releases `latest.json` endpoint and Minisign Ed25519
-//! public key as v1.4.2 (`src-tauri/tauri.conf.json`), with zero Tauri/WebView2
+//! public key as v1.4.2 (embedded below as MINISIGN_PUBLIC_KEY), zero WebView2,
 //! overhead:
 //! - Automatic background scan on startup (non-blocking, zero audio-thread impact)
 //! - Manual "Check for Updates" trigger at any time
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Official HKM Releases manifest endpoint (same as v1.4.2 `tauri.conf.json`).
+/// Official HKM Releases manifest endpoint (unchanged since v1.4.2).
 const UPDATE_ENDPOINT: &str =
     "https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/releases/latest/download/latest.json";
 

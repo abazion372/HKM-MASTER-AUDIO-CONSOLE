@@ -1,75 +1,45 @@
 # Contributing to HKM Audio System
 
-Thanks for your interest in improving the HKM Audio System console. This document covers setup, code style, and the pull request process.
+Thank you for helping build a church-audio console that behaves like real FOH hardware.
 
-## Development Setup
+## Ground rules (from the external audit — these are binding)
 
-**Prerequisites**
+1. **Test first.** Write the failing test that demonstrates the gap, then fix it, then keep it in CI.
+2. **Fix the mechanism, not the symptom.** Hiding a control, loosening a clamp, or editing a comment is not a fix.
+3. **Protection is not a user feature.** Anything protecting a loudspeaker, amplifier, hearing or system integrity must not be switchable by the controls that change sound.
+4. **Fail safe by default.** Defaults must be safe on first run; loudness/punch is a user choice.
+5. **Evidence before claims.** "Zero latency", "protected", "real-time safe" require a CI test or a recorded measurement.
+6. **Tests must exercise the real code.**
 
-- [Bun](https://bun.sh) 1.1+ — required (the WebSocket mini-service only runs under Bun)
-- Git
+## Prerequisites
 
-**Steps**
+- Rust stable toolchain (1.77+), `clippy` component
+- Windows 10/11 x64 for audio I/O (the engine core also compiles on Linux via `engine-check/`)
 
-```bash
-git clone https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE.git
-cd HKM-MASTER-AUDIO-CONSOLE
-bun install
-bun run db:generate
-bun run db:push
-bun run dev                        # control surface → http://localhost:3900
-```
-
-The browser build is a UI/control preview. The production audio engine and
-Windows connector discovery run in the Tauri desktop app using the Rust/WASAPI
-backend. See [Physical Output Routing](docs/DISCRETE-JACK-ROUTING.md) before
-changing endpoint or jack-routing behavior.
-
-Optional, for remote-companion features:
+## Development
 
 ```bash
-cd mini-services/audio-ws && bun run dev    # ws://localhost:3030
+cargo run --manifest-path src-native/Cargo.toml          # console (debug)
+cargo test --manifest-path src-native/Cargo.toml -- --test-threads=1
+cargo clippy --manifest-path src-native/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-obs-plugin/Cargo.toml      # OBS plugin
+cargo check --manifest-path engine-check/Cargo.toml       # Linux portability
 ```
 
-## Project Conventions
+CI (`.github/workflows/ci.yml`) runs all of the above plus `cargo-deny` and
+`cargo-audit` supply-chain gates on every push and pull request.
 
-- **Language**: TypeScript 5 in strict mode throughout. No plain JavaScript in `src/`.
-- **Client/server split**: use `use client` / `use server` directives; keep server-only SDK usage (including `z-ai-web-dev-sdk`) in API routes or server modules — never in client components.
-- **APIs**: new endpoints belong under `src/app/api/<namespace>/route.ts` and must return typed JSON responses.
-- **UI**: prefer existing shadcn/ui primitives in `src/components/ui/` before building custom components. Follow the established card alignment/padding conventions (`p-4`/`p-6`, `gap-4`/`gap-6`).
-- **State**: Zustand for client state, TanStack Query for server state, the JSON store (`src/lib/hkm-store.ts`) for shared console state.
-- **Styling**: Tailwind CSS 4 utility classes with the project theme tokens (`bg-background`, `text-primary-foreground`, ...). Avoid hardcoded hex colors.
-- **Data**: the Prisma schema lives in `prisma/schema.prisma`; primitive types only (no arrays). Run `bun run db:push` after schema changes.
-- **Realtime**: companion synchronization uses the WebSocket mini-service in `mini-services/audio-ws`; audio capture, DSP, endpoint enumeration, and rendering use the native Rust engine through Tauri commands.
+## Where things live
 
-## Code Quality
+- **Engine**: `src-native/src/engine/` — graph, strips, rails, io (WASAPI/ASIO), clarity, AFS, analyzer, recorder. Compiled straight into the console binary; no IPC/HTTP on the audio path.
+- **Console UI**: `src-native/src/ui_*.rs` (egui), `state.rs` (persisted session, `%APPDATA%\HKM Audio System\console-v2.json`).
+- **OBS plugin**: `src-obs-plugin/` (independent crate; its shared-memory consumer matches `src-native/src/engine/obs_shm.rs` byte-for-byte).
+- **Version bumps**: `scripts/bump-version.sh <x.y.z>` (pure shell; updates Cargo manifests, lockfile entries and the NSIS default).
 
-Before opening a PR, make sure both pass:
+## Before opening a PR
 
-```bash
-bun run lint    # ESLint — must exit clean
-bun run build   # Next.js production build — must succeed
-```
+1. Ensure both test suites pass locally (dev mode is enough locally; CI also runs release mode).
+2. Ensure clippy is clean with `-D warnings`.
+3. If you touched the DSP path, add/adjust an engine test that proves the behavior (impulse, sweep, or overdrive assertions — see `src-native/src/engine/tests.rs` for the house style).
 
-The CI workflow runs lint on every push and pull request.
-
-## Branching & Commits
-
-- Branch from `main` using a descriptive name: `feat/feedback-detector`, `fix/ws-reconnect`, `docs/api-reference`
-- Commit messages: use the imperative mood and reference the area, e.g. `feat(midi): add mapping import`, `fix(console): correct meter decay`
-
-## Pull Request Process
-
-1. Ensure `bun run lint` and `bun run build` pass locally.
-2. Open a pull request against `main` using the PR template.
-3. Describe what changed and why; link any related issues.
-4. Keep PRs focused — one feature or fix per PR.
-5. Update `CHANGELOG.md` under `[Unreleased]` for user-facing changes.
-
-## Reporting Issues
-
-Use the GitHub issue templates ([bug report](.github/ISSUE_TEMPLATE/bug_report.md) / [feature request](.github/ISSUE_TEMPLATE/feature_request.md)) and include reproduction steps, expected vs. actual behavior, and environment details (OS, Bun version, app version).
-
-## Security Issues
-
-Do not open public issues for security vulnerabilities — follow [SECURITY.md](SECURITY.md).
+Use the GitHub issue templates and include reproduction steps, expected vs. actual behavior, and environment details (OS, app version from the About dialog).

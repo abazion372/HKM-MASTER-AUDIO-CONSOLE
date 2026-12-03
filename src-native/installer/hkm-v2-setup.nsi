@@ -34,8 +34,8 @@ InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-!define MUI_ICON "..\..\src-tauri\icons\icon.ico"
-!define MUI_UNICON "..\..\src-tauri\icons\icon.ico"
+!define MUI_ICON "..\icons\icon.ico"
+!define MUI_UNICON "..\icons\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME} v${APP_VERSION}"
@@ -83,7 +83,7 @@ Section "Install ${APP_NAME} v${APP_VERSION}" SecMain
 
   ; 3) Lay down the ultra-lean pure native 64-bit binary, official icon & OBS plugin
   File "${SRC_EXE}"
-  File "..\..\src-tauri\icons\icon.ico"
+  File "..\icons\icon.ico"
   CreateDirectory "$INSTDIR\obs-plugin"
   SetOutPath "$INSTDIR\obs-plugin"
   File "${SRC_OBS_DLL}"

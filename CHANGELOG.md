@@ -5,6 +5,49 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-03 — External-Audit Gap Closure + Pure-Rust Transition (Next.js Stack Removed Completely)
+
+### External audit verified against the real system state
+
+The external remediation plan (written against the v2.1.5 snapshot) was re-verified
+finding-by-finding against the actual v2.2.0 code with file:line evidence —
+`docs/AUDIT-VS-REALITY.md` holds the full verdict table. 3 findings were already
+closed by v2.2.0 (stale), 8 were genuine; all genuine gaps are fixed here.
+
+### D-1 — Out-of-the-box protection ON (was: limiter off by default)
+
+- Console zone + master limiter defaults `false -> true` at `-0.3 dBFS`; `ProtectionProfile::default()` now `enabled: true` (mandatory rail, min HPF 20 Hz, ceiling cap -0.2 dBFS) — `rail.rs` already forced the limiter through this profile, so fresh sessions could not send above-ceiling signal even with the flag off.
+- Session migration rev 3 re-arms limiters on existing sessions (the only escape hatch remains the explicit `commissioning_override`).
+- Clean-unity reset no longer disarms the master limiter; the `-1.0 dBFS` ceiling drift on reset (boot default was -0.3) is fixed.
+- New tests: engine defaults (`audit_d1_out_of_the_box_defaults_are_safe_on_both_sides` — forced rail limiter even with the zone flag off), console/engine defaults agreement, clean-reset protection, zone factory protection.
+
+### Q-1 — Reference-pure default signal path
+
+- `ClarityModel::default()` is now `reference-pure` (bit-transparent boot). "CLEAN PUNCH" remains a 1-click preset — punch comes from the v2.2.0 PA curve, not from colouring the default session.
+
+### LAT-1/4/6 — Honest latency telemetry (the audit's biggest real gap)
+
+- All console latency readouts (header OLED, Overview DSP tile, DSP panel) now render the ENGINE-REPORTED path latency (`status().reported_latency_ms` = render period + always-on 5 ms rail lookahead). They previously guessed "0.0 ms" from UI flags while the engine ran 5 ms rail lookahead.
+- Per-strip `IN LAT` (ring occupancy + device estimate) on every channel-strip OLED and in Path Processing — the previously dead `FastMeters.channel_latency_ms` telemetry is now rendered.
+- "Zero-Latency (0.0 ms DSP)" toggle relabeled `Stream ZL (PA rails stay 5 ms LA)`; the online toast reports the real engine-path latency.
+- Desktop-loopback disclosure in the DSP panel: loopback adds ~1 OS period (~10 ms) before the DSP path; the alignment pointer (IN DELAY) is shown.
+- **IN DELAY knob (0-250 ms) ported to the native console** — the engine's per-strip dual-tap crossfaded alignment delay existed since v2.2.0 but the knob lived only in the (now removed) web UI.
+
+### LAT-3 — Cushion logic made pure & tested
+
+- `cushion_after_underrun` / `cushion_after_clean_pull` extracted as pure functions (+4 ms/underrun capped 16 ms; -4 ms after 10 s clean pulls) with a dedicated unit test; the dead `db/hkm-state.json` test block was removed with the web state file.
+
+### Pure-Rust transition — Next.js removed completely
+
+The repository is now a **pure Rust project**: one native binary, zero WebView2,
+zero in-console HTTP/WS server, zero JavaScript.
+
+- **Removed completely:** `src/` (Next.js web console + HTTP API), `src-tauri/` (Tauri WebView2 shell, local API server, secret provisioning), `public/`, `prisma/`, `db/`, `mini-services/audio-ws` (bun WebSocket companion relay), `mobile-app/` (Capacitor companion), all web configs (`next.config.ts`, `tsconfig.json`, `tailwind.config.ts`, `postcss.config.mjs`, `components.json`, `eslint.config.mjs`, `bun.lock`, `package.json`, `.env*`, `Caddyfile`), the Node scripts (`prepare-desktop.mjs`, `fetch-bun-server.mjs`, `make-icons.mjs`, `bump-version.mjs` -> pure-shell `scripts/bump-version.sh`), and sandbox-import artifacts (`.zscripts/`, `examples/`, `tests/*.sh`, `agent-ctx/`, `download/`).
+- **Engine moved in-tree:** `src-tauri/src/engine/` -> `src-native/src/engine/` (compiled straight into the console binary; `#[path]` include removed); icons moved to `src-native/icons/`; `engine-check/` retargeted; OBS plugin doc references updated.
+- **Honest consequence documented:** the mobile FOH companion is gone with the web API it depended on — removed rather than left broken; a pure-Rust companion server is the only honest path back (README + AUDIT-VS-REALITY).
+- **CI:** web lint job removed; Rust job keys on the real lockfiles; new `security` job (cargo-deny + cargo-audit on both shipped lockfiles) closes audit H-5; new `engine-portability` Linux check.
+- **Release pipeline:** Node/Bun steps removed; installer signing uses `cargo install tauri-cli --locked` purely as a Minisign/Ed25519 signer utility (build-time tool only — the shipped binary remains zero-Tauri/zero-JS; the pure-Rust updater's `minisign-verify` check is unchanged).
+
 ## [2.2.0] - 2026-12-03 — Full Signal-Path Audit: PA Punch, Real EQ/Crossover Controls, Zero-Creep Input Latency, Pumping Eliminated
 
 ### Final Amplification / Punch (the "no punch vs a real power amp" fixes)

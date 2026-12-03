@@ -23,16 +23,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -94,9 +84,14 @@ jobs:
           & $makensis "/DAPP_VERSION=$ver" "/DSRC_EXE=..\target\release\hkm-audio-system.exe" "/DOUT_FILE=$outFile" "src-native\installer\hkm-v2-setup.nsi"
           if ($LASTEXITCODE -ne 0) { throw "NSIS build failed" }
 
-          bun install
+          # v2.3.0: the JavaScript toolchain is gone with the web stack. The
+          # updater signature stays Minisign/Ed25519 — signing uses the Rust
+          # tauri-cli (cargo install) purely as a signer utility: same key
+          # material (TAURI_SIGNING_PRIVATE_KEY), same signature format the
+          # pure-Rust updater (minisign-verify) already validates.
+          cargo install tauri-cli --locked
           Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PATH -ErrorAction SilentlyContinue
-          bunx tauri signer sign --app-version $ver $outFile
+          cargo tauri signer sign --app-version $ver $outFile
           $sig = (Get-Content "${outFile}.sig" -Raw).Trim()
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
           $url = "https://github.com/abazion372/HKM-MASTER-AUDIO-CONSOLE/releases/download/$tag/$assetName"

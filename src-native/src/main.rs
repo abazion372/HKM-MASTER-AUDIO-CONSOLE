@@ -9,7 +9,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[path = "../../src-tauri/src/engine/mod.rs"]
+// The unified 64-bit native DSP engine lives in-tree at `src/engine/`
+// (moved from the removed src-tauri web shell — v2.3.0 pure-Rust transition).
 pub mod engine;
 
 mod obs_plugin;
@@ -1889,7 +1890,7 @@ impl eframe::App for HkmNativeConsoleApp {
 }
 
 fn load_app_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../../src-tauri/icons/128x128.png");
+    let bytes = include_bytes!("../icons/128x128.png");
     let decoder = png::Decoder::new(std::io::Cursor::new(bytes.as_slice()));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()];

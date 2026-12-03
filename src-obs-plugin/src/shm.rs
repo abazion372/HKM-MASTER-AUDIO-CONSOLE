@@ -1,4 +1,4 @@
-//! Shared Memory Consumer matching `src-tauri/src/engine/obs_shm.rs` byte-for-byte.
+//! Shared Memory Consumer matching `src-native/src/engine/obs_shm.rs` byte-for-byte.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};

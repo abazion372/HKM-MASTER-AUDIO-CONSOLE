@@ -9,7 +9,7 @@ Research sources are listed at the bottom.
 ## Current implementation
 
 The Windows console runs the 12-slot rack in
-[`src-tauri/src/engine/fx.rs`](../src-tauri/src/engine/fx.rs), configured by
+[`src-native/src/engine/fx.rs`](../src-tauri/src/engine/fx.rs), configured by
 [`src/hkm/audio/fx/fxDefinition.ts`](../src/hkm/audio/fx/fxDefinition.ts) and
 the shared input-channel state. The Rust engine applies the fixed pedal order
 below, creates pedal processing lazily, and crossfades engage/bypass changes.
@@ -120,5 +120,5 @@ high-cut 8 kHz / mix 35%, hall decay 1.8–4 s (swell patches up to 7.5).
 - Boss product pages (SD-1, BD-2, CS-3, CH-1, PH-3, TR-2, BF-3, DD-8, RV-6, NS-2): <https://www.boss.info/>
 - EHX Soul Food (Klon-derived) / POG2: <https://www.ehx.com/>
 - MXR Phase 90 / Ten Band EQ: <https://www.jimdunlop.com/>
-- Current native implementation: `src-tauri/src/engine/fx.rs` and `src-tauri/src/engine/strip.rs`.
+- Current native implementation: `src-native/src/engine/fx.rs` and `src-native/src/engine/strip.rs`.
 - Shared pedal parameters and defaults: `src/hkm/audio/fx/fxDefinition.ts`.

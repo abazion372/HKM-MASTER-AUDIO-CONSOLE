@@ -3,7 +3,7 @@
 ## Current audio path
 
 The Windows desktop application runs capture, DSP, and output in the Rust
-engine under `src-tauri/src/engine/`. Windows endpoint I/O is WASAPI. The
+engine under `src-native/src/engine/`. Windows endpoint I/O is WASAPI. The
 WebView sends control parameters and receives meters; audio samples do not
 travel through a Web Audio worklet or a JavaScript output graph. The browser
 build is a control-surface preview and does not run the native real-time

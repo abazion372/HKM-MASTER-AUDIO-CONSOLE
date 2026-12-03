@@ -3,44 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'db/hkm-state.json'
-      - '**.md'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - 'db/hkm-state.json'
 
 jobs:
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Generate Prisma client
-        run: bun run db:generate
-
-      - name: Run ESLint
-        run: bun run lint
-
-      - name: TypeScript typecheck
-        run: bunx tsc --noEmit
-
   rust-engine:
     name: Rust Engine & Native Console (Windows)
     runs-on: windows-latest
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
@@ -57,7 +28,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-native/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('src-native/Cargo.lock', 'src-tauri/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-native/Cargo.lock', 'src-obs-plugin/Cargo.lock') }}
 
       - name: Clippy (all targets, deny warnings)
         run: |
@@ -73,3 +44,41 @@ jobs:
         run: |
           cargo test --release --manifest-path src-obs-plugin/Cargo.toml
           cargo test --release --manifest-path src-native/Cargo.toml -- --test-threads=1
+
+  # Cross-platform compile check: the engine module must build outside Windows
+  # (cfg-gated backends) so the pure-Rust core stays portable.
+  engine-portability:
+    name: Engine Portability Check (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile engine-check (cfg-gated non-Windows build)
+        run: cargo check --manifest-path engine-check/Cargo.toml
+
+  # H-5 residual (external audit): supply-chain gates. Advisories fail the build
+  # for the crates that actually ship in the console and the OBS plugin.
+  security:
+    name: Supply Chain (cargo-deny + cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-deny & cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: cargo-deny (licenses, advisories, sources)
+        run: |
+          cargo deny --manifest-path src-native/Cargo.toml check --hide-inclusion-graph advisories bans licenses sources
+
+      - name: cargo-audit (RustSec advisories)
+        run: |
+          cargo audit --file src-native/Cargo.lock --deny warnings
+          cargo audit --file src-obs-plugin/Cargo.lock --deny warnings
