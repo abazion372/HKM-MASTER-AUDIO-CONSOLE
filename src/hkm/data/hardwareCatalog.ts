@@ -585,10 +585,13 @@ export const CLARITY_PROFILES: Record<
       focusPct: 38,
       airSilkPct: 35,
       deepBassPct: 30,
-      gluePct: 35,
+      // Glue + loudness-match OFF by default (CLEAN PUNCH, matching the native app):
+      // 3 parallel glue comps + a loudness-match trim chasing the true-peak limiter
+      // used to ship ON — 5 stacked gain-modulators breathing against each other.
+      gluePct: 0,
       spacePct: 35,
       smallSpeakerGuard: false,
-      autoLoudnessMatch: true,
+      autoLoudnessMatch: false,
     },
   },
   'pc-speaker-pro': {
@@ -670,7 +673,9 @@ export const DEFAULT_DSP_CONFIG: DspConfig = {
   },
   limiter: {
     enabled: true,
-    ceilingDb: -1.0,
+    // Full-scale hot PA ceiling (was -1.0 dBFS: ~12% of DAC voltage forfeited
+    // before the amp ever saw signal — the "no punch vs real power amp" cause #1).
+    ceilingDb: -0.3,
     releaseMs: 80,
   },
   gate: {
@@ -834,7 +839,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
         { id: 'eq-5', label: 'Sibilance Guard', enabled: true, type: 'peaking', frequency: 6200, gainDb: -2.0, q: 3.5 },
         { id: 'eq-6', label: 'Air Shelf', enabled: true, type: 'highshelf', frequency: 11000, gainDb: 1.5, q: 0.7 },
       ],
-      compressor: { enabled: true, thresholdDb: -21, ratio: 3.8, attackMs: 8, releaseMs: 120, makeupDb: 3.5 },
+      compressor: { enabled: true, thresholdDb: -21, ratio: 3.8, attackMs: 8, releaseMs: 120, makeupDb: 2.0 },
       gate: { enabled: true, thresholdDb: -46, rangeDb: -20 },
       clarity: { ...CLARITY_PROFILES['broadcast-voice'].config },
     },
@@ -953,8 +958,8 @@ export const SERVICE_PRESETS: ServicePreset[] = [
     dsp: {
       ...DEFAULT_DSP_CONFIG,
       hpfHz: 40,
-      limiter: { enabled: true, ceilingDb: -1.5, releaseMs: 35 },
-      compressor: { enabled: true, thresholdDb: -14, ratio: 3.5, attackMs: 15, releaseMs: 130, makeupDb: 2.0 },
+      limiter: { enabled: true, ceilingDb: -1.5, releaseMs: 90 },
+      compressor: { enabled: true, thresholdDb: -14, ratio: 3.5, attackMs: 15, releaseMs: 130, makeupDb: 1.5 },
       clarity: { ...CLARITY_PROFILES['live-worship'].config },
     },
     broadcastDsp: {
@@ -979,7 +984,7 @@ export const SERVICE_PRESETS: ServicePreset[] = [
     dsp: {
       ...DEFAULT_DSP_CONFIG,
       hpfHz: 85,
-      compressor: { enabled: true, thresholdDb: -19, ratio: 4.0, attackMs: 10, releaseMs: 110, makeupDb: 3.5 },
+      compressor: { enabled: true, thresholdDb: -19, ratio: 4.0, attackMs: 10, releaseMs: 110, makeupDb: 2.0 },
       clarity: { ...CLARITY_PROFILES['broadcast-voice'].config },
     },
     broadcastDsp: {
@@ -1036,11 +1041,11 @@ export const DEFAULT_SPEAKER_ZONES: SpeakerZone[] = [
     polarityInverted: false,
     crossoverHz: 90,
     crossoverSlope: 'LR24',
-    limiterDb: -1.0,
+    limiterDb: -0.3,
     eqEnabled: true,
     eqBands: createDefaultOutputEqBands('zone-front-main'),
     crossover: createDefaultOutputCrossover('main-lr', 90, 'LR24'),
-    amp: createDefaultOutputAmp(-1.0),
+    amp: createDefaultOutputAmp(-0.3),
     hardwareOutput: 'Follows Main PA',
   },
 ];

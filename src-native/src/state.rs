@@ -618,7 +618,7 @@ impl ZoneModel {
             super_bass_mode: 2,
             super_bass_hpf_hz: 28.0,
             limiter_enabled: false,
-            limiter_ceiling_db: -1.0,
+            limiter_ceiling_db: -0.3,
             standby: false,
             hardware_output_id: dev.id.clone(),
             routed_enabled: is_primary,
@@ -1523,7 +1523,7 @@ impl Default for ConsoleState {
             comp_release_ms: 140.0,
             comp_makeup_db: 0.0,
             limiter_enabled: false,
-            limiter_ceiling_db: -1.0,
+            limiter_ceiling_db: -0.3,
             limiter_release_ms: 80.0,
             zero_latency_mode: true,
             geq31_enabled: false,
@@ -2506,6 +2506,9 @@ impl ConsoleState {
                     amp: Some(OutputAmpConfig {
                         limiter_enabled: z.limiter_enabled,
                         limiter_ceiling_db: z.limiter_ceiling_db,
+                        // Decoupled rail release (never identical to the master limiter's
+                        // time constants — cascaded identical limiters double-duck).
+                        limiter_release_ms: 90.0,
                         standby: z.standby,
                     }),
                     hardware_output_id: if !active_route || z.hardware_output_id.is_empty() {

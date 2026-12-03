@@ -19,6 +19,8 @@ pub const MAX_STRIPS: usize = 64;
 pub const MAX_RAILS: usize = 32;
 pub const MAX_BUSES: usize = 4;
 pub const MAX_MUTE_GROUPS: usize = 4;
+/// Maximum simultaneous capture feeds (mic/loopback/process-loopback/virtual-cable).
+pub const MAX_FEEDS: usize = 16;
 /// Waveform ring for FFT analysis (pre & post master), in stereo frames.
 pub const ANALYSIS_FRAMES: usize = 4096;
 
@@ -191,6 +193,10 @@ pub struct StripMeters {
     pub peak_db: [AtomicU32; MAX_STRIPS],
     pub comp_gr_db: [AtomicU32; MAX_STRIPS],
     pub noise_floor_db: [AtomicU32; MAX_STRIPS],
+    /// Live input pipeline latency (ms, f32 bit-packed) per strip — ring
+    /// occupancy + device-side estimate, published by the render thread.
+    /// 0.0 = ASIO-direct hardware input (0 ms engine-side) or unbound strip.
+    pub latency_ms: [AtomicU32; MAX_STRIPS],
     pub active: [AtomicBool; MAX_STRIPS],
     pub count: AtomicU32,
     pub strip_ids: std::sync::Mutex<Vec<String>>,
@@ -203,6 +209,7 @@ impl StripMeters {
             peak_db: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(-96.0))),
             comp_gr_db: std::array::from_fn(|_| AtomicU32::new(0)),
             noise_floor_db: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(-96.0))),
+            latency_ms: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(0.0))),
             active: std::array::from_fn(|_| AtomicBool::new(false)),
             count: AtomicU32::new(0),
             strip_ids: std::sync::Mutex::new(Vec::new()),
@@ -264,6 +271,10 @@ pub struct SharedMeters {
     pub strips: StripMeters,
     pub buses: BusMeters,
     pub rails: RailMeters,
+    /// Per-feed input pipeline latency (ms, f32 bit-packed): ring occupancy +
+    /// device-side estimate, written by the render thread each pull. Index is the
+    /// render-loop feed slot (mapped to strips via `hardware_input_id` bindings).
+    pub feed_latency_ms: [AtomicU32; MAX_FEEDS],
     // master fast meters
     pub pre_rms_db: AtomicU32,
     pub pre_peak_db: AtomicU32,
@@ -294,6 +305,7 @@ impl SharedMeters {
             strips: StripMeters::new(),
             buses: BusMeters::new(),
             rails: RailMeters::new(),
+            feed_latency_ms: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(0.0))),
             pre_rms_db: AtomicU32::new(f32_to_bits(-96.0)),
             pre_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
             post_rms_db: AtomicU32::new(f32_to_bits(-96.0)),

@@ -432,8 +432,10 @@ impl MasterChain {
             .set_delay_sec((x.high.delay_ms / 1000.0).clamp(0.0, 0.2) as f32, 0.025);
 
         // Master output gain (per-sample smoothed)
+        // Clamp extended to +12 dB to match the console UI (the old +6 dB engine clamp
+        // left the top half of the BUS OUT knob dead — operators cranked it for nothing).
         self.base_master_gain =
-            db_to_gain_f32(dsp.master_output_gain_db.clamp(-36.0, 6.0) as f32);
+            db_to_gain_f32(dsp.master_output_gain_db.clamp(-36.0, 12.0) as f32);
         self.master_out.set_target(self.base_master_gain);
 
         // Single clean mastering True-Peak Limiter (0.00 ms out-of-box when zero_latency = true!)
@@ -620,6 +622,11 @@ impl MasterChain {
         }
 
         // Stage 2B: HKM Clarity Kitchen (Dynamic EQ, Transient Focus, Air/Bass, 3-Band Glue, Space)
+        // Loudness-match must never chase a downstream true-peak limiter into a slow
+        // positive-feedback boost loop (whole-program 0.3-1 Hz breathing — `P-3` fix):
+        // freeze the boost side at unity whenever limiting runs downstream of clarity.
+        self.clarity
+            .set_loudness_boost_locked(defer_limiter_to_zone || self.limiter.is_enabled());
         self.clarity.process_block(&mut self.wet);
 
         // Stage 3: Bus Compressor + Per-sample smoothed makeup gain

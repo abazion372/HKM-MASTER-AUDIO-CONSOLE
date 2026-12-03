@@ -12,7 +12,7 @@ Unicode true
 
 !define APP_NAME "HKM Audio System"
 !ifndef APP_VERSION
-  !define APP_VERSION "2.1.5"
+  !define APP_VERSION "2.2.0"
 !endif
 !define APP_PUBLISHER "HKM Audio Systems"
 !define APP_EXE "hkm-audio-system.exe"

@@ -60,6 +60,9 @@ pub struct FastMeters {
     pub channel_rms_db: Vec<f32>,
     pub channel_peak_db: Vec<f32>,
     pub channel_comp_gr_db: Vec<f32>,
+    /// Live input pipeline latency per channel (ms). 0 = ASIO-direct or unbound;
+    /// feeds publish ring occupancy + device-side estimate each render pull.
+    pub channel_latency_ms: Vec<f32>,
     pub master_gr_db: f32,
     pub limiter_gr_db: f32,
     pub stream_rms_db: f32,
@@ -866,10 +869,15 @@ impl NativeEngine {
         let live_err = self.plane.get_status().last_error;
         let sr = running.primary.info.sample_rate.max(8_000);
         let period_ms = (running.primary.info.period_frames as f32 / sr as f32) * 1000.0;
-        // Exact algorithmic latency: 0.0 ms out-of-the-box (zero_latency=true),
-        // or 5.0 ms only if optional mastering lookahead is explicitly enabled!
+        // Exact algorithmic latency: PA rail limiters now ALWAYS run the 5 ms
+        // lookahead mastering curve (punch-preserving; rail feeds only), so the
+        // +5 ms applies whenever any zone rail exists — the master limiter's
+        // zero_latency flag only governs the rare no-rail (stream-only) case.
         let cfg_snap = self.plane.load_config();
-        let dsp_la_ms = if cfg_snap.dsp.bypassed || cfg_snap.dsp.limiter.zero_latency {
+        let has_rails = !cfg_snap.zones.is_empty();
+        let dsp_la_ms = if cfg_snap.dsp.bypassed
+            || (!has_rails && cfg_snap.dsp.limiter.zero_latency)
+        {
             0.0
         } else {
             5.0
@@ -1286,10 +1294,12 @@ impl NativeEngine {
         let mut channel_rms = Vec::with_capacity(strip_count);
         let mut channel_peak = Vec::with_capacity(strip_count);
         let mut channel_gr = Vec::with_capacity(strip_count);
+        let mut channel_latency = Vec::with_capacity(strip_count);
         for i in 0..strip_count {
             channel_rms.push(m.strips.read_rms(i));
             channel_peak.push(m.strips.read_peak(i));
             channel_gr.push(f(&m.strips.comp_gr_db[i]));
+            channel_latency.push(f(&m.strips.latency_ms[i]));
         }
         let mut rails = HashMap::new();
         let zone_ids = self
@@ -1329,6 +1339,7 @@ impl NativeEngine {
             channel_rms_db: channel_rms,
             channel_peak_db: channel_peak,
             channel_comp_gr_db: channel_gr,
+            channel_latency_ms: channel_latency,
             master_gr_db: f(&m.master_gr_db),
             limiter_gr_db: f(&m.limiter_gr_db),
             stream_rms_db: f(&m.stream_rms_db),

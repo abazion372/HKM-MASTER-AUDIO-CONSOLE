@@ -750,11 +750,11 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
           <div className="flex items-center justify-around pt-1">
             <RotaryKnob
               label="CEILING"
-              value={Number.isFinite(dsp.limiter.ceilingDb) ? dsp.limiter.ceilingDb : -1}
+              value={Number.isFinite(dsp.limiter.ceilingDb) ? dsp.limiter.ceilingDb : -0.3}
               min={-12}
-              max={0}
-              step={0.2}
-              defaultValue={-1}
+              max={-0.3}
+              step={0.1}
+              defaultValue={-0.3}
               unit="dB"
               size={54}
               accent="red"
@@ -769,9 +769,9 @@ export const StageMainDspRack: React.FC<StageMainDspRackProps> = ({
             <RotaryKnob
               label="RELEASE"
               value={Number.isFinite(dsp.limiter.releaseMs) ? dsp.limiter.releaseMs : 80}
-              min={10}
+              min={40}
               max={500}
-              step={10}
+              step={5}
               defaultValue={80}
               unit="ms"
               size={54}

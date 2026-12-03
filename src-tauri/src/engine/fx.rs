@@ -371,7 +371,9 @@ struct FxComp {
 
 impl FxComp {
     fn new(blend: f32, threshold: f32, ratio: f32, attack_ms: f32, release_ms: f32, makeup_db: f32) -> Self {
-        let mut comp = Compressor::new(nominal_fs());
+        // 80 Hz sidechain HPF: the pedal comp no longer ducks on every bass note
+        // (full-band detection was pumping the whole FX chain at note rate).
+        let mut comp = Compressor::new_with_sidechain_hpf(nominal_fs(), Some(80.0));
         comp.set_params(threshold, 12.0, ratio, attack_ms / 1000.0, release_ms / 1000.0, RAMP_TAU);
         comp.set_enabled(true);
         FxComp {

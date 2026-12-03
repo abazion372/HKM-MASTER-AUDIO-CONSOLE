@@ -438,7 +438,11 @@ impl AfsEngine {
                         if existing.bypassed || existing.retrigger_cooldown_sec > 0.0 {
                             continue;
                         }
-                        existing.cut_db = (existing.cut_db - 3.0).max(max_depth);
+                        // Slew-limited deepening (was a hard -3 dB step per retrigger —
+                        // audible "wa-wa" hollowing on held notes): 1.5 dB per retrigger
+                        // event (>= 180 ms apart) still reaches full depth in ~2 s of
+                        // persistent ring while staying imperceptible per step.
+                        existing.cut_db = (existing.cut_db - 1.5).max(max_depth);
                         existing.quiet_sec = 0.0;
                         existing.retrigger_cooldown_sec = 0.18;
                         self.last_caught_hz = Some(existing.freq_hz);

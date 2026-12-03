@@ -175,6 +175,15 @@ export interface InputChannel {
   /** Categorized input source group for Stage 1 (Audio Inputs). */
   inputCategory?: InputSourceCategory;
   /**
+   * Input latency alignment delay (ms, 0..=250). Delays THIS strip so faster
+   * sources (ASIO-direct mics) sit on the same timeline as slower feeds
+   * (loopback / process-loopback / virtual-cable / resampled inputs).
+   * The channel meter's live "IN LAT" readout (ring occupancy + device
+   * estimate) tells you exactly how much to dial in — or read the slowest
+   * input and delay the others to match.
+   */
+  inputDelayMs?: number;
+  /**
    * Per-channel guitar/instrument FX rack (pedalboard). Absent on older
    * sessions — normalized to the default (all bypassed) state on hydration.
    */
@@ -377,7 +386,29 @@ export interface BroadcastDspConfig {
   avSyncOffsetMs: number;
 }
 
-export type CrossoverSlopeType = 'LR24' | 'LR12';
+/**
+ * Full pro-audio crossover slope & alignment library (6-48 dB/oct across
+ * Linkwitz-Riley, Butterworth, and Bessel) — matches the Rust engine's
+ * 15-variant `OutputCrossoverSlope` exactly (each one is real & tested).
+ * NOTE: LR12 (12 dB/oct LR2) is NOT phase-coherent when two rails split at
+ * the same frequency — invert polarity on the high rail when using it.
+ */
+export type CrossoverSlopeType =
+  | 'BW6'
+  | 'LR12'
+  | 'BW12'
+  | 'BS12'
+  | 'BW18'
+  | 'BS18'
+  | 'LR24'
+  | 'BW24'
+  | 'BS24'
+  | 'LR36'
+  | 'BW36'
+  | 'BS36'
+  | 'LR48'
+  | 'BW48'
+  | 'BS48';
 
 export interface OutputCrossoverConfig {
   enabled: boolean;
@@ -393,6 +424,8 @@ export interface OutputAmpConfig {
   standby: boolean;
   limiterEnabled: boolean;
   limiterCeilingDb: number;
+  /** Per-zone limiter release (ms, 35..=500). Decoupled from the master limiter so cascaded stages never share identical time constants. */
+  limiterReleaseMs?: number;
 }
 
 export interface OutputRailTelemetry {

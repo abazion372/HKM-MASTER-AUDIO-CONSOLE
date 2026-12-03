@@ -593,8 +593,8 @@ const TopBarInner: React.FC<TopBarProps> = ({
                     <input
                       type="range"
                       min={-12}
-                      max={0}
-                      step={0.5}
+                      max={-0.3}
+                      step={0.1}
                       disabled={consoleLocked}
                       value={dsp.limiter.ceilingDb}
                       onChange={(e) =>

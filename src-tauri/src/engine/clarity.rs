@@ -142,6 +142,11 @@ pub struct ClarityKitchen {
     space: Smoother,
     small_speaker_guard: bool,
     auto_loudness_match: bool,
+    /// When `true`, the loudness-match trim may ATTENUATE but never BOOST past unity.
+    /// Set by MasterChain whenever a true-peak limiter runs downstream: boosting
+    /// into a limiter that then ducks the output is a slow positive-feedback loop
+    /// (whole-program 0.3-1 Hz breathing — the classic "clarity pumping" artifact).
+    loudness_boost_locked: bool,
 
     // Stage 1: Small-speaker excursion guard (48 Hz Butterworth HPF)
     speaker_hpf: SmoothBiquad,
@@ -267,6 +272,7 @@ impl ClarityKitchen {
             space: Smoother::new(0.0, PARAM_TAU),
             small_speaker_guard: false,
             auto_loudness_match: true,
+            loudness_boost_locked: false,
 
             speaker_hpf,
 
@@ -472,6 +478,12 @@ impl ClarityKitchen {
         if self.small_speaker_guard {
             self.speaker_hpf.set(48.0, BW_Q, 0.0, PARAM_TAU);
         }
+    }
+
+    /// Freeze the loudness-match boost side at unity (set when a true-peak
+    /// limiter runs downstream of the Clarity stage).
+    pub fn set_loudness_boost_locked(&mut self, locked: bool) {
+        self.loudness_boost_locked = locked;
     }
 
     /// Clear all internal filter & envelope states cleanly (called right before
@@ -950,9 +962,11 @@ impl ClarityKitchen {
                 if p_out > 6.3e-5 && self.loud_in_sq > 6.3e-5 {
                     self.loud_out_sq = sanitize_f64(k_c * self.loud_out_sq + (1.0 - k_c) * p_out);
                     // Subtle gain trim only (clamp [0.90, 1.25]) so strong vocals never duck the mix!
+                    // With a downstream limiter the boost side is frozen at unity (`P-3` fix):
+                    // the trim may still attenuate, but can never push INTO the limiter.
                     let ratio = (self.loud_in_sq / self.loud_out_sq.max(1e-9))
                         .sqrt()
-                        .clamp(0.90, 1.25);
+                        .clamp(0.90, if self.loudness_boost_locked { 1.0 } else { 1.25 });
                     self.loud_trim_lin = trim_c * self.loud_trim_lin + (1.0 - trim_c) * ratio;
                 }
                 ol *= self.loud_trim_lin;

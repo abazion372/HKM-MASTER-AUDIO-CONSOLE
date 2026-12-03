@@ -231,7 +231,8 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
           q(prev.masterGrDb) === q(next.masterGrDb) &&
           arrEq(prev.channelRmsDb, next.channelRmsDb) &&
           arrEq(prev.channelPeakDb, next.channelPeakDb) &&
-          arrEq(prev.channelCompGrDb, next.channelCompGrDb)
+          arrEq(prev.channelCompGrDb, next.channelCompGrDb) &&
+          arrEq(prev.channelLatencyMs, next.channelLatencyMs)
         ) {
           return prev;
         }
@@ -352,6 +353,11 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
       : engineRunning && chLvl && Number.isFinite(chLvl.peakDb)
         ? chLvl.peakDb
         : -96;
+  // Live input pipeline latency for the active channel (ring occupancy + device estimate).
+  const chLatencyMs =
+    engineRunning && fastMeters && activeChannelArrayIndex >= 0
+      ? fastMeters.channelLatencyMs?.[activeChannelArrayIndex]
+      : undefined;
   // Pre-fader / pre-mute live input meter — ALWAYS shows incoming audio even while channel is muted!
   const chMeterPct = engineRunning
     ? Math.max(0, Math.min(100, ((chRms + 60) / 60) * 100))
@@ -871,6 +877,42 @@ export const StageMixingConsole: React.FC<StageMixingConsoleProps> = ({
                       }
                       onChange={(next) => onUpdateChannel(activeChannel.id, { pan: next })}
                     />
+                    <div className="w-10 h-px bg-[#1E2A3A]" />
+                    <RotaryKnob
+                      label="IN DELAY"
+                      value={
+                        typeof activeChannel.inputDelayMs === 'number' &&
+                        Number.isFinite(activeChannel.inputDelayMs)
+                          ? activeChannel.inputDelayMs
+                          : 0
+                      }
+                      min={0}
+                      max={250}
+                      step={1}
+                      defaultValue={0}
+                      unit="ms"
+                      size={44}
+                      accent="amber"
+                      disabled={locked}
+                      formatValue={(v) => (v < 0.5 ? 'OFF' : `${Math.round(v)} ms`)}
+                      onChange={(next) => onUpdateChannel(activeChannel.id, { inputDelayMs: next })}
+                    />
+                    <div className="font-mono text-[7px] leading-tight text-center">
+                      <span className="text-slate-500">LIVE </span>
+                      <span
+                        className={
+                          typeof chLatencyMs === 'number' && chLatencyMs > 20
+                            ? 'text-amber-300 font-bold'
+                            : 'text-teal-300'
+                        }
+                      >
+                        {typeof chLatencyMs === 'number' && Number.isFinite(chLatencyMs)
+                          ? `${chLatencyMs.toFixed(1)} ms`
+                          : '—'}
+                      </span>
+                      <br />
+                      <span className="text-slate-600">IN LATENCY</span>
+                    </div>
                   </div>
                 </div>
 

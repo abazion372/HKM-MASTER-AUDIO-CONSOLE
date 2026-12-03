@@ -5,6 +5,43 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-03 — Full Signal-Path Audit: PA Punch, Real EQ/Crossover Controls, Zero-Creep Input Latency, Pumping Eliminated
+
+### Final Amplification / Punch (the "no punch vs a real power amp" fixes)
+
+- **Full-scale output ceilings:** default limiter ceilings raised `-1.0 -> -0.3 dBFS` (master + every zone amp + ProtectionProfile cap aligned `-0.5 -> -0.2 dBFS`). The old policy, combined with a hidden `x0.985` engine-internal margin, hard-capped the DAC at ~`-1.14 dBFS` — ~12% of full-scale voltage silently forfeited before the power amp ever saw signal. The hidden `x0.985` margin is removed (the tanh soft-knee already prevents overshoot).
+- **PA rails always run the 5 ms lookahead mastering curve:** the old zero-latency limiter mode reacted AFTER the first half-cycle of every kick/snare attack was already shaved — the literal definition of missing punch. 5 ms of feed-forward delay is inaudible on a PA feed; `reportedLatencyMs` and `GraphValidator` now honestly report it.
+- **Punch envelope retune:** limiter hold is mode-aware (18 ms in zero-latency mode for 55 Hz ripple-free bass; 5 ms in lookahead mode), and the slow-release envelope dropped from `2.2x release (capped 260 ms)` to `1.5x (capped 150 ms)` — brief peaks now recover BETWEEN hits at music tempos instead of holding the whole mix down ~200 ms per hit.
+- **Per-zone limiter release (`limiterReleaseMs`, default 90 ms):** rail limiters no longer share the master limiter's exact time constants; the Amp Rack exposes a release control (35..500 ms).
+- **Master BUS OUT clamp extended to +12 dB** (was +6 in the engine while the UI knob went to +12 — the top half of the knob was dead).
+- **CLIP LED now lights on sustained gain reduction** (>=3 dB held >=21 ms) — the old LED only lit at -0.2 dBFS peak, so 8 dB of steady limiter riding showed as "clean".
+- **SuperBass sub cushion** no longer compresses the sub band while the boost is idle, and its knee moved `-1.9 -> -0.9 dBFS` headroom.
+
+### EQ / Crossover — Real Controls
+
+- **REAL bypass for cut-type EQ bands (was cosmetic):** the 20-band zone EQ only zeroed `gain_db` on BAND OFF / zone EQ BYPASS — highpass/lowpass/notch/allpass bands kept filtering (gain is unused by design in cut types). Bands now crossfade through the true bypass path (mirroring the master chain), fixing both the per-band OFF toggle and the zone-level EQ BYPASS switch.
+- **Full 15-slope crossover library in the UI:** the engine implements 6-48 dB/oct Linkwitz-Riley/Butterworth/Bessel (BW6..BS48) — all real & tested — but the UI exposed only LR12/LR24. The Crossover Rack now offers all 15, preserves them on session hydration (the old normalization silently rewrote any non-LR12 slope to LR24), and warns that LR12 is not phase-coherent across a 2-way split (invert the high rail).
+- **Knob ranges aligned to engine clamps:** EQ Q `0.3-14 -> 0.2-18`, HPF cutoff max `4k -> 12k`, LPF min `80 -> 40 Hz`, master CEILING range `-12..0 -> -12..-0.3`, rail CEILING to `-24..-0.2`, RELEASE min `10 -> 40 ms`.
+- **Honest help desk:** removed claims of a 31-band GEQ sub-view and a standalone MATRIX module that don't exist (both remain engine-real, UI-pending).
+
+### Input Latency — Zero-Creep, Aligned, Measured
+
+- **Glitch-guard cushion now decays:** after any underrun a feed's prebuffer gate grows +4 ms (max 16 ms) and STAYED there forever — one transient OS stall permanently raised that input's latency while other inputs stayed put (inputs drifted apart mid-session: "sometimes some inputs come with latency"). After 10 s of clean pulls it now shrinks back -4 ms per step.
+- **Per-strip input delay compensation (`inputDelayMs`, 0-250 ms):** dual-tap crossfading `DelayLine` per strip (pre-preamp) with a new IN DELAY knob in the channel editor — delay fast sources (ASIO-direct mics) to match slower feeds (loopback/process-loopback/virtual cable) so all inputs land on one timeline.
+- **Live per-channel input latency telemetry:** the render thread publishes ring occupancy + a device-side open-time estimate per feed; the console shows a live "IN LATENCY" readout per channel (amber when > 20 ms). 0.0 ms = ASIO-direct.
+- **Process loopback uses the device-minimum buffer first** (old attempt order requested 20 ms first — structurally lagging loopback 20-40 ms behind mic paths).
+- **SRC staging latency cut ~2 ms** for mismatched-rate devices (staging chunk `128 -> 32` frames).
+- **ASIO-primary WASAPI feeds are prebuffer-paced** (8 ms gate, no more 0-10 ms occupancy sawtooth jitter) and all pacing targets in ASIO mode now agree on one 8 ms figure (ring PLL target, prebuffer gate, overrun trim).
+
+### Pumping Eliminated (zero quality loss from gatekeeping)
+
+- **Single-limit guarantee:** the master limiter now ALWAYS defers to per-rail limiters whenever any physical rail exists. The old all-or-nothing rule silently re-engaged the master limiter (identical 80 ms constants) whenever ONE zone had its limiter off — two cascaded duckers = audible double-duck. Every rail limiter instance, enabled or not, still applies the non-defeatable memoryless DAC safety ceiling.
+- **Loudness-match / limiter feedback loop severed:** the clarity auto-loudness trim froze its boost side at unity whenever a true-peak limiter runs downstream (the old loop: limiter ducks -> trim boosts +1.9 dB -> limiter ducks more = whole-program 0.3-1 Hz breathing).
+- **Web default clarity = CLEAN PUNCH:** `studio-clarity` ships glue 0% and loudness-match OFF (matching the native app) instead of 3 parallel glue comps + loudness-match + 2 limiters fighting over the same peaks.
+- **80 Hz sidechain HPFs on channel-strip and FX-pedal compressors** (master/mix-bus already had them) — bass-heavy channels no longer modulate full-band gain at note rate.
+- **AFS notch deepening is slew-limited** (1.5 dB per retrigger instead of hard -3 dB steps — no more "wa-wa" hollowing on held notes).
+- **Service presets de-stacked:** Youth limiter release `35 -> 90 ms`; comp makeup trimmed (3.5 -> 2.0 / 2.0 -> 1.5 dB) so comp+makeup peaks stop slamming straight into the limiter.
+
 ## [2.1.5] - 2026-12-02 — External Audit Remediation & Low-Latency IAudioClient3 Overhaul
 
 ### Security & Safety (`HKM-001`..`HKM-015`, `N-1`..`N-5`, `R-1`, `M-2`..`M-5`)

@@ -8,9 +8,11 @@
 //! - **Capture threads** (one per bound input, including per-app & desktop-all
 //!   Windows ProcessLoopback):
 //!   - Matched rates (`from_rate == to_rate`): 1:1 bit-exact zero-CPU pass-through
-//!     inside a generous `[16 ms, 46 ms]` deadband around a `30 ms` target, with
-//!     an imperceptible (±0.06%) Cubic Hermite micro-drift trimmer ONLY if quartz
-//!     clocks drift outside deadband (negative-feedback stable PLL!).
+//!     with a negative-feedback occupancy PLL holding each feed's ring at the
+//!     primary render mode's target (4 ms exclusive / 8 ms IAudioClient3
+//!     shared-ll / 14 ms legacy shared) inside a tight [0.5 ms, 2 ms] deadband,
+//!     with an imperceptible (±0.06%) Cubic Hermite micro-drift trimmer ONLY if
+//!     quartz clocks drift outside deadband (negative-feedback stable PLL!).
 //!   - Mismatched rates (`44.1k <-> 48k`): `rubato::SincFixedIn` with corrected
 //!     negative-feedback drift-PLL (`<= 1 Hz` updates, `±0.2%` cap).
 //!   - Fixed 24-bit signed PCM sign extension + full `I24In32` support!
@@ -142,11 +144,17 @@ pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     consumer: Option<rtrb::Consumer<(f32, f32)>>,
+    /// Device-side latency estimate (ms), published at feed open time from the
+    /// endpoint mode + buffer/period sizes + resampler path.
+    pub device_latency_ms: u32,
 }
 
 pub struct CaptureWorker {
     pub binding_id: String,
     pub consumer: Option<rtrb::Consumer<(f32, f32)>>,
+    /// Device-side latency estimate (ms) carried into the render thread for
+    /// per-strip input-latency telemetry.
+    pub device_latency_ms: u32,
 }
 
 impl CaptureHandle {
@@ -162,6 +170,7 @@ impl CaptureHandle {
         CaptureWorker {
             binding_id: self.binding_id.clone(),
             consumer: self.consumer.take(),
+            device_latency_ms: self.device_latency_ms,
         }
     }
 }
@@ -684,6 +693,26 @@ struct OpenStream {
     mode: &'static str,
 }
 
+/// Rough device-side input latency estimate (ms): endpoint buffer residence +
+/// Windows engine mix period for shared/loopback paths, plus the synchronous
+/// resampler's staging + sinc group delay when the device rate differs from
+/// the engine rate. Published once at feed-open time into `CaptureHandle` so
+/// the render thread can report per-strip input pipeline latency.
+#[cfg(windows)]
+fn estimate_device_latency_ms(s: &OpenStream, engine_rate: u32) -> u32 {
+    let rate = s.format.sample_rate.max(1) as f64;
+    let buf_ms = s.buffer_frames as f64 * 1000.0 / rate;
+    let period_ms = s.period_frames as f64 * 1000.0 / rate;
+    let base = match s.mode {
+        "exclusive" => buf_ms * 0.5,
+        "shared-ll" => period_ms * 1.5,
+        "process-loopback" => buf_ms * 0.5 + 15.0,
+        _ => buf_ms * 0.5 + 10.0, // "shared" / "shared-poll": Windows engine mix period + app buffer
+    };
+    let src_ms = if s.format.sample_rate != engine_rate { 1.4 } else { 0.0 };
+    (base + src_ms).clamp(0.0, 200.0).round() as u32
+}
+
 #[cfg(windows)]
 fn waveformat_to_device(fmt: &wasapi::WaveFormat) -> DeviceFormat {
     let sub = fmt.get_subformat().unwrap_or(wasapi::SampleType::Float);
@@ -959,7 +988,11 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
 
     let mut last_err = String::new();
     for (store, valid, st, rate, dev_sample, align) in attempts {
-        for &buf_hns in &[200_000i64, 0] {
+        for &buf_hns in &[0i64, 100_000, 200_000] {
+            // Try the device MINIMUM period first: 0 hns lets WASAPI allocate its
+            // smallest low-latency buffer (~10 ms or better on modern drivers) —
+            // the old 20 ms-first order structurally lagged loopback feeds behind
+            // ASIO/IAudioClient3 mic paths by 20-40 ms (misaligned inputs).
             let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, include_tree)
             {
                 Ok(c) => c,
@@ -1327,7 +1360,10 @@ impl ResamplerFeed {
                 step: 1.0,
             }
         } else {
-            let chunk = 128usize;
+            // 32-frame staging chunks: input resampler staging delay drops from
+            // ~2.9 ms to ~0.7 ms (plus the ~0.7 ms sinc group delay) — mismatched-
+            // rate inputs (e.g. 44.1 kHz mics) sit ~2 ms closer to the timeline.
+            let chunk = 32usize;
             let params = rubato::SincInterpolationParameters {
                 sinc_len: 64,
                 f_cutoff: 0.94,
@@ -1579,7 +1615,7 @@ pub fn start_capture(
     let stop2 = stop.clone();
     let ep_clone = endpoint_id.clone();
     let label_clone = label.clone();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
 
     let join = std::thread::Builder::new()
         .name(format!("hkm-cap-{}", label.chars().take(18).collect::<String>()))
@@ -1596,7 +1632,8 @@ pub fn start_capture(
                 };
                 let initial_stream = match initial {
                     Ok(s) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let est = estimate_device_latency_ms(&s, engine_rate);
+                        let _ = ready_tx.send(Ok(est));
                         s
                     }
                     Err(e) => {
@@ -1786,12 +1823,13 @@ pub fn start_capture(
         .map_err(|e| e.to_string())?;
 
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(Ok(())) => Ok(CaptureHandle {
+        Ok(Ok(device_latency_ms)) => Ok(CaptureHandle {
             binding_id,
             label,
             stop,
             join: Some(join),
             consumer: Some(cons),
+            device_latency_ms,
         }),
         Ok(Err(e)) => {
             stop.store(true, Ordering::Release);
@@ -1831,6 +1869,11 @@ struct FeedRingState {
     /// Adaptive Glitch Guard: 0 ms out-of-box; automatically nudges up (+4 ms step, max 16 ms)
     /// only if a given PC experiences a real underrun under heavy load.
     extra_cushion_ms: usize,
+    /// Milliseconds of continuous clean (full) pulls since the last underrun.
+    /// After 10 s clean, the glitch-guard cushion decays back down (-4 ms step)
+    /// so a single transient OS stall never permanently raises input latency
+    /// (the old ratchet only ever grew — inputs drifted apart over a session).
+    clean_ms: usize,
 }
 
 #[cfg(windows)]
@@ -2295,6 +2338,14 @@ pub fn start_primary(
                                     apply_fade_in(fbuf, got);
                                     st.needs_fade_in = false;
                                 }
+                                // Publish this feed's live ring occupancy (ms) as the
+                                // variable part of its input pipeline latency.
+                                if fi < super::control::MAX_FEEDS {
+                                    plane.meters.feed_latency_ms[fi].store(
+                                        f32::to_bits(avail as f32 * 1000.0 / rate.max(1) as f32),
+                                        Ordering::Relaxed,
+                                    );
+                                }
                                 if got < frames {
                                     if got > 0 {
                                         apply_fade_out(fbuf, got);
@@ -2303,7 +2354,16 @@ pub fn start_primary(
                                     st.prebuffered = false;
                                     st.needs_fade_in = true;
                                     st.extra_cushion_ms = (st.extra_cushion_ms + 4).min(16);
+                                    st.clean_ms = 0;
                                     plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    // Adaptive cushion decay: 10 s of continuous clean pulls
+                                    // shrinks the glitch-guard cushion back toward 0 ms.
+                                    st.clean_ms += frames.saturating_mul(1000) / (rate as usize).max(1);
+                                    if st.clean_ms >= 10_000 && st.extra_cushion_ms > 0 {
+                                        st.extra_cushion_ms = st.extra_cushion_ms.saturating_sub(4);
+                                        st.clean_ms = 0;
+                                    }
                                 }
                             }
 
@@ -2322,13 +2382,35 @@ pub fn start_primary(
                                     raw_bind
                                 };
                                 if bind.is_empty() {
+                                    plane.meters.strips.latency_ms[si]
+                                        .store(f32::to_bits(0.0), Ordering::Relaxed);
                                     continue;
                                 }
-                                if let Some(fi) = feeds.iter().position(|f| f.binding_id == bind) {
-                                    let dst = &mut strip_inputs[si];
-                                    dst.clear();
-                                    dst.extend_from_slice(&feed_bufs[fi]);
-                                    filled_mask[si] = true;
+                                match feeds.iter().position(|f| f.binding_id == bind) {
+                                    Some(fi) => {
+                                        let dst = &mut strip_inputs[si];
+                                        dst.clear();
+                                        dst.extend_from_slice(&feed_bufs[fi]);
+                                        filled_mask[si] = true;
+                                        // Per-strip input latency telemetry: live ring
+                                        // occupancy + device-side open-time estimate.
+                                        let ring_ms = if fi < super::control::MAX_FEEDS {
+                                            f32::from_bits(
+                                                plane.meters.feed_latency_ms[fi]
+                                                    .load(Ordering::Relaxed),
+                                            )
+                                        } else {
+                                            0.0
+                                        };
+                                        plane.meters.strips.latency_ms[si].store(
+                                            f32::to_bits(ring_ms + feeds[fi].device_latency_ms as f32),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                    None => {
+                                        plane.meters.strips.latency_ms[si]
+                                            .store(f32::to_bits(0.0), Ordering::Relaxed);
+                                    }
                                 }
                             }
 

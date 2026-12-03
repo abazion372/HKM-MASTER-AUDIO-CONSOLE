@@ -987,10 +987,10 @@ export function useConsoleSession({
           delayMs: 0,
           distanceMeters: 0,
           polarityInverted: false,
-          limiterDb: -1.0,
+          limiterDb: -0.3,
           eqEnabled: true,
           eqBands: createDefaultOutputEqBands(z.id),
-          amp: createDefaultOutputAmp(-1.0),
+          amp: createDefaultOutputAmp(-0.3),
           crossover: createDefaultOutputCrossover(
             z.role,
             isSub ? 90 : isMain ? 20 : 100,
@@ -1321,11 +1321,11 @@ export function useConsoleSession({
           polarityInverted: false,
           crossoverHz: 90,
           crossoverSlope: 'LR24',
-          limiterDb: -1.0,
+          limiterDb: -0.3,
           eqEnabled: true,
           eqBands: createDefaultOutputEqBands(newId),
           crossover: createDefaultOutputCrossover(role, 90, 'LR24'),
-          amp: createDefaultOutputAmp(-1.0),
+          amp: createDefaultOutputAmp(-0.3),
           hardwareOutput: 'Follows Main PA',
         });
         logAudit('Added Output Bus/Zone', created.name, 'operator');

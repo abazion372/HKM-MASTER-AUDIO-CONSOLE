@@ -296,6 +296,11 @@ pub struct EngineGraph {
     rail_scratch: Vec<(f32, f32)>,
     /// Per-strip post-fader taps for `N x M` Matrix Routing & Mix Bus sends (zero alloc!).
     strip_outs: Vec<Vec<(f32, f32)>>,
+    /// Per-strip input latency-alignment delay lines (dual-tap crossfading, preallocated
+    /// so `inputDelayMs` adjustments NEVER allocate on the render thread).
+    strip_input_delays: Vec<DelayLine>,
+    /// Scratch for the per-strip input delay pass (zero alloc on hot path).
+    strip_delay_scratch: Vec<(f32, f32)>,
     any_matrix_rail: bool,
     any_pfl_active: bool,
     fc_lpf: Biquad,
@@ -368,6 +373,10 @@ impl EngineGraph {
             strip_outs: (0..super::control::MAX_STRIPS)
                 .map(|_| Vec::with_capacity(CHUNK))
                 .collect(),
+            strip_input_delays: (0..super::control::MAX_STRIPS)
+                .map(|_| DelayLine::new_preallocated(fs, 0.25))
+                .collect(),
+            strip_delay_scratch: Vec::with_capacity(CHUNK),
             any_matrix_rail: false,
             any_pfl_active: false,
             fc_lpf: Biquad::new(BiquadCoeffs::design(
@@ -410,6 +419,9 @@ impl EngineGraph {
         self.master.reset_state();
         for r in self.rails.iter_mut() {
             r.reset_state();
+        }
+        for d in self.strip_input_delays.iter_mut() {
+            d.reset();
         }
         self.stream_limiter.reset();
         self.stream_meter.reset();
@@ -517,7 +529,11 @@ impl EngineGraph {
         self.any_matrix_rail = false;
         for (rail, zone) in self.rails.iter_mut().zip(cfg.zones.iter().take(zone_n)) {
             rail.rebind_zone_id(&zone.id);
-            rail.set_limiter_zero_latency(cfg.dsp.limiter.zero_latency);
+            // PA rails ALWAYS use the 5 ms lookahead + moving-average mastering curve:
+            // it pre-ducks transients instead of shaving the first half-cycle of every
+            // kick/snare attack (zero-latency mode reacts AFTER the damage is done).
+            // 5 ms of feed-forward latency is inaudible on a PA; punch is not optional.
+            rail.set_limiter_zero_latency(false);
             rail.apply(zone);
             if rail.is_matrix_enabled() {
                 self.any_matrix_rail = true;
@@ -810,7 +826,17 @@ impl EngineGraph {
             if !strip.is_active() {
                 continue;
             }
-            let input: &[(f32, f32)] = if pink_mode && i == 0 {
+            // Per-strip input latency alignment (delay fast sources to match the slowest
+            // feed so every input lands on the same timeline — `inputDelayMs` knob).
+            let delay_ms = if pink_mode && i == 0 {
+                0.0
+            } else {
+                cfg.channels
+                    .get(i)
+                    .map(|c| c.input_delay_ms.clamp(0.0, 250.0))
+                    .unwrap_or(0.0)
+            };
+            let base_input: &[(f32, f32)] = if pink_mode && i == 0 {
                 self.rail_scratch.clear();
                 for _ in 0..n {
                     let v = self.pink.next_sample();
@@ -824,6 +850,16 @@ impl EngineGraph {
                 }
             } else {
                 &silence[..n.min(silence.len())]
+            };
+            let input: &[(f32, f32)] = if delay_ms > 0.01 {
+                let dl = &mut self.strip_input_delays[i];
+                dl.set_delay_sec((delay_ms / 1000.0) as f32, 0.025);
+                self.strip_delay_scratch.clear();
+                self.strip_delay_scratch.extend_from_slice(base_input);
+                dl.process_block(&mut self.strip_delay_scratch);
+                &self.strip_delay_scratch
+            } else {
+                base_input
             };
             if input.is_empty() {
                 continue;
@@ -890,11 +926,15 @@ impl EngineGraph {
             }
         }
 
-        // 2. Master DSP Chain (defer brickwall limiter ONLY when >=1 active physical rail exists
-        //    AND every active physical rail has its own true-peak limiter enabled — M-1!).
+        // 2. Master DSP Chain — SINGLE-LIMIT GUARANTEE (`M-1`, pumping fix):
+        //    Whenever ANY physical rail exists, the master limiter ALWAYS defers to the
+        //    per-rail true-peak limiters (every rail limiter instance — enabled or not —
+        //    also applies the non-defeatable memoryless DAC safety ceiling, so an
+        //    un-limited rail can never clip the DAC). The old all-or-nothing rule silently
+        //    re-engaged the master limiter whenever ONE zone had its limiter off, stacking
+        //    two identical 80 ms limiters in series = audible double-duck pumping.
         let dsp_bypassed = self.master.is_bypassed();
         let mut any_physical_rail = false;
-        let mut all_physical_rails_limited = true;
         for rail_idx in 0..self.active_rail_count {
             let route = self
                 .routes
@@ -902,13 +942,10 @@ impl EngineGraph {
                 .unwrap_or(&ZoneRoute::Virtual);
             if !matches!(route, ZoneRoute::Virtual) {
                 any_physical_rail = true;
-                if !self.rails[rail_idx].limiter_enabled() {
-                    all_physical_rails_limited = false;
-                    break;
-                }
+                break;
             }
         }
-        let defer_limiter_to_zone = any_physical_rail && all_physical_rails_limited;
+        let defer_limiter_to_zone = any_physical_rail;
 
         self.master_out.clear();
         self.master_out.resize(n, (0.0, 0.0));
@@ -1476,26 +1513,25 @@ impl GraphValidator {
             }
         }
 
-        // Exact algorithmic latency budget (0 samples when zero_latency = true!)
-        let lookahead_samples = if cfg.dsp.limiter.zero_latency {
+        // Exact algorithmic latency budget:
+        // - PA rail limiters ALWAYS run the 5 ms lookahead mastering curve (punch-
+        //   preserving; rail feeds only — 5 ms is inaudible on a PA feed).
+        // - The master limiter is deferred to rails whenever zone rails exist, so
+        //   it only runs (and only pays its own lookahead) in no-rail setups,
+        //   governed by `cfg.dsp.limiter.zero_latency`.
+        let lookahead_samples = ((0.005 * fs as f64).round() as u32).clamp(32, 1023);
+        let rail_lim = if cfg.dsp.bypassed || cfg.zones.is_empty() {
             0
         } else {
-            ((0.005 * fs as f64).round() as u32).clamp(32, 1023)
+            lookahead_samples
         };
-        let primary_rail_has_limiter = cfg
-            .zones
-            .first()
-            .and_then(|z| z.amp.as_ref())
-            .map(|a| a.limiter_enabled)
-            .unwrap_or(true);
-        let (master_lim, rail_lim) = if cfg.dsp.bypassed {
-            (0, 0)
-        } else if primary_rail_has_limiter {
-            (0, lookahead_samples)
-        } else if cfg.dsp.limiter.enabled {
-            (lookahead_samples, 0)
+        let master_lim = if cfg.dsp.bypassed
+            || cfg.dsp.limiter.zero_latency
+            || !cfg.zones.is_empty()
+        {
+            0
         } else {
-            (0, 0)
+            lookahead_samples
         };
         let master_delay_samples = if cfg.dsp.bypassed {
             0

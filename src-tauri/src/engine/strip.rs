@@ -54,7 +54,10 @@ impl ChannelStrip {
         let fs = nominal_fs();
         let mut hpf = SmoothBiquad::new(BiquadKind::Highpass, fs, 20.0, BUTTERWORTH_Q_DB, 0.0, true);
         hpf.snap_bypassed(true);
-        let mut comp = Compressor::new(fs);
+        // 80 Hz sidechain HPF (matches master/mix-bus comps): bass-heavy channels
+        // (kick, bass DI, desktop-audio bridge) no longer modulate full-band gain
+        // at note rate — the classic channel-compressor PA bass-pumping failure.
+        let mut comp = Compressor::new_with_sidechain_hpf(fs, Some(80.0));
         comp.set_auto_makeup(false);
         ChannelStrip {
             id,

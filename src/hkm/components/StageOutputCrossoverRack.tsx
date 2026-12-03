@@ -7,7 +7,7 @@ import type {
   OutputCrossoverConfig,
   SpeakerZone,
 } from '../types/audio.ts';
-import { normalizeSpeakerZone } from '../utils/outputRailDefaults.ts';
+import { CROSSOVER_SLOPES, normalizeSpeakerZone } from '../utils/outputRailDefaults.ts';
 import { ConsolePushButton, RotaryKnob } from './StudioControls.tsx';
 
 export interface StageOutputCrossoverRackProps {
@@ -29,18 +29,22 @@ function freqToX(freq: number, width: number): number {
   return ((Math.log10(clamped) - minLog) / (maxLog - minLog)) * width;
 }
 
+/** Slope steepness (dB/oct) of the full engine crossover library. */
+const SLOPE_ORDER_DB: Record<CrossoverSlopeType, number> = {
+  BW6: 6, LR12: 12, BW12: 12, BS12: 12, BW18: 18, BS18: 18,
+  LR24: 24, BW24: 24, BS24: 24, LR36: 36, BW36: 36, BS36: 36,
+  LR48: 48, BW48: 48, BS48: 48,
+};
+
 function sectionDb(kind: 'highpass' | 'lowpass', slope: CrossoverSlopeType, freq: number, cutoff: number): number {
   const ratio = kind === 'lowpass' ? freq / cutoff : cutoff / freq;
-  if (slope === 'LR24') {
-    const r4 = Math.pow(ratio, 4);
-    return kind === 'lowpass'
-      ? -20 * Math.log10(1 + r4)
-      : 20 * Math.log10(Math.max(1e-12, r4 / (1 + r4)));
-  }
-  const r2 = ratio * ratio;
+  // Generalized n-th order magnitude model (n = slope order / 6 dB/oct).
+  const n = Math.max(1, Math.round((SLOPE_ORDER_DB[slope] || 24) / 6));
+  const rn = Math.pow(ratio, n);
+  const r2n = rn * rn;
   return kind === 'lowpass'
-    ? -20 * Math.log10(1 + r2)
-    : 20 * Math.log10(Math.max(1e-12, r2 / (1 + r2)));
+    ? -10 * Math.log10(1 + r2n)
+    : 10 * Math.log10(Math.max(1e-12, r2n / (1 + r2n)));
 }
 
 function evalCrossoverDb(xover: OutputCrossoverConfig, freq: number): number {
@@ -289,8 +293,8 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
             <RotaryKnob
               label="HPF CUTOFF"
               value={xover.hpfHz}
-              min={20}
-              max={4000}
+              min={21}
+              max={12000}
               step={xover.hpfHz < 200 ? 5 : 25}
               defaultValue={90}
               size={64}
@@ -300,22 +304,30 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
               onChange={(next) => patchCrossover({ hpfHz: next })}
             />
             <div className="space-y-1.5 font-mono">
-              <div className="text-[9.5px] text-slate-400 uppercase">Filter Slope</div>
-              {(['LR24', 'LR12'] as const).map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  disabled={locked || !xover.enabled || !xover.hpfEnabled}
-                  onClick={() => patchCrossover({ hpfSlope: s })}
-                  className={`block w-24 py-1 rounded border text-[10px] font-bold cursor-pointer disabled:opacity-40 ${
-                    xover.hpfSlope === s
-                      ? 'bg-amber-500/30 border-amber-400 text-white'
-                      : 'bg-[#060A12] border-slate-800 text-slate-400'
-                  }`}
-                >
-                  {s === 'LR24' ? 'LR 24 dB/oct' : 'LR 12 dB/oct'}
-                </button>
-              ))}
+              <div className="text-[9.5px] text-slate-400 uppercase">Filter Slope (all real)</div>
+              <div className="grid grid-cols-3 gap-1 max-h-40 overflow-y-auto pr-1">
+                {CROSSOVER_SLOPES.map((s) => (
+                  <button
+                    key={s.value}
+                    type="button"
+                    disabled={locked || !xover.enabled || !xover.hpfEnabled}
+                    onClick={() => patchCrossover({ hpfSlope: s.value })}
+                    className={`py-1 rounded border text-[9px] font-bold cursor-pointer disabled:opacity-40 ${
+                      xover.hpfSlope === s.value
+                        ? 'bg-amber-500/30 border-amber-400 text-white'
+                        : 'bg-[#060A12] border-slate-800 text-slate-400 hover:border-amber-400/50'
+                    }`}
+                  >
+                    {s.value}
+                  </button>
+                ))}
+              </div>
+              {xover.hpfSlope === 'LR12' ? (
+                <div className="text-[8.5px] leading-tight text-amber-300/90 border border-amber-500/40 bg-amber-500/10 rounded px-1.5 py-1">
+                  LR12 (LR2) is NOT phase-coherent across a 2-way split — invert
+                  polarity on the HIGH rail (Amp Rack) so both bands sum flat.
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
@@ -340,7 +352,7 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
             <RotaryKnob
               label="LPF CUTOFF"
               value={xover.lpfHz}
-              min={50}
+              min={40}
               max={20000}
               step={xover.lpfHz < 300 ? 5 : xover.lpfHz < 2000 ? 50 : 100}
               defaultValue={2500}
@@ -351,22 +363,30 @@ export const StageOutputCrossoverRack: React.FC<StageOutputCrossoverRackProps> =
               onChange={(next) => patchCrossover({ lpfHz: next })}
             />
             <div className="space-y-1.5 font-mono">
-              <div className="text-[9.5px] text-slate-400 uppercase">Filter Slope</div>
-              {(['LR24', 'LR12'] as const).map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  disabled={locked || !xover.enabled || !xover.lpfEnabled}
-                  onClick={() => patchCrossover({ lpfSlope: s })}
-                  className={`block w-24 py-1 rounded border text-[10px] font-bold cursor-pointer disabled:opacity-40 ${
-                    xover.lpfSlope === s
-                      ? 'bg-sky-500/30 border-sky-400 text-white'
-                      : 'bg-[#060A12] border-slate-800 text-slate-400'
-                  }`}
-                >
-                  {s === 'LR24' ? 'LR 24 dB/oct' : 'LR 12 dB/oct'}
-                </button>
-              ))}
+              <div className="text-[9.5px] text-slate-400 uppercase">Filter Slope (all real)</div>
+              <div className="grid grid-cols-3 gap-1 max-h-40 overflow-y-auto pr-1">
+                {CROSSOVER_SLOPES.map((s) => (
+                  <button
+                    key={s.value}
+                    type="button"
+                    disabled={locked || !xover.enabled || !xover.lpfEnabled}
+                    onClick={() => patchCrossover({ lpfSlope: s.value })}
+                    className={`py-1 rounded border text-[9px] font-bold cursor-pointer disabled:opacity-40 ${
+                      xover.lpfSlope === s.value
+                        ? 'bg-sky-500/30 border-sky-400 text-white'
+                        : 'bg-[#060A12] border-slate-800 text-slate-400 hover:border-sky-400/50'
+                    }`}
+                  >
+                    {s.value}
+                  </button>
+                ))}
+              </div>
+              {xover.lpfSlope === 'LR12' ? (
+                <div className="text-[8.5px] leading-tight text-sky-300/90 border border-sky-500/40 bg-sky-500/10 rounded px-1.5 py-1">
+                  LR12 (LR2) is NOT phase-coherent across a 2-way split — invert
+                  polarity on the HIGH rail (Amp Rack) so both bands sum flat.
+                </div>
+              ) : null}
             </div>
           </div>
         </div>

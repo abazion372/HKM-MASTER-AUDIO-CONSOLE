@@ -625,8 +625,8 @@ export const StageOutputEqRack: React.FC<StageOutputEqRackProps> = ({
             <RotaryKnob
               label="Q WIDTH"
               value={selectedBand.q}
-              min={0.3}
-              max={14}
+              min={0.2}
+              max={18}
               step={0.1}
               defaultValue={safeBandIdx === 0 || safeBandIdx === 19 ? 0.71 : 2.2}
               size={48}

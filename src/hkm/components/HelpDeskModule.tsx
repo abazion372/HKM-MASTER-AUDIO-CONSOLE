@@ -140,7 +140,7 @@ export const HELP_CATEGORIES: HelpCategory[] = [
           {
             kind: 'list',
             items: [
-              'Sub-views: 31-BAND GEQ (graphic EQ), 3-WAY XOVER (crossover), ZERO-HUM (clean standby gate), and YAML (generated CamillaDSP pipeline export).',
+              'Sub-views: 3-WAY XOVER (crossover), ZERO-HUM (clean standby gate), and YAML (generated CamillaDSP pipeline export). The engine also implements a 31-band graphic EQ + per-zone FIR + phase-allpass bank, but those have no console editor yet (engine-real, UI pending).',
               'A/B — store snapshots to slot A and B and toggle A↔B to compare two mix states instantly, like console snapshot compare.',
               'Drag knobs vertically or scroll to adjust; double-click resets. The COMPRESSION column shows live gain reduction (GR).',
             ],
@@ -422,7 +422,7 @@ export const HELP_CATEGORIES: HelpCategory[] = [
         blocks: [
           {
             kind: 'p',
-            text: 'The MATRIX module is the universal patchbay: 8 input strips × 4 aux/matrix buses × 5 speaker zones with DAG feedback protection (a route that would create an audio cycle is refused instead of howling).',
+            text: 'Routing is per-zone and bus-based: each Output Zone can take the shared Main L/R bus, a 4-bus subgroup, or its own N x M per-strip matrix mix (engine-real in the Rust graph, configured from the zone racks). DAG feedback protection refuses any route that would create an audio cycle instead of howling.',
           },
           {
             kind: 'list',

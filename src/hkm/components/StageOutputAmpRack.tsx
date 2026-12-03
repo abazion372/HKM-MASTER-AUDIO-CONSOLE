@@ -170,9 +170,9 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
                       label="LIMITER"
                       value={amp.limiterCeilingDb}
                       min={-24}
-                      max={0}
-                      step={0.5}
-                      defaultValue={-1}
+                      max={-0.2}
+                      step={0.1}
+                      defaultValue={-0.3}
                       unit="dBFS"
                       size={54}
                       accent="red"
@@ -183,6 +183,33 @@ export const StageOutputAmpRack: React.FC<StageOutputAmpRackProps> = ({
                           amp: { ...amp, limiterCeilingDb: next },
                         })
                       }
+                    />
+                    <div className="text-[8px] font-mono text-slate-500">
+                      REL{' '}
+                      {typeof amp.limiterReleaseMs === 'number' && Number.isFinite(amp.limiterReleaseMs)
+                        ? Math.round(amp.limiterReleaseMs)
+                        : 90}{' '}
+                      ms
+                    </div>
+                    <input
+                      type="range"
+                      aria-label={`Limiter release for ${z.name}`}
+                      min={35}
+                      max={500}
+                      step={5}
+                      disabled={locked || !amp.limiterEnabled}
+                      value={
+                        typeof amp.limiterReleaseMs === 'number' && Number.isFinite(amp.limiterReleaseMs)
+                          ? amp.limiterReleaseMs
+                          : 90
+                      }
+                      onChange={(e) => {
+                        e.stopPropagation();
+                        onUpdateZone(z.id, {
+                          amp: { ...amp, limiterReleaseMs: Number(e.target.value) },
+                        });
+                      }}
+                      className="w-16 accent-rose-400 cursor-pointer disabled:opacity-40"
                     />
                     <button
                       type="button"

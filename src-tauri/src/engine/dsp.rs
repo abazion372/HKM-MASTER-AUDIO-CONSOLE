@@ -1310,13 +1310,23 @@ impl TruePeakLimiter {
         self.sample_rate = sr;
         let la = ((0.005 * sr).round() as usize).clamp(32, MAX_LOOKAHEAD_SAMPLES - 1);
         let ma = (la / 2).clamp(16, MAX_LOOKAHEAD_SAMPLES - 1);
-        // 18 ms peak-hold spans a full 55 Hz bass cycle so bass NEVER ripples!
-        self.hold_len = ((0.018 * sr).round() as usize).max(16);
+        // Mode-aware peak-hold (`P-7` fix): 18 ms in zero-latency mode spans a full 55 Hz
+        // bass cycle so bass NEVER ripples; 5 ms in the 5 ms lookahead mastering path so
+        // the mix recovers BETWEEN hits instead of staying squashed (PA punch!)
+        self.update_hold_len();
         if la != self.lookahead_len || ma != self.ma_len {
             self.lookahead_len = la;
             self.ma_len = ma;
             self.reset();
         }
+    }
+
+    /// Peak-hold length tracks the latency mode: ZL needs the full 55 Hz cycle
+    /// (18 ms) for ripple-free bass; the lookahead path's moving-average gain
+    /// curve already smooths bass ripple, so it uses a fast 5 ms hold.
+    fn update_hold_len(&mut self) {
+        let hold_ms = if self.zero_latency { 0.018 } else { 0.005 };
+        self.hold_len = ((hold_ms * self.sample_rate).round() as usize).max(16);
     }
 
     pub fn reset(&mut self) {
@@ -1401,8 +1411,10 @@ impl TruePeakLimiter {
             80.0
         };
         let fast_rel_sec = rel_ms * 0.001;
-        // Cap slow release at 260 ms so brief peaks NEVER hold output volume down for 1-2 s!
-        let slow_rel_sec = (rel_ms * 2.2).clamp(120.0, 260.0) * 0.001;
+        // Slow-release envelope retuned for punch: 1.5x fast release, capped at 150 ms —
+        // brief peaks recover BETWEEN hits at music tempos instead of holding the
+        // whole mix down (old 2.2x / 260 ms cap kept GR engaged ~200 ms per hit).
+        let slow_rel_sec = (rel_ms * 1.5).clamp(90.0, 150.0) * 0.001;
         self.fast_release_coeff = (-1.0 / (fast_rel_sec * self.sample_rate)).exp();
         self.slow_release_coeff = (-1.0 / (slow_rel_sec * self.sample_rate)).exp();
         if !enabled {
@@ -1412,7 +1424,10 @@ impl TruePeakLimiter {
 
     #[inline(always)]
     pub fn set_zero_latency(&mut self, zero_latency: bool) {
-        self.zero_latency = zero_latency;
+        if self.zero_latency != zero_latency {
+            self.zero_latency = zero_latency;
+            self.update_hold_len();
+        }
         self.zl_mix.set_target(if zero_latency { 1.0 } else { 0.0 });
     }
 
@@ -1578,7 +1593,10 @@ impl TruePeakLimiter {
             return (safe_l, safe_r);
         }
 
-        let target_ceiling = ceiling * 0.985;
+        // Single soft-knee ceiling only (old hidden x0.985 second margin removed):
+        // the tanh `soft_ceiling` knee (0.98 * ceiling) already prevents overshoot,
+        // so no additional static voltage is stolen from the power amp feed.
+        let target_ceiling = ceiling;
         let window_tp = self.push_window_max(tp_in);
         let raw_gain = if window_tp > target_ceiling && window_tp > 1e-12 {
             target_ceiling / window_tp

@@ -211,12 +211,12 @@ impl RailThreeWayCrossover {
     #[inline]
     fn soft_sub_cushion(x: f32) -> f32 {
         let ax = x.abs();
-        if ax <= 0.80 {
+        if ax <= 0.90 {
             x
         } else {
-            let headroom = 0.18_f32;
-            let over = (ax - 0.80) / headroom;
-            (0.80 + headroom * over.tanh()).copysign(x)
+            let headroom = 0.08_f32;
+            let over = (ax - 0.90) / headroom;
+            (0.90 + headroom * over.tanh()).copysign(x)
         }
     }
 
@@ -261,10 +261,9 @@ impl RailThreeWayCrossover {
                     let warm = 0.24 * harm;
                     *sl = Self::soft_sub_cushion((xl + (gen_l - self.sb_dc_l) * warm) as f32);
                     *sr = Self::soft_sub_cushion((xr + (gen_r - self.sb_dc_r) * warm) as f32);
-                } else {
-                    *sl = Self::soft_sub_cushion(*sl);
-                    *sr = Self::soft_sub_cushion(*sr);
                 }
+                // No cushion when the SuperBass boost is idle: an undriven sub band
+                // must stay bit-transparent (the old path compressed it from 0.80 up).
             }
         }
         self.sub_delay.process_block(&mut self.sub_buf);
@@ -326,6 +325,10 @@ pub struct OutputRail {
     limiter: TruePeakLimiter,
     pub meter: Meter,
     clipping: bool,
+    /// Consecutive ~2.7 ms blocks with limiter GR >= 3 dB — drives the CLIP LED
+    /// when the limiter is riding constantly (old CLIP only lit at -0.2 dBFS peak,
+    /// so 8 dB of steady GR showed as "clean").
+    gr_sustain_blocks: u32,
     was_in_fast_bypass: bool,
     silent_samples: usize,
     sleeping: bool,
@@ -386,6 +389,7 @@ impl OutputRail {
             limiter: TruePeakLimiter::new(fs),
             meter: Meter::with_window(256),
             clipping: false,
+            gr_sustain_blocks: 0,
             was_in_fast_bypass: false,
             silent_samples: 0,
             sleeping: false,
@@ -495,6 +499,7 @@ impl OutputRail {
         self.limiter.reset();
         self.meter.reset();
         self.clipping = false;
+        self.gr_sustain_blocks = 0;
         self.silent_samples = 0;
     }
 
@@ -544,6 +549,11 @@ impl OutputRail {
                 })
                 .unwrap_or(default_kind);
             band.set_kind(kind, false);
+            // REAL bypass for every band type (old behavior only zeroed `gain`, which
+            // left cut-type bands (highpass/lowpass/notch/allpass) actively filtering
+            // with their BAND OFF toggle and the zone EQ BYPASS switch both cosmetic).
+            // Mirrors the correct MasterChain EQ pattern: click-free bypass crossfade.
+            band.set_bypassed(!active);
             band.set(f, q, gain, GAIN_TAU);
         }
 
@@ -700,7 +710,11 @@ impl OutputRail {
         } else {
             (amp.limiter_enabled, amp.limiter_ceiling_db.clamp(-24.0, -0.2) as f32)
         };
-        self.limiter.configure(eff_lim_enabled, eff_lim_ceiling, 80.0);
+        self.limiter.configure(
+            eff_lim_enabled,
+            eff_lim_ceiling,
+            amp.limiter_release_ms.clamp(35.0, 500.0) as f32,
+        );
     }
 
     /// Process one <=128-frame chunk in place with click-free creative bypass.
@@ -869,8 +883,17 @@ impl OutputRail {
         self.limiter.process_block(block);
 
         self.meter.feed(block);
-        self.clipping =
-            self.meter.read_peak_db() >= -0.2 || self.limiter.last_true_peak_db() >= -0.15;
+        // Sustained-GR CLIP indication: >= 3 dB of gain reduction held for ~21 ms means
+        // the limiter is riding the program (running out of headroom), even though the
+        // output peaks never exceed the ceiling. Operators need to SEE that.
+        if self.limiter.reduction_db() <= -3.0 {
+            self.gr_sustain_blocks = self.gr_sustain_blocks.saturating_add(1);
+        } else {
+            self.gr_sustain_blocks = 0;
+        }
+        self.clipping = self.meter.read_peak_db() >= -0.2
+            || self.limiter.last_true_peak_db() >= -0.15
+            || self.gr_sustain_blocks >= 8;
     }
 
     pub fn telemetry(&self) -> super::params::RailMeter {

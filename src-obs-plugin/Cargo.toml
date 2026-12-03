@@ -1,6 +1,6 @@
 [package]
 name = "hkm-audio-source"
-version = "2.1.5"
+version = "2.2.0"
 description = "Native OBS Studio audio source plugin for HKM Audio System (Direct Lock-Free Shared Memory Bridge)"
 authors = ["HKM Audio Systems"]
 license = "MIT"

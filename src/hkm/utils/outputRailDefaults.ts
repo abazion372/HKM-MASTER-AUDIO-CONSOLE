@@ -91,12 +91,37 @@ export function createDefaultOutputCrossover(
   };
 }
 
-export function createDefaultOutputAmp(limiterDb = -1.0): OutputAmpConfig {
+/** All engine-real crossover slopes (6–48 dB/oct LR/BW/BS — see CrossoverSlopeType). */
+export const CROSSOVER_SLOPES: { value: CrossoverSlopeType; label: string }[] = [
+  { value: 'BW6', label: 'BW6 · 6 dB/oct' },
+  { value: 'LR12', label: 'LR12 · 12 dB/oct' },
+  { value: 'BW12', label: 'BW12 · 12 dB/oct' },
+  { value: 'BS12', label: 'BS12 · 12 dB/oct' },
+  { value: 'BW18', label: 'BW18 · 18 dB/oct' },
+  { value: 'BS18', label: 'BS18 · 18 dB/oct' },
+  { value: 'LR24', label: 'LR24 · 24 dB/oct' },
+  { value: 'BW24', label: 'BW24 · 24 dB/oct' },
+  { value: 'BS24', label: 'BS24 · 24 dB/oct' },
+  { value: 'LR36', label: 'LR36 · 36 dB/oct' },
+  { value: 'BW36', label: 'BW36 · 36 dB/oct' },
+  { value: 'BS36', label: 'BS36 · 36 dB/oct' },
+  { value: 'LR48', label: 'LR48 · 48 dB/oct' },
+  { value: 'BW48', label: 'BW48 · 48 dB/oct' },
+  { value: 'BS48', label: 'BS48 · 48 dB/oct' },
+];
+
+const isSlope = (v: unknown): v is CrossoverSlopeType =>
+  CROSSOVER_SLOPES.some((s) => s.value === v);
+
+export function createDefaultOutputAmp(limiterDb = -0.3): OutputAmpConfig {
   return {
     standby: false,
     limiterEnabled: true,
     limiterCeilingDb:
-      typeof limiterDb === 'number' && Number.isFinite(limiterDb) ? limiterDb : -1.0,
+      typeof limiterDb === 'number' && Number.isFinite(limiterDb) ? limiterDb : -0.3,
+    // Decoupled rail release (punch retune: never share the master limiter's
+    // time constants — cascaded identical limiters audibly double-duck).
+    limiterReleaseMs: 90,
   };
 }
 
@@ -157,13 +182,15 @@ export function normalizeSpeakerZone(raw: SpeakerZone): SpeakerZone {
           typeof raw.crossover.hpfHz === 'number' && Number.isFinite(raw.crossover.hpfHz)
             ? raw.crossover.hpfHz
             : 90,
-        hpfSlope: raw.crossover.hpfSlope === 'LR12' ? 'LR12' : 'LR24',
+        // Preserve every engine-real slope on hydration (the old coercion rewrote
+        // any non-LR12 slope — e.g. legacy BW18 — silently back to LR24).
+        hpfSlope: isSlope(raw.crossover.hpfSlope) ? raw.crossover.hpfSlope : 'LR24',
         lpfEnabled: Boolean(raw.crossover.lpfEnabled),
         lpfHz:
           typeof raw.crossover.lpfHz === 'number' && Number.isFinite(raw.crossover.lpfHz)
             ? raw.crossover.lpfHz
             : 18000,
-        lpfSlope: raw.crossover.lpfSlope === 'LR12' ? 'LR12' : 'LR24',
+        lpfSlope: isSlope(raw.crossover.lpfSlope) ? raw.crossover.lpfSlope : 'LR24',
       }
     : createDefaultOutputCrossover(raw.role, raw.crossoverHz, raw.crossoverSlope);
 
@@ -177,7 +204,12 @@ export function normalizeSpeakerZone(raw: SpeakerZone): SpeakerZone {
             ? raw.amp.limiterCeilingDb
             : typeof raw.limiterDb === 'number' && Number.isFinite(raw.limiterDb)
               ? raw.limiterDb
-              : -1.0,
+              : -0.3,
+        limiterReleaseMs:
+          typeof raw.amp.limiterReleaseMs === 'number' &&
+          Number.isFinite(raw.amp.limiterReleaseMs)
+            ? raw.amp.limiterReleaseMs
+            : 90,
       }
     : createDefaultOutputAmp(raw.limiterDb);
 

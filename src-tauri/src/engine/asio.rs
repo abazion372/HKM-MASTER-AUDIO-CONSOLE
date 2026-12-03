@@ -24,6 +24,13 @@ use super::graph::{EngineGraph, GraphOutputs, RoutingCtx};
 use super::io::{CaptureWorker, PrimaryHandle, PrimaryInfo, SinkWorker, DESKTOP_LOOPBACK_ID};
 use super::params::{EngineConfig, EngineDeviceInfo};
 
+/// Per-feed pacing state for WASAPI capture feeds drained inside the ASIO
+/// `bufferSwitch` callback (mirrors `io::FeedRingState` — prebuffer gate only).
+#[derive(Clone, Copy, Default)]
+struct AsioFeedState {
+    prebuffered: bool,
+}
+
 /// Prefix for ASIO endpoint IDs (`"asio:{CLSID}"`).
 pub const ASIO_ENDPOINT_PREFIX: &str = "asio:";
 
@@ -199,6 +206,7 @@ mod win64_asio {
         graph: Box<EngineGraph>,
         feeds: Vec<CaptureWorker>,
         feed_bufs: Vec<Vec<(f32, f32)>>,
+        feed_states: Vec<AsioFeedState>,
         sinks: Vec<SinkWorker>,
         stream_sink: Option<SinkWorker>,
         cue_sink: Option<SinkWorker>,
@@ -294,8 +302,16 @@ mod win64_asio {
             .unwrap_or_else(|| st.plane.load_config());
 
         // Step 2: Drain any active WASAPI / ProcessLoopback capture feeds (tight live sync!)
+        // PREBUFFER PACING (latency-jitter fix): the old code pulled whatever was
+        // available every callback, so a 10-20 ms WASAPI quantum arriving against a
+        // small ASIO buffer produced a free-running 0-10 ms occupancy sawtooth —
+        // dropouts plus up to 10 ms of per-block latency jitter on that input.
+        // The gate waits for a full 8 ms / 2-period group before pulling, then the
+        // capture-side occupancy PLL holds it steady (deterministic = alignable
+        // via the per-strip `inputDelayMs` compensation).
         let target_fill = (st.sample_rate.max(8000) as usize * 12 / 1000).max(frames);
         let hard_overrun = (st.sample_rate.max(8000) as usize * 45 / 1000).max(target_fill * 3);
+        let feed_prebuffer = (st.sample_rate.max(8000) as usize * 8 / 1000).max(frames);
         for (fi, feed) in st.feeds.iter_mut().enumerate() {
             let fbuf = &mut st.feed_bufs[fi];
             fbuf.clear();
@@ -308,6 +324,14 @@ mod win64_asio {
                         }
                     }
                 }
+                let fst = &mut st.feed_states[fi];
+                if !fst.prebuffered {
+                    if cons.slots() < feed_prebuffer {
+                        fbuf.resize(frames, (0.0, 0.0));
+                        continue;
+                    }
+                    fst.prebuffered = true;
+                }
                 let to_read = cons.slots().min(frames);
                 for _ in 0..to_read {
                     if let Ok(s) = cons.pop() {
@@ -316,8 +340,18 @@ mod win64_asio {
                         break;
                     }
                 }
-            }
-            if fbuf.len() < frames {
+                if fi < super::control::MAX_FEEDS {
+                    st.plane.meters.feed_latency_ms[fi].store(
+                        f32::to_bits(cons.slots() as f32 * 1000.0 / st.sample_rate.max(1) as f32),
+                        Ordering::Relaxed,
+                    );
+                }
+                if fbuf.len() < frames {
+                    fbuf.resize(frames, (0.0, 0.0));
+                    fst.prebuffered = false;
+                    st.plane.meters.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
                 fbuf.resize(frames, (0.0, 0.0));
             }
         }
@@ -345,6 +379,17 @@ mod win64_asio {
                     dst.clear();
                     dst.extend_from_slice(&st.feed_bufs[fi]);
                     filled_mask[si] = true;
+                    // Per-strip input latency telemetry: live ring occupancy +
+                    // device-side open-time estimate (feeds lag ASIO-direct inputs).
+                    if fi < super::control::MAX_FEEDS {
+                        let ring_ms = f32::from_bits(
+                            st.plane.meters.feed_latency_ms[fi].load(Ordering::Relaxed),
+                        );
+                        st.plane.meters.strips.latency_ms[si].store(
+                            f32::to_bits(ring_ms + st.feeds[fi].device_latency_ms as f32),
+                            Ordering::Relaxed,
+                        );
+                    }
                     continue;
                 }
             }
@@ -370,6 +415,9 @@ mod win64_asio {
                     dst.push((l, r));
                 }
                 filled_mask[si] = true;
+                // ASIO-direct hardware input: 0 ms engine-side pipeline latency.
+                st.plane.meters.strips.latency_ms[si]
+                    .store(f32::to_bits(0.0), Ordering::Relaxed);
             }
         }
 
@@ -551,6 +599,12 @@ mod win64_asio {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let clsid_for_timeout = clsid_str.clone();
+        // Publish an EXPLICIT capture ring target for ASIO-primary mode: the old code
+        // never wrote it here, so the capture-side occupancy PLL paced feeds against a
+        // stale value left over from a previous WASAPI session (or the 8 ms default)
+        // while the ASIO overrun trim targeted a different fixed 12 ms — three
+        // inconsistent pacing targets. One agreed target: 8 ms.
+        plane.capture_ring_target_ms.store(8, Ordering::Relaxed);
         let (ready_tx, ready_rx) =
             std::sync::mpsc::sync_channel::<Result<PrimaryInfo, String>>(1);
 
@@ -759,6 +813,9 @@ mod win64_asio {
                         feeds,
                         feed_bufs: (0..feed_count)
                             .map(|_| Vec::with_capacity(buf_size))
+                            .collect(),
+                        feed_states: (0..feed_count)
+                            .map(|_| AsioFeedState::default())
                             .collect(),
                         sinks,
                         stream_sink,

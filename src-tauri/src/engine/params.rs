@@ -114,6 +114,12 @@ pub struct InputChannel {
     pub fx_rack: Option<FxRackState>,
     /// Per-path DSP processing order: `false` = EQ/FX -> Dynamics, `true` = Dynamics -> EQ/FX.
     pub dyn_pre_eq: bool,
+    /// Input latency alignment delay (ms, 0..=250). Delays THIS strip so faster sources
+    /// (ASIO direct / low-latency mics) can be time-aligned with slower sources
+    /// (loopback / process-loopback / virtual-cable feeds) for zero-offset mixing.
+    /// Applied with the dual-tap crossfading DelayLine before the strip preamp.
+    #[serde(default)]
+    pub input_delay_ms: f64,
     /// Route this strip into Main L/R bus (`None` / `Some(true)` = assigned; `Some(false)` = bus/matrix only).
     pub assign_main: Option<bool>,
     /// Optional Mute Group assignment (`Some(0..=3)` for Mute Groups 1..4).
@@ -148,6 +154,7 @@ impl Default for InputChannel {
             hardware_input_id: None,
             fx_rack: None,
             dyn_pre_eq: false,
+            input_delay_ms: 0.0,
             assign_main: None,
             mute_group: None,
             bus_sends_db: Vec::new(),
@@ -255,7 +262,9 @@ impl Default for LimiterConfig {
     fn default() -> Self {
         LimiterConfig {
             enabled: true,
-            ceiling_db: -1.0,
+            // -0.3 dBFS default ceiling: full-scale hot output for PA feeds (the old
+            // -1.0 dBFS policy forfeited ~12% of DAC voltage before the amp ever saw signal).
+            ceiling_db: -0.3,
             release_ms: 50.0,
             zero_latency: true,
         }
@@ -915,12 +924,20 @@ impl Default for OutputCrossoverConfig {
     }
 }
 
+fn default_limiter_release_ms() -> f64 {
+    90.0
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OutputAmpConfig {
     pub standby: bool,
     pub limiter_enabled: bool,
     pub limiter_ceiling_db: f64,
+    /// Per-zone limiter release (ms, 35..=500). Decoupled from the master limiter so
+    /// cascaded stages never share identical time constants (double-duck pumping fix).
+    #[serde(default = "default_limiter_release_ms")]
+    pub limiter_release_ms: f64,
 }
 
 impl Default for OutputAmpConfig {
@@ -928,13 +945,16 @@ impl Default for OutputAmpConfig {
         OutputAmpConfig {
             standby: false,
             limiter_enabled: true,
-            limiter_ceiling_db: -1.0,
+            limiter_ceiling_db: -0.3,
+            limiter_release_ms: default_limiter_release_ms(),
         }
     }
 }
 
 fn default_max_ceiling_db() -> f64 {
-    -0.5
+    // Aligned with the rail limiter ceiling clamp (-0.2 dBFS minimum): protection
+    // profiles no longer silently derate a full-scale -0.3 dBFS PA ceiling.
+    -0.2
 }
 
 fn default_driver_class() -> String {

@@ -61,6 +61,9 @@ export interface FastMeterSnapshot {
   channelRmsDb: number[];
   channelPeakDb: number[];
   channelCompGrDb: number[];
+  /** Live input pipeline latency per channel (ms): ring occupancy + device estimate.
+   *  0 = ASIO-direct hardware input (0 ms engine-side) or unbound strip. */
+  channelLatencyMs: number[];
   masterGrDb: number;
 }
 
@@ -108,6 +111,7 @@ interface NativeFastMeters {
   channelRmsDb: number[];
   channelPeakDb: number[];
   channelCompGrDb: number[];
+  channelLatencyMs: number[];
   masterGrDb: number;
   limiterGrDb: number;
   railTelemetry: Record<string, OutputRailTelemetry>;
@@ -753,6 +757,7 @@ class NativeEngineAdapter {
         channelRmsDb: [],
         channelPeakDb: [],
         channelCompGrDb: [],
+        channelLatencyMs: [],
         masterGrDb: 0,
       };
     }
@@ -769,6 +774,7 @@ class NativeEngineAdapter {
       channelRmsDb: m.channelRmsDb,
       channelPeakDb: m.channelPeakDb,
       channelCompGrDb: m.channelCompGrDb,
+      channelLatencyMs: m.channelLatencyMs ?? [],
       masterGrDb: m.masterGrDb,
     };
   }

@@ -133,6 +133,7 @@ fn output_rail_post_amp_gain_limiter_never_clips_dac_on_plus_6db_boost() {
             standby: false,
             limiter_enabled: true,
             limiter_ceiling_db: -1.0,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -654,6 +655,7 @@ fn dsp_bypass_toggle_and_full_reset_have_zero_clicks_or_scratches() {
                 standby: false,
                 limiter_enabled: true,
                 limiter_ceiling_db: -12.0,
+                ..Default::default()
             }),
             ..Default::default()
         }],
@@ -713,6 +715,7 @@ fn dsp_bypass_toggle_and_full_reset_have_zero_clicks_or_scratches() {
                 standby: false,
                 limiter_enabled: true,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             });
             plane.store_config(cfg.clone());
             graph.apply_config(&cfg, &ctx);
@@ -937,6 +940,7 @@ fn conformance_gate1_bit_transparent_offline_bypass() {
                 standby: false,
                 limiter_enabled: false,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             }),
             ..Default::default()
         }],
@@ -1343,10 +1347,11 @@ fn conformance_gate5_64in_32out_variable_blocks_faults_and_validator() {
     assert!(report.self_loopback_detected);
     assert!(report.diagnostics.iter().any(|d| d.code == "cycle-self-loopback"));
     assert!(report.diagnostics.iter().any(|d| d.code == "non-finite-strip-param"));
-    // Out-of-box zero_latency=true => exact 0.0 ms limiter + 10.0 ms intentional zone delay = 10.0 ms!
+    // Out-of-box: PA rail limiters ALWAYS run the 5 ms lookahead mastering curve
+    // (punch-preserving), so total = 5.0 ms rail lookahead + 10.0 ms intentional zone delay = 15.0 ms.
     assert!(
-        (report.latency_budget.total_algorithmic_ms - 10.0).abs() < 0.05,
-        "Expected exact 10.0 ms intentional delay (0 ms limiter + 10 ms zone), got {:.2} ms",
+        (report.latency_budget.total_algorithmic_ms - 15.0).abs() < 0.05,
+        "Expected 15.0 ms (5 ms rail lookahead + 10 ms zone delay), got {:.2} ms",
         report.latency_budget.total_algorithmic_ms
     );
     let mut lookahead_cfg = bad_cfg.clone();
@@ -1354,7 +1359,7 @@ fn conformance_gate5_64in_32out_variable_blocks_faults_and_validator() {
     let la_report = GraphValidator::validate(&lookahead_cfg, &bad_ctx, 48_000);
     assert!(
         la_report.latency_budget.total_algorithmic_ms >= 14.9,
-        "Expected >= 14.9 ms in optional 5 ms lookahead mode, got {:.2} ms",
+        "Expected >= 14.9 ms in 5 ms rail lookahead mode, got {:.2} ms",
         la_report.latency_budget.total_algorithmic_ms
     );
 
@@ -2683,6 +2688,7 @@ fn pillar1_and_2_discrete_multichannel_and_nxm_matrix_submixes() {
                     standby: false,
                     limiter_enabled: false,
                     limiter_ceiling_db: -1.0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -2696,6 +2702,7 @@ fn pillar1_and_2_discrete_multichannel_and_nxm_matrix_submixes() {
                     standby: false,
                     limiter_enabled: false,
                     limiter_ceiling_db: -1.0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -2786,6 +2793,7 @@ fn pillar3_pro_crossover_6_to_48db_and_allpass_phase_alignment() {
                 standby: false,
                 limiter_enabled: false,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -2843,6 +2851,7 @@ fn pillar3_pro_crossover_6_to_48db_and_allpass_phase_alignment() {
             standby: false,
             limiter_enabled: false,
             limiter_ceiling_db: -1.0,
+            ..Default::default()
         }),
         ..Default::default()
     });
@@ -3008,6 +3017,7 @@ fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
                 standby: false,
                 limiter_enabled: true,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             }),
             ..Default::default()
         }],
@@ -3034,11 +3044,13 @@ fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
     };
     graph.apply_config(&cfg, &ctx);
 
-    // 1. Verify GraphValidator reports EXACT 0.00 ms algorithmic delay out-of-the-box!
+    // 1. GraphValidator reports the exact out-of-box algorithmic delay: the PA rail
+    //    limiter ALWAYS runs its 5 ms punch-preserving lookahead (rail feeds only —
+    //    5 ms is inaudible on a PA; the master chain itself stays 0.00 ms ZL)!
     let report = GraphValidator::validate(&cfg, &ctx, 48_000);
     assert!(
-        report.latency_budget.total_algorithmic_ms.abs() < 1e-6,
-        "Expected exact 0.00 ms algorithmic latency out-of-box, got {:.3} ms",
+        (report.latency_budget.total_algorithmic_ms - 5.0).abs() < 0.05,
+        "Expected 5.0 ms rail lookahead out-of-box (0 ms master ZL), got {:.3} ms",
         report.latency_budget.total_algorithmic_ms
     );
 
@@ -3061,7 +3073,10 @@ fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
         graph.process_period(blk, &inp, &silence, &filled, &mut out);
     }
 
-    // 2. Inject single unit impulse at EXACT sample 0 -> peak MUST appear at sample 0!
+    // 2. Inject single unit impulse at EXACT sample 0 -> peak MUST appear at EXACT
+    //    sample 240 (= 5.0 ms @ 48 kHz): the PA rail limiter's ALWAYS-ON punch-preserving
+    //    lookahead. The master chain itself contributes exactly 0 samples (0.00 ms ZL);
+    //    the rail lookahead is a deliberate, fixed, PA-irrelevant 5 ms feed-forward delay.
     inp[0].fill((0.0, 0.0));
     inp[0][0] = (0.5, 0.5);
     out.primary.fill(0.0);
@@ -3069,16 +3084,23 @@ fn out_of_the_box_dsp_has_exact_zero_sample_latency() {
 
     let mut peak_idx = 0usize;
     let mut peak_val = 0.0_f32;
-    for i in 0..blk {
-        let v = out.primary[i * 2].abs();
-        if v > peak_val {
-            peak_val = v;
-            peak_idx = i;
+    for b in 0..4u32 {
+        if b > 0 {
+            inp[0].fill((0.0, 0.0));
+            out.primary.fill(0.0);
+            graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        }
+        for i in 0..blk {
+            let v = out.primary[i * 2].abs();
+            if v > peak_val {
+                peak_val = v;
+                peak_idx = (b as usize) * blk + i;
+            }
         }
     }
     assert_eq!(
-        peak_idx, 0,
-        "Out-of-box DSP introduced unexpected inbuilt delay of {peak_idx} samples ({:.2} ms)!",
+        peak_idx, 240,
+        "Expected impulse at the exact 5.0 ms rail-lookahead sample (240), got {peak_idx} ({:.2} ms)",
         peak_idx as f32 / 48.0
     );
     assert!(
@@ -3160,6 +3182,7 @@ fn audit_h1_bypass_preserves_crossover_and_limiter_protection() {
                 standby: false,
                 limiter_enabled: true,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             }),
             ..Default::default()
         }],
@@ -3379,6 +3402,7 @@ fn audit_m1_stream_bus_and_aux_rails_always_limited() {
                     standby: false,
                     limiter_enabled: true,
                     limiter_ceiling_db: -1.0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -3390,6 +3414,7 @@ fn audit_m1_stream_bus_and_aux_rails_always_limited() {
                     standby: false,
                     limiter_enabled: false, // Deliberately disabled on this aux rail!
                     limiter_ceiling_db: -1.0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -3506,6 +3531,7 @@ fn audit_m2_center_lfe_sums_both_channels() {
                     standby: false,
                     limiter_enabled: false,
                     limiter_ceiling_db: -1.0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }],
@@ -3631,6 +3657,7 @@ fn audit_presets_superbass_and_mode_switches_zero_clicks_or_clips() {
                 standby: false,
                 limiter_enabled: true,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             }),
             ..Default::default()
         }],
@@ -4061,6 +4088,7 @@ fn audit_pcie_51_discrete_6_channel_routing_isolated() {
                 standby: false,
                 limiter_enabled: true,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -4254,6 +4282,7 @@ fn audit_obs_stream_bus_independent_level_and_limiter() {
                 standby: false,
                 limiter_enabled: false,
                 limiter_ceiling_db: -1.0,
+                ..Default::default()
             }),
             ..Default::default()
         }],
@@ -4745,6 +4774,7 @@ fn audit_hkm002_mix_buses_subgroups_mute_groups_and_bus_to_rail() {
                 standby: false,
                 limiter_enabled: false,
                 limiter_ceiling_db: -0.5,
+                ..Default::default()
             }),
             ..Default::default()
         }],
@@ -4911,6 +4941,7 @@ fn audit_hkm004_and_r1_safety_ceiling_and_protection_profile_enforced() {
             standby: false,
             limiter_enabled: false,
             limiter_ceiling_db: 0.0,
+            ..Default::default()
         }),
         protection: Some(ProtectionProfile {
             enabled: true,
@@ -5266,6 +5297,7 @@ fn audit_power_amp_full_range_and_zero_vocal_ducking() {
                     standby: false,
                     limiter_enabled: false,
                     limiter_ceiling_db: -1.0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }],
