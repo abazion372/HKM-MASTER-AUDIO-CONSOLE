@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 pub const MAX_STRIPS: usize = 64;
 pub const MAX_RAILS: usize = 32;
-pub const MAX_BUSES: usize = 4;
+pub const MAX_BUSES: usize = 8;
 pub const MAX_MUTE_GROUPS: usize = 4;
 /// Maximum simultaneous capture feeds (mic/loopback/process-loopback/virtual-cable).
 pub const MAX_FEEDS: usize = 16;

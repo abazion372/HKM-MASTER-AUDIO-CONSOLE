@@ -235,39 +235,44 @@ pub fn console_tactile_button_sized(
             Sense::click()
         },
     );
+    let resp = if !disabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
     let p = ui.painter();
 
     let fill = if disabled {
         Color32::from_rgb(19, 23, 30)
     } else if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 118)
     } else if resp.hovered() {
-        Color32::from_rgb(38, 46, 61)
+        Color32::from_rgb(44, 53, 70)
     } else {
-        BG_PANEL_RAISED
+        Color32::from_rgb(31, 38, 52)
     };
     let stroke = if active && !disabled {
-        Stroke::new(1.1_f32, accent)
+        Stroke::new(1.4_f32, accent)
     } else if resp.hovered() && !disabled {
-        Stroke::new(1.0_f32, BORDER_SPECULAR)
+        Stroke::new(1.1_f32, BORDER_SPECULAR)
     } else {
-        Stroke::new(1.0_f32, BORDER_HAIRLINE)
+        Stroke::new(1.0_f32, Color32::from_rgb(66, 78, 100))
     };
 
     p.rect_filled(rect, CornerRadius::same(3), fill);
     p.rect_stroke(rect, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
 
-    // Top 2.5px glowing LED bar (dim slit when inactive)
+    // Top 3.0px glowing LED bar (clear unlit slit when inactive)
     let led_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 3.0, rect.top() + 2.0),
-        Pos2::new(rect.right() - 3.0, rect.top() + 4.3),
+        Pos2::new(rect.right() - 3.0, rect.top() + 5.0),
     );
     let led_col = if disabled {
         Color32::from_rgb(32, 38, 48)
     } else if active {
         accent
     } else {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64)
     };
     p.rect_filled(led_rect, CornerRadius::same(1), led_col);
 
@@ -290,7 +295,7 @@ pub fn console_tactile_button_sized(
     resp
 }
 
-/// Precision machined horizontal hardware interlock switch with glowing status LED.
+/// High-visibility labeled ON/OFF pill switch for immediate beginner legibility.
 pub fn console_led_switch(
     ui: &mut Ui,
     checked: &mut bool,
@@ -298,7 +303,7 @@ pub fn console_led_switch(
     disabled: bool,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(38.0, 19.0),
+        Vec2::new(58.0, 22.0),
         if disabled {
             Sense::hover()
         } else {
@@ -310,57 +315,71 @@ pub fn console_led_switch(
         *checked = !*checked;
         changed = true;
     }
+    let resp = if !disabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let is_on = *checked;
+    let tip = if disabled {
+        "Locked — click SAFE LOCK on the left rail to edit"
+    } else if is_on {
+        "ON (Active) — click to switch OFF"
+    } else {
+        "OFF — click to switch ON"
+    };
 
     let p = ui.painter();
-    let bg = if *checked {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 54)
+    let bg = if disabled {
+        Color32::from_rgb(22, 27, 36)
+    } else if is_on {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175)
+    } else if resp.hovered() {
+        Color32::from_rgb(44, 54, 74)
     } else {
-        BG_OLED_WELL
+        Color32::from_rgb(30, 38, 52)
     };
-    let border = if *checked {
+    let border = if disabled {
+        BORDER_HAIRLINE
+    } else if is_on {
         accent
-    } else if resp.hovered() && !disabled {
+    } else if resp.hovered() {
         BORDER_SPECULAR
     } else {
-        BORDER_HAIRLINE
+        Color32::from_rgb(88, 102, 128)
     };
-    p.rect_filled(rect, CornerRadius::same(3), bg);
+    p.rect_filled(rect, CornerRadius::same(11), bg);
     p.rect_stroke(
         rect,
-        CornerRadius::same(3),
-        Stroke::new(1.0_f32, border),
+        CornerRadius::same(11),
+        Stroke::new(if is_on { 1.5_f32 } else { 1.2_f32 }, border),
         egui::StrokeKind::Inside,
     );
 
-    // Status LED dot on left or right
-    let led_x = if *checked { rect.left() + 8.0 } else { rect.right() - 8.0 };
-    let led_col = if *checked {
-        accent
+    if is_on {
+        p.text(
+            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "ON",
+            FontId::monospace(9.5),
+            Color32::WHITE,
+        );
+        let knob_c = Pos2::new(rect.right() - 11.0, rect.center().y);
+        p.circle_filled(knob_c, 7.8, Color32::WHITE);
+        p.circle_filled(knob_c, 2.8, accent);
     } else {
-        Color32::from_rgb(48, 56, 72)
-    };
-    p.circle_filled(Pos2::new(led_x, rect.center().y), 2.8, led_col);
-
-    // Machined metallic thumb block
-    let thumb = if *checked {
-        Rect::from_min_max(
-            Pos2::new(rect.right() - 16.0, rect.top() + 3.0),
-            Pos2::new(rect.right() - 3.0, rect.bottom() - 3.0),
-        )
-    } else {
-        Rect::from_min_max(
-            Pos2::new(rect.left() + 3.0, rect.top() + 3.0),
-            Pos2::new(rect.left() + 16.0, rect.bottom() - 3.0),
-        )
-    };
-    p.rect_filled(thumb, CornerRadius::same(2), Color32::from_rgb(196, 208, 224));
-    p.line_segment(
-        [
-            Pos2::new(thumb.center().x, thumb.top() + 2.5),
-            Pos2::new(thumb.center().x, thumb.bottom() - 2.5),
-        ],
-        Stroke::new(1.2_f32, BG_BEZEL),
-    );
+        let knob_c = Pos2::new(rect.left() + 11.0, rect.center().y);
+        p.circle_filled(knob_c, 7.8, Color32::from_rgb(198, 210, 226));
+        p.circle_filled(knob_c, 2.5, Color32::from_rgb(76, 88, 108));
+        p.text(
+            Pos2::new(rect.right() - 18.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "OFF",
+            FontId::monospace(9.0),
+            Color32::from_rgb(180, 192, 212),
+        );
+    }
+    let _ = resp.on_hover_text(tip);
     changed
 }
 
@@ -383,7 +402,8 @@ pub fn console_sub_tabs(ui: &mut Ui, active: &mut usize, labels: &[&str]) -> boo
                         TEXT_PRIMARY,
                     );
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(g.size().x + 18.0, 24.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, 26.0), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let p = ui.painter();
                     if is_act {
                         p.rect_filled(rect, CornerRadius::same(3), BG_PANEL_RAISED);
@@ -3096,6 +3116,13 @@ fn paint_nav_icon(p: &egui::Painter, c: Pos2, kind: usize, col: Color32) {
             p.circle_filled(d, 2.0, col);
         }
         8 => {
+            // Broadcast: glowing antenna waves (REC & OBS)
+            p.circle_filled(Pos2::new(c.x, c.y + 1.0), 2.0, col);
+            p.line_segment([Pos2::new(c.x, c.y + 3.0), Pos2::new(c.x, c.y + 6.8)], st);
+            p.circle_stroke(Pos2::new(c.x, c.y + 1.0), 4.6, Stroke::new(1.1_f32, col));
+            p.circle_stroke(Pos2::new(c.x, c.y + 1.0), 7.2, Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150)));
+        }
+        9 => {
             // Shows: stacked snapshot memory cards
             let back = Rect::from_center_size(Pos2::new(c.x + 1.8, c.y - 1.8), Vec2::new(10.0, 11.0));
             p.rect_stroke(back, CornerRadius::same(1), st, egui::StrokeKind::Inside);
@@ -3103,7 +3130,7 @@ fn paint_nav_icon(p: &egui::Painter, c: Pos2, kind: usize, col: Color32) {
             p.rect_filled(front, CornerRadius::same(1), BG_BEZEL);
             p.rect_stroke(front, CornerRadius::same(1), st, egui::StrokeKind::Inside);
         }
-        9 => {
+        10 => {
             // Calibrate: acoustic target
             p.circle_stroke(c, 5.8, st);
             p.circle_filled(c, 1.9, col);
@@ -3121,7 +3148,7 @@ fn paint_nav_icon(p: &egui::Painter, c: Pos2, kind: usize, col: Color32) {
     }
 }
 
-/// Left Bezel Navigation Spine (`76 px` fixed width, 9 workspaces + CAL + SAFE, zero scroll).
+/// Left Bezel Navigation Spine (`84 px` width, grouped into MONITOR / SIGNAL / SYSTEM + CAL + SAFE).
 pub fn console_nav_spine(
     ui: &mut Ui,
     active: &mut ConsoleTab,
@@ -3130,69 +3157,101 @@ pub fn console_nav_spine(
 ) {
     let avail_h = ui.available_height();
     ui.with_layout(Layout::top_down(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.add_space(2.0);
 
-        for (i, tab) in ConsoleTab::ALL.iter().enumerate() {
-            let is_act = *active == *tab;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(64.0, 41.0), Sense::click());
-            if resp.clicked() {
-                *active = *tab;
-            }
-            let p = ui.painter();
-            if is_act {
-                p.rect_filled(rect, CornerRadius::same(4), BG_PANEL_RAISED);
-                p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, BORDER_SPECULAR), egui::StrokeKind::Inside);
-                // 3px glowing Blue left edge indicator bar
-                p.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(rect.left() + 1.0, rect.top() + 4.0),
-                        Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0),
-                    ),
-                    CornerRadius::same(1),
-                    ACCENT_BLUE,
-                );
-            } else if resp.hovered() {
-                p.rect_filled(rect, CornerRadius::same(4), BG_PANEL);
-            }
+        let groups: [(&str, &[ConsoleTab]); 3] = [
+            ("MONITOR", &[ConsoleTab::Overview, ConsoleTab::Meters]),
+            (
+                "SIGNAL",
+                &[
+                    ConsoleTab::Inputs,
+                    ConsoleTab::Dsp,
+                    ConsoleTab::OutputEq,
+                    ConsoleTab::Crossover,
+                    ConsoleTab::Outputs,
+                ],
+            ),
+            (
+                "SYSTEM",
+                &[ConsoleTab::Routing, ConsoleTab::Broadcast, ConsoleTab::Shows],
+            ),
+        ];
 
-            let fg = if is_act {
-                Color32::WHITE
-            } else if resp.hovered() {
-                TEXT_PRIMARY
-            } else {
-                TEXT_SECONDARY
-            };
-            paint_nav_icon(p, Pos2::new(rect.center().x + 1.0, rect.top() + 14.5), i, if is_act { ACCENT_BLUE_BRIGHT } else { fg });
-            let short_lbl = match tab {
-                ConsoleTab::Overview => "OVERVIEW",
-                ConsoleTab::Meters => "METERS",
-                ConsoleTab::Inputs => "INPUTS",
-                ConsoleTab::Dsp => "DSP",
-                ConsoleTab::OutputEq => "OUT EQ",
-                ConsoleTab::Crossover => "XOVER",
-                ConsoleTab::Outputs => "OUTPUTS",
-                ConsoleTab::Routing => "ROUTING",
-                ConsoleTab::Shows => "SHOWS",
-            };
-            p.text(
-                Pos2::new(rect.center().x + 1.0, rect.bottom() - 8.0),
-                Align2::CENTER_CENTER,
-                short_lbl,
-                FontId::monospace(8.0),
-                fg,
+        for (gi, (hdr, tabs)) in groups.iter().enumerate() {
+            if gi > 0 {
+                ui.add_space(3.0);
+            }
+            ui.label(
+                egui::RichText::new(*hdr)
+                    .monospace()
+                    .size(7.5)
+                    .color(TEXT_MUTED),
             );
+            for tab in *tabs {
+                let is_act = *active == *tab;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(72.0, 36.0), Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    *active = *tab;
+                }
+                let p = ui.painter();
+                if is_act {
+                    p.rect_filled(rect, CornerRadius::same(4), BG_PANEL_RAISED);
+                    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, BORDER_SPECULAR), egui::StrokeKind::Inside);
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(rect.left() + 1.0, rect.top() + 4.0),
+                            Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0),
+                        ),
+                        CornerRadius::same(1),
+                        ACCENT_BLUE,
+                    );
+                } else if resp.hovered() {
+                    p.rect_filled(rect, CornerRadius::same(4), BG_PANEL);
+                }
+
+                let fg = if is_act {
+                    Color32::WHITE
+                } else if resp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                let (icon_idx, short_lbl, tip) = match tab {
+                    ConsoleTab::Overview => (0, "OVERVIEW", "Live signal-flow overview and system status"),
+                    ConsoleTab::Meters => (1, "METERS", "Full-screen L/R loudness & channel meters"),
+                    ConsoleTab::Inputs => (2, "INPUTS", "Mics, instruments, desktop audio & 8 Mix Buses"),
+                    ConsoleTab::Dsp => (3, "DSP", "Master Bus & per-speaker DSP (Clarity, Gate, Comp)"),
+                    ConsoleTab::OutputEq => (4, "OUT EQ", "Dedicated 20-band Parametric EQ per speaker"),
+                    ConsoleTab::Crossover => (5, "XOVER", "Dedicated Crossover, Phase & FIR per speaker"),
+                    ConsoleTab::Outputs => (6, "SPEAKERS", "Speaker outputs, bus assignment, amplifiers & delay"),
+                    ConsoleTab::Routing => (7, "ROUTING", "Hardware patchbay, N×M Matrix, Room Cal & Diagnostics"),
+                    ConsoleTab::Broadcast => (8, "BROADCAST", "OBS Virtual Bridge, Studio FLAC/WAV Recorder & OBS Remote"),
+                    ConsoleTab::Shows => (9, "SHOWS", "Save, recall & lock Show Memories / Presets"),
+                };
+                paint_nav_icon(p, Pos2::new(rect.center().x + 1.0, rect.top() + 12.5), icon_idx, if is_act { ACCENT_BLUE_BRIGHT } else { fg });
+                p.text(
+                    Pos2::new(rect.center().x + 1.0, rect.bottom() - 7.0),
+                    Align2::CENTER_CENTER,
+                    short_lbl,
+                    FontId::monospace(7.8),
+                    fg,
+                );
+                let _ = resp.on_hover_text(tip);
+            }
         }
 
-        let used = 2.0 + ConsoleTab::ALL.len() as f32 * 44.0 + 86.0;
+        let used = 2.0 + 3.0 * 16.0 + 10.0 * 38.0 + 78.0;
         if avail_h > used {
             ui.add_space(avail_h - used);
         } else {
-            ui.add_space(3.0);
+            ui.add_space(4.0);
         }
 
         // CAL shortcut
-        let (crect, cresp) = ui.allocate_exact_size(Vec2::new(64.0, 38.0), Sense::click());
+        let (crect, cresp) = ui.allocate_exact_size(Vec2::new(72.0, 34.0), Sense::click());
+        let cresp = cresp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if cresp.clicked() {
             *open_calibration = true;
         }
@@ -3201,29 +3260,32 @@ pub fn console_nav_spine(
             p.rect_filled(crect, CornerRadius::same(4), BG_PANEL);
         }
         let ccol = if cresp.hovered() { ACCENT_TEAL } else { TEXT_SECONDARY };
-        paint_nav_icon(p, Pos2::new(crect.center().x, crect.top() + 13.5), 9, ccol);
-        p.text(Pos2::new(crect.center().x, crect.bottom() - 7.5), Align2::CENTER_CENTER, "CAL", FontId::monospace(8.0), ccol);
+        paint_nav_icon(p, Pos2::new(crect.center().x, crect.top() + 12.0), 10, ccol);
+        p.text(Pos2::new(crect.center().x, crect.bottom() - 7.0), Align2::CENTER_CENTER, "ROOM CAL", FontId::monospace(7.5), ccol);
+        let _ = cresp.on_hover_text("Jump to Automatic Room Calibration & TuneEQ");
 
         // SAFE (Surface Lock)
-        let (lrect, lresp) = ui.allocate_exact_size(Vec2::new(64.0, 38.0), Sense::click());
+        let (lrect, lresp) = ui.allocate_exact_size(Vec2::new(72.0, 34.0), Sense::click());
+        let lresp = lresp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if lresp.clicked() {
             *locked = !*locked;
         }
         let p = ui.painter();
         if *locked {
-            p.rect_filled(lrect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(245, 158, 11, 38));
-            p.rect_stroke(lrect, CornerRadius::same(4), Stroke::new(1.0_f32, ACCENT_AMBER), egui::StrokeKind::Inside);
+            p.rect_filled(lrect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(245, 158, 11, 56));
+            p.rect_stroke(lrect, CornerRadius::same(4), Stroke::new(1.2_f32, ACCENT_AMBER), egui::StrokeKind::Inside);
         } else if lresp.hovered() {
             p.rect_filled(lrect, CornerRadius::same(4), BG_PANEL);
         }
         let lcol = if *locked { ACCENT_AMBER } else { TEXT_SECONDARY };
-        paint_nav_icon(p, Pos2::new(lrect.center().x, lrect.top() + 13.5), 10, lcol);
+        paint_nav_icon(p, Pos2::new(lrect.center().x, lrect.top() + 12.0), 11, lcol);
         p.text(
-            Pos2::new(lrect.center().x, lrect.bottom() - 7.5),
+            Pos2::new(lrect.center().x, lrect.bottom() - 7.0),
             Align2::CENTER_CENTER,
-            if *locked { "LOCKED" } else { "SAFE" },
-            FontId::monospace(8.0),
+            if *locked { "LOCKED" } else { "SAFE LOCK" },
+            FontId::monospace(7.5),
             lcol,
         );
+        let _ = lresp.on_hover_text("Lock all console controls against accidental bumps during a live event");
     });
 }

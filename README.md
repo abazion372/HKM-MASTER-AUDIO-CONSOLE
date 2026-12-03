@@ -112,7 +112,7 @@ docs/                  Latency tables, routing audits, jack topology
 
 ```bash
 cargo build --manifest-path src-native/Cargo.toml --release
-makensis /DAPP_VERSION=2.3.0 /DSRC_EXE=..\target\release\hkm-audio-system.exe \
+makensis /DAPP_VERSION=2.4.0 /DSRC_EXE=..\target\release\hkm-audio-system.exe \
          /DOUT_FILE=dist-release/setup.exe src-native/installer/hkm-v2-setup.nsi
 ```
 

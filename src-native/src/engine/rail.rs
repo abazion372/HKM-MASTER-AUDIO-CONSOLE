@@ -305,8 +305,188 @@ pub const OUTPUT_EQ_20_FREQUENCIES: [f32; 20] = [
     4000.0, 5600.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
 ];
 
+struct RailDspProcessor {
+    enabled: bool,
+    engage: Smoother,
+    input_trim: Smoother,
+    gate_enabled: bool,
+    gate_thresh_db: f64,
+    gate_range_lin: f64,
+    gate_env_sq: f64,
+    gate_gain: Smoother,
+    comp: Compressor,
+    comp_makeup: Smoother,
+    width: WidthMatrix,
+    clarity: Option<Box<super::clarity::ClarityKitchen>>,
+    dry: Vec<(f32, f32)>,
+}
+
+impl RailDspProcessor {
+    fn new(fs: f32) -> Self {
+        let mut comp = Compressor::new_with_sidechain_hpf(fs, Some(80.0));
+        comp.set_auto_makeup(false);
+        RailDspProcessor {
+            enabled: false,
+            engage: Smoother::new(0.0, BYPASS_TAU),
+            input_trim: Smoother::new(1.0, GAIN_TAU),
+            gate_enabled: false,
+            gate_thresh_db: -50.0,
+            gate_range_lin: db_to_gain_f32(-30.0) as f64,
+            gate_env_sq: 0.0,
+            gate_gain: Smoother::new(1.0, GAIN_TAU),
+            comp,
+            comp_makeup: Smoother::new(1.0, GAIN_TAU),
+            width: WidthMatrix::new(),
+            clarity: None,
+            dry: Vec::with_capacity(256),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.gate_env_sq = 0.0;
+        self.comp.reset_state();
+        if let Some(c) = self.clarity.as_mut() {
+            c.reset_state();
+        }
+    }
+
+    fn apply(&mut self, cfg: &super::params::RailDspConfig) {
+        self.enabled = cfg.enabled;
+        self.engage.set_target(if cfg.enabled { 1.0 } else { 0.0 });
+        let trim_lin = if cfg.enabled && cfg.input_trim_db.is_finite() {
+            db_to_gain_f32(cfg.input_trim_db.clamp(-36.0, 24.0) as f32)
+        } else {
+            1.0
+        };
+        self.input_trim.set_target(trim_lin);
+        self.gate_enabled = cfg.enabled && cfg.gate_enabled;
+        self.gate_thresh_db = if cfg.gate_threshold_db.is_finite() {
+            cfg.gate_threshold_db.clamp(-80.0, -5.0)
+        } else {
+            -50.0
+        };
+        self.gate_range_lin = if cfg.gate_range_db.is_finite() {
+            db_to_gain_f32(cfg.gate_range_db.clamp(-60.0, 0.0) as f32) as f64
+        } else {
+            0.0316
+        };
+        let comp_on = cfg.enabled && cfg.comp_enabled && cfg.comp_ratio > 1.02;
+        self.comp.set_enabled(comp_on);
+        if comp_on {
+            self.comp.set_params(
+                cfg.comp_threshold_db.clamp(-60.0, 0.0) as f32,
+                6.0,
+                cfg.comp_ratio.clamp(1.0, 20.0) as f32,
+                (cfg.comp_attack_ms / 1000.0).clamp(0.001, 0.5) as f32,
+                (cfg.comp_release_ms / 1000.0).clamp(0.01, 2.0) as f32,
+                0.020,
+            );
+            let mk = if cfg.comp_makeup_db.is_finite() {
+                db_to_gain_f32(cfg.comp_makeup_db.clamp(-12.0, 18.0) as f32)
+            } else {
+                1.0
+            };
+            self.comp_makeup.set_target(mk);
+        } else {
+            self.comp.set_params(0.0, 6.0, 1.0, 0.012, 0.14, 0.020);
+            self.comp_makeup.set_target(1.0);
+        }
+        let w = if cfg.enabled && cfg.stereo_width.is_finite() {
+            cfg.stereo_width.clamp(0.0, 1.5) as f32
+        } else {
+            1.0
+        };
+        self.width.set_width(w);
+        if cfg.enabled && (cfg.clarity.enabled || self.clarity.is_some()) {
+            let fs = nominal_fs();
+            let ck = self
+                .clarity
+                .get_or_insert_with(|| Box::new(super::clarity::ClarityKitchen::new(fs)));
+            ck.apply(&cfg.clarity, false);
+        } else if let Some(ck) = self.clarity.as_mut() {
+            ck.apply(&super::params::ClarityConfig::default(), true);
+        }
+    }
+
+    fn process(&mut self, block: &mut [(f32, f32)], dt: f32) {
+        if block.is_empty() {
+            return;
+        }
+        if !self.enabled && self.engage.is_settled() && self.engage.value_f64() < 1e-6 {
+            return;
+        }
+        let fs = nominal_fs() as f64;
+        let fading = !self.engage.is_settled() || self.engage.value_f64() < 0.9999;
+        if fading {
+            self.dry.clear();
+            self.dry.extend_from_slice(block);
+        }
+
+        let a_trim = self.input_trim.sample_alpha(fs);
+        let a_gate = self.gate_gain.sample_alpha(fs);
+        let a_mk = self.comp_makeup.sample_alpha(fs);
+        let env_c = (-1.0 / (0.025 * fs)).exp();
+
+        if !self.input_trim.is_settled()
+            || (self.input_trim.value_f64() - 1.0).abs() > 1e-6
+            || self.gate_enabled
+            || !self.gate_gain.is_settled()
+            || self.gate_gain.value_f64() < 0.9999
+        {
+            for (l, r) in block.iter_mut() {
+                let trim = self.input_trim.next_sample(a_trim) as f32;
+                let mut xl = *l * trim;
+                let mut xr = *r * trim;
+                let g_tgt = if self.gate_enabled {
+                    let sq = 0.5 * ((xl as f64) * (xl as f64) + (xr as f64) * (xr as f64));
+                    self.gate_env_sq = env_c * self.gate_env_sq + (1.0 - env_c) * sq;
+                    let env_db = gain_to_db_f64(self.gate_env_sq.sqrt().max(1e-12));
+                    if env_db >= self.gate_thresh_db {
+                        1.0
+                    } else {
+                        self.gate_range_lin as f32
+                    }
+                } else {
+                    1.0
+                };
+                self.gate_gain.set_target(g_tgt);
+                let gg = self.gate_gain.next_sample(a_gate) as f32;
+                xl *= gg;
+                xr *= gg;
+                *l = xl;
+                *r = xr;
+            }
+        }
+
+        self.comp.tick(dt);
+        self.comp.process_block(block);
+        if !self.comp_makeup.is_settled() || (self.comp_makeup.value_f64() - 1.0).abs() > 1e-6 {
+            for (l, r) in block.iter_mut() {
+                let mk = self.comp_makeup.next_sample(a_mk) as f32;
+                *l *= mk;
+                *r *= mk;
+            }
+        }
+        self.width.process_block(block);
+        if let Some(ck) = self.clarity.as_mut() {
+            ck.process_block(block);
+        }
+
+        if fading {
+            let a_eng = self.engage.sample_alpha(fs);
+            for (i, (wl, wr)) in block.iter_mut().enumerate() {
+                let eg = self.engage.next_sample(a_eng) as f32;
+                let (dl, dr) = self.dry[i];
+                *wl = dl * (1.0 - eg) + *wl * eg;
+                *wr = dr * (1.0 - eg) + *wr * eg;
+            }
+        }
+    }
+}
+
 pub struct OutputRail {
     pub zone_id: String,
+    dsp: Option<Box<RailDspProcessor>>,
     eq: Vec<SmoothBiquad>,
     hpf: [SmoothBiquad; 4],
     lpf: [SmoothBiquad; 4],
@@ -369,6 +549,7 @@ impl OutputRail {
 
         OutputRail {
             zone_id,
+            dsp: None,
             eq,
             hpf,
             lpf,
@@ -477,6 +658,9 @@ impl OutputRail {
 
     /// Flush all rail filter/delay/limiter state cleanly after an engine fault unwind (`N-1`).
     pub fn reset_state(&mut self) {
+        if let Some(d) = self.dsp.as_mut() {
+            d.reset_state();
+        }
         for band in self.eq.iter_mut() {
             band.reset_and_snap();
         }
@@ -504,6 +688,18 @@ impl OutputRail {
     }
 
     pub fn apply(&mut self, zone: &SpeakerZone) {
+        if let Some(zdsp) = zone.dsp.as_ref() {
+            if zdsp.enabled || self.dsp.is_some() {
+                let fs = nominal_fs();
+                let d = self
+                    .dsp
+                    .get_or_insert_with(|| Box::new(RailDspProcessor::new(fs)));
+                d.apply(zdsp);
+            }
+        } else if let Some(d) = self.dsp.as_mut() {
+            d.apply(&super::params::RailDspConfig::default());
+        }
+
         let eq_enabled = zone.eq_enabled.unwrap_or(true);
         for (i, band) in self.eq.iter_mut().enumerate() {
             let b = zone.eq_bands.get(i);
@@ -772,6 +968,9 @@ impl OutputRail {
                     if let Some(tw) = self.three_way.as_mut() {
                         tw.reset();
                     }
+                    if let Some(d) = self.dsp.as_mut() {
+                        d.reset_state();
+                    }
                     if let Some(fir) = self.fir.as_mut() {
                         fir.reset();
                     }
@@ -806,6 +1005,9 @@ impl OutputRail {
             // cleanly BEFORE crossfading wet in from 0.000 (ZERO un-bypass pop/scratch!)
             if self.was_in_fast_bypass {
                 self.was_in_fast_bypass = false;
+                if let Some(d) = self.dsp.as_mut() {
+                    d.reset_state();
+                }
                 for band in self.eq.iter_mut() {
                     band.reset_and_snap();
                 }
@@ -822,6 +1024,9 @@ impl OutputRail {
                 self.dry_scratch.extend_from_slice(block);
             }
 
+            if let Some(d) = self.dsp.as_mut() {
+                d.process(block, dt);
+            }
             for band in self.eq.iter_mut() {
                 if band.is_active_or_modulating() {
                     band.tick(dt);

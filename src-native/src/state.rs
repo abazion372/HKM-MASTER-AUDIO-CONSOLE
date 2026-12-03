@@ -11,7 +11,8 @@ use crate::engine::params::{
     DeEsserConfig, DspConfig, EngineConfig, EngineDeviceInfo, EqBand, EqFilterType, FxRackState,
     FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config, InputChannel, LimiterConfig,
     MixBusConfig, MonitorParams, OutputAmpConfig, OutputCrossoverConfig, OutputCrossoverSlope,
-    ProtectionProfile, QualityGateConfig, RailFirConfig, RawOutputConfig, SmartAgcConfig,
+    ProtectionProfile, QualityGateConfig, RailDspConfig, RailFirConfig, RawOutputConfig,
+    SmartAgcConfig,
     SpeakerZone, SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
 };
 use crate::engine::recorder::{AudioRecorder, RecordFormat, RecordSource};
@@ -49,10 +50,11 @@ pub enum ConsoleTab {
     #[serde(alias = "Patchbay")]
     Routing = 7,
     Shows = 8,
+    Broadcast = 9,
 }
 
 impl ConsoleTab {
-    pub const ALL: [ConsoleTab; 9] = [
+    pub const ALL: [ConsoleTab; 10] = [
         ConsoleTab::Overview,
         ConsoleTab::Meters,
         ConsoleTab::Inputs,
@@ -61,6 +63,7 @@ impl ConsoleTab {
         ConsoleTab::Crossover,
         ConsoleTab::Outputs,
         ConsoleTab::Routing,
+        ConsoleTab::Broadcast,
         ConsoleTab::Shows,
     ];
 
@@ -72,8 +75,9 @@ impl ConsoleTab {
             ConsoleTab::Dsp => "DSP",
             ConsoleTab::OutputEq => "Output EQ",
             ConsoleTab::Crossover => "Crossover",
-            ConsoleTab::Outputs => "Outputs",
+            ConsoleTab::Outputs => "Speakers",
             ConsoleTab::Routing => "Routing",
+            ConsoleTab::Broadcast => "Broadcast",
             ConsoleTab::Shows => "Shows",
         }
     }
@@ -208,7 +212,7 @@ impl ChannelModel {
             dyn_pre_eq: false,
             assign_main: true,
             mute_group: None,
-            bus_sends_db: vec![-96.0; 4],
+            bus_sends_db: vec![-96.0; 8],
             comp_attack_ms: 12.0,
             comp_release_ms: 140.0,
             comp_makeup_db: 0.0,
@@ -434,6 +438,47 @@ fn default_sub_hpf_hz() -> f64 {
     28.0
 }
 
+/// Per-speaker dedicated DSP model matching `Inputs -> Mixer -> Output Bus -> DSP -> EQ -> Crossover -> Amp -> Speaker`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RailDspModel {
+    pub enabled: bool,
+    pub input_trim_db: f64,
+    pub stereo_width: f64,
+    pub mono_sum: bool,
+    pub gate_enabled: bool,
+    pub gate_threshold_db: f64,
+    pub gate_range_db: f64,
+    pub comp_enabled: bool,
+    pub comp_threshold_db: f64,
+    pub comp_ratio: f64,
+    pub comp_attack_ms: f64,
+    pub comp_release_ms: f64,
+    pub comp_makeup_db: f64,
+    pub clarity: ClarityModel,
+}
+
+impl Default for RailDspModel {
+    fn default() -> Self {
+        RailDspModel {
+            enabled: false,
+            input_trim_db: 0.0,
+            stereo_width: 1.0,
+            mono_sum: false,
+            gate_enabled: false,
+            gate_threshold_db: -50.0,
+            gate_range_db: -30.0,
+            comp_enabled: false,
+            comp_threshold_db: -18.0,
+            comp_ratio: 2.5,
+            comp_attack_ms: 12.0,
+            comp_release_ms: 140.0,
+            comp_makeup_db: 0.0,
+            clarity: ClarityModel::preset("reference-pure"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZoneModel {
     pub id: String,
@@ -535,9 +580,12 @@ pub struct ZoneModel {
     /// Optional Mix-Bus-to-Matrix send levels in dB (`<= -79.0` = OFF).
     #[serde(default)]
     pub matrix_bus_sends_db: Vec<f64>,
-    /// Output zone source (`None` = Main L/R or Matrix; `Some(0..4)` = Mix Bus 1..4).
+    /// Output zone source (`None` = Main L/R or Matrix; `Some(0..8)` = Output Bus 1..8).
     #[serde(default)]
     pub bus_source: Option<u8>,
+    /// Per-speaker dedicated DSP chain running before EQ & Crossover.
+    #[serde(default)]
+    pub dsp: RailDspModel,
     /// Hardware ProtectionProfile (`R-1`).
     #[serde(default)]
     pub protection: ProtectionProfile,
@@ -637,8 +685,9 @@ impl ZoneModel {
             output_channel_pair: String::new(),
             matrix_enabled: false,
             matrix_sends_db,
-            matrix_bus_sends_db: vec![-96.0; 4],
+            matrix_bus_sends_db: vec![-96.0; 8],
             bus_source: None,
+            dsp: RailDspModel::default(),
             protection: ProtectionProfile::default(),
         }
     }
@@ -1092,29 +1141,57 @@ pub fn default_mix_buses() -> Vec<MixBusModel> {
     vec![
         MixBusModel {
             id: "bus-1".into(),
-            name: "BUS 1 VOX".into(),
+            name: "BUS 1 SPK1".into(),
             color_tag: "blue".into(),
             assign_main: true,
             ..Default::default()
         },
         MixBusModel {
             id: "bus-2".into(),
-            name: "BUS 2 BAND".into(),
+            name: "BUS 2 SPK2".into(),
             color_tag: "emerald".into(),
             assign_main: true,
             ..Default::default()
         },
         MixBusModel {
             id: "bus-3".into(),
-            name: "BUS 3 SPEECH".into(),
+            name: "BUS 3 SPK3".into(),
             color_tag: "amber".into(),
             assign_main: true,
             ..Default::default()
         },
         MixBusModel {
             id: "bus-4".into(),
-            name: "BUS 4 AUX".into(),
+            name: "BUS 4 SPK4".into(),
             color_tag: "teal".into(),
+            assign_main: false,
+            ..Default::default()
+        },
+        MixBusModel {
+            id: "bus-5".into(),
+            name: "BUS 5 SPK5".into(),
+            color_tag: "orange".into(),
+            assign_main: false,
+            ..Default::default()
+        },
+        MixBusModel {
+            id: "bus-6".into(),
+            name: "BUS 6 AUX".into(),
+            color_tag: "yellow".into(),
+            assign_main: false,
+            ..Default::default()
+        },
+        MixBusModel {
+            id: "bus-7".into(),
+            name: "BUS 7 AUX".into(),
+            color_tag: "magenta".into(),
+            assign_main: false,
+            ..Default::default()
+        },
+        MixBusModel {
+            id: "bus-8".into(),
+            name: "BUS 8 AUX".into(),
+            color_tag: "crimson".into(),
             assign_main: false,
             ..Default::default()
         },
@@ -1883,21 +1960,54 @@ impl ConsoleState {
     }
 
     pub fn ensure_bus_defaults(&mut self) {
-        if self.mix_buses.len() < 4 {
+        if self.mix_buses.len() < 8 {
             let defs = default_mix_buses();
-            for item in defs.into_iter().take(4).skip(self.mix_buses.len()) {
+            for item in defs.into_iter().take(8).skip(self.mix_buses.len()) {
                 self.mix_buses.push(item);
             }
         }
-        self.mix_buses.truncate(4);
+        self.mix_buses.truncate(8);
         for ch in &mut self.channels {
-            if ch.bus_sends_db.len() < 4 {
-                ch.bus_sends_db.resize(4, -96.0);
+            if ch.bus_sends_db.len() < 8 {
+                ch.bus_sends_db.resize(8, -96.0);
             }
         }
         for z in &mut self.zones {
-            if z.matrix_bus_sends_db.len() < 4 {
-                z.matrix_bus_sends_db.resize(4, -96.0);
+            if z.matrix_bus_sends_db.len() < 8 {
+                z.matrix_bus_sends_db.resize(8, -96.0);
+            }
+        }
+    }
+
+    /// 1-click parallel architecture preset matching:
+    /// `Inputs -> Mixer -> 5+ Independent Output Buses -> Per-Speaker [DSP -> EQ -> Xover -> Amp -> Speaker]`
+    pub fn apply_five_bus_parallel_split(&mut self) {
+        self.ensure_bus_defaults();
+        let bus_count = self.zones.len().clamp(5, 8);
+        for (bi, b) in self.mix_buses.iter_mut().enumerate() {
+            if bi < bus_count {
+                b.mute = false;
+                b.assign_main = false;
+                b.level_db = 0.0;
+            }
+        }
+        for ch in &mut self.channels {
+            if ch.bus_sends_db.len() < 8 {
+                ch.bus_sends_db.resize(8, -96.0);
+            }
+            if !ch.mute {
+                for slot in ch.bus_sends_db.iter_mut().take(bus_count) {
+                    if *slot <= -79.0 {
+                        *slot = 0.0;
+                    }
+                }
+            }
+        }
+        for (zi, z) in self.zones.iter_mut().enumerate() {
+            if zi < 8 {
+                z.routed_enabled = true;
+                z.matrix_enabled = false;
+                z.bus_source = Some(zi as u8);
             }
         }
     }
@@ -1976,9 +2086,13 @@ impl ConsoleState {
                     ch.assign_main = s.assign_main;
                     ch.mute_group = s.mute_group;
                     ch.bus_sends_db = if s.bus_sends_db.is_empty() {
-                        vec![-96.0; 4]
+                        vec![-96.0; 8]
                     } else {
-                        s.bus_sends_db.clone()
+                        let mut v = s.bus_sends_db.clone();
+                        if v.len() < 8 {
+                            v.resize(8, -96.0);
+                        }
+                        v
                     };
                     ch.comp_attack_ms = s.comp_attack_ms;
                     ch.comp_release_ms = s.comp_release_ms;
@@ -2093,11 +2207,18 @@ impl ConsoleState {
                         z.matrix_sends_db = sz.matrix_sends_db.clone();
                         z.matrix_sends_db.resize(self.channels.len().max(1), -96.0);
                         z.matrix_bus_sends_db = if sz.matrix_bus_sends_db.is_empty() {
-                            vec![-96.0; 4]
+                            vec![-96.0; 8]
                         } else {
-                            sz.matrix_bus_sends_db.clone()
+                            let mut v = sz.matrix_bus_sends_db.clone();
+                            if v.len() < 8 {
+                                v.resize(8, -96.0);
+                            }
+                            v
                         };
                         z.bus_source = sz.bus_source;
+                    }
+                    if scope.dsp {
+                        z.dsp = sz.dsp.clone();
                     }
                 }
             }
@@ -2392,7 +2513,7 @@ impl ConsoleState {
         let mix_buses: Vec<MixBusConfig> = self
             .mix_buses
             .iter()
-            .take(4)
+            .take(8)
             .map(|b| MixBusConfig {
                 id: b.id.clone(),
                 name: b.name.clone(),
@@ -2515,6 +2636,32 @@ impl ConsoleState {
                     matrix_sends_db: z.matrix_sends_db.clone(),
                     matrix_bus_sends_db: z.matrix_bus_sends_db.clone(),
                     bus_source: z.bus_source,
+                    dsp: Some(RailDspConfig {
+                        enabled: z.dsp.enabled,
+                        input_trim_db: z.dsp.input_trim_db,
+                        stereo_width: if z.dsp.mono_sum { 0.0 } else { z.dsp.stereo_width },
+                        gate_enabled: z.dsp.gate_enabled,
+                        gate_threshold_db: z.dsp.gate_threshold_db,
+                        gate_range_db: z.dsp.gate_range_db,
+                        comp_enabled: z.dsp.comp_enabled,
+                        comp_threshold_db: z.dsp.comp_threshold_db,
+                        comp_ratio: z.dsp.comp_ratio,
+                        comp_attack_ms: z.dsp.comp_attack_ms,
+                        comp_release_ms: z.dsp.comp_release_ms,
+                        comp_makeup_db: z.dsp.comp_makeup_db,
+                        clarity: ClarityConfig {
+                            enabled: z.dsp.clarity.enabled,
+                            profile: z.dsp.clarity.profile.clone(),
+                            de_mud_pct: z.dsp.clarity.de_mud_pct,
+                            focus_pct: z.dsp.clarity.focus_pct,
+                            air_silk_pct: z.dsp.clarity.air_silk_pct,
+                            deep_bass_pct: z.dsp.clarity.deep_bass_pct,
+                            glue_pct: z.dsp.clarity.glue_pct,
+                            space_pct: z.dsp.clarity.space_pct,
+                            small_speaker_guard: z.dsp.clarity.small_speaker_guard,
+                            auto_loudness_match: z.dsp.clarity.auto_loudness_match,
+                        },
+                    }),
                     protection: Some(z.protection.clone()),
                     amp: Some(OutputAmpConfig {
                         limiter_enabled: z.limiter_enabled,

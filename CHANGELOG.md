@@ -5,6 +5,20 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-03 — Unified Merge: GitHub v2.1.6 (8-Bus + Per-Speaker DSP) integrated into the Pure-Rust v2.3.0 Console
+
+### Merged from the parallel GitHub line (v2.1.6, `dfa2bce`)
+
+- **8 independent stereo output buses** — `MAX_BUSES` 4 -> 8, `B1..B8` strip sends, Speaker `SRC` bus selector, 1-click `5-BUS PARALLEL SPLIT` preset (`Inputs -> Mixer -> 5+ Output Buses -> Per-Speaker Chain`).
+- **Dedicated per-speaker DSP** — `RailDspConfig` / `RailDspProcessor` (Trim, Stereo Width, Gate, Compressor, Clarity) running **before** the per-rail 20-band EQ / Crossover / Amp stages, with the `DSP TARGET:` selector (`MASTER BUS (SHARED)` vs `SPK 1..N`). The engine-side work (params/rail/tests/control) authored under `src-tauri/src/engine/` on the GitHub line was merged into the relocated `src-native/src/engine/` tree (v2.3.0 moved the engine in-tree when the Tauri shell was removed — nothing was discarded).
+- **Console UX from v2.1.6** — high-visibility labeled `ON`/`OFF` switches (58x22 pill), `MONITOR`/`SIGNAL`/`SYSTEM` nav spine groups, top-level `Broadcast` tab (OBS Bridge / Recorder / OBS Remote), 4-subtab `Routing`, `[DSP] [EQ] [XOV]` quick-jump buttons, `Speakers` tab rename.
+- **Dropped with the web stack (deliberately):** the v2.1.6 app-side touches to `src/`, `src-tauri/` shells and `package.json` were version bumps and web UI touches on stack that v2.3.0 removed by directive — superseded here.
+
+### Merge conflict resolutions
+
+- `render_workspace_dsp` now takes BOTH `engine_dsp_ms` (v2.2.0 honest DSP-load telemetry) and `navigate_to` (v2.1.6 cross-tab quick jumps).
+- Versions unified at `2.4.0` (console + engine + OBS plugin + installer).
+
 ## [2.3.0] - 2026-12-03 — External-Audit Gap Closure + Pure-Rust Transition (Next.js Stack Removed Completely)
 
 ### External audit verified against the real system state
@@ -84,6 +98,16 @@ zero in-console HTTP/WS server, zero JavaScript.
 - **80 Hz sidechain HPFs on channel-strip and FX-pedal compressors** (master/mix-bus already had them) — bass-heavy channels no longer modulate full-band gain at note rate.
 - **AFS notch deepening is slew-limited** (1.5 dB per retrigger instead of hard -3 dB steps — no more "wa-wa" hollowing on held notes).
 - **Service presets de-stacked:** Youth limiter release `35 -> 90 ms`; comp makeup trimmed (3.5 -> 2.0 / 2.0 -> 1.5 dB) so comp+makeup peaks stop slamming straight into the limiter.
+
+## [2.1.6] - 2026-12-03 — 8-Bus Parallel Architecture, Per-Speaker DSP & Switch/Tab UX Overhaul
+
+### Architecture & DSP
+- **8 Independent Stereo Output Buses:** Upgraded `MAX_BUSES` from `4` to `8`, added `B1..B8` strip sends, Speaker `SRC` bus selector, and a 1-click `5-BUS PARALLEL SPLIT` preset for independent parallel speaker/zone routing (`Inputs -> Mixer -> 5+ Output Buses -> Per-Speaker Chain`).
+- **Dedicated Per-Speaker DSP:** Added `RailDspConfig` / `RailDspProcessor` running per-speaker Trim, Stereo Width, Gate, Compressor, and Clarity **before** the per-rail 20-band EQ, Crossover, and Amplifier stages, with a `DSP TARGET:` selector (`MASTER BUS (SHARED)` vs `SPK 1..N`) in the DSP workspace.
+
+### Console UI & Navigation
+- **High-Visibility Labeled Switches:** Upgraded `console_led_switch` from `38x19` to a `58x22` rounded pill with explicit bold `"ON"` / `"OFF"` labels, `PointingHand` hover cursors, tooltips, and higher-contrast tactile buttons (`console_tactile_button_sized` and `console_sub_tabs`).
+- **Reorganized Navigation & De-clumped Workspaces:** Grouped left nav spine into `MONITOR` / `SIGNAL` / `SYSTEM`, promoted a dedicated top-level `Broadcast` tab (`OBS Bridge`, `Studio FLAC/WAV Recorder`, `OBS Remote`), focused `Routing` into 4 clean subtabs (`Patchbay`, `N x M Matrix`, `Room Cal`, `Diagnostics`), and added clearer `MUTE`, `STANDBY`, `LIMITER`, `POL Ø` labels and `[DSP] [EQ] [XOV]` quick-jump buttons.
 
 ## [2.1.5] - 2026-12-02 — External Audit Remediation & Low-Latency IAudioClient3 Overhaul
 

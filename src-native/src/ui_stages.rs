@@ -98,6 +98,8 @@ pub struct UiSelection {
     pub undo_memory: Option<ShowMemory>,
     pub new_memory_name: String,
     pub recall_scope: RecallScope,
+    /// `None` = Master Bus DSP; `Some(i)` = Dedicated Per-Speaker DSP (`OutputRail[i]`).
+    pub dsp_target_zone: Option<usize>,
 }
 
 impl Default for UiSelection {
@@ -133,6 +135,7 @@ impl Default for UiSelection {
             undo_memory: None,
             new_memory_name: String::new(),
             recall_scope: RecallScope::default(),
+            dsp_target_zone: None,
         }
     }
 }
@@ -393,7 +396,7 @@ pub fn render_workspace_inputs(
         "Modular broadcast channel strips, VCA master control groups, path EQ/Dynamics & 12-pedal inserts",
         Some((
             &mut sel.inputs_subtab,
-            &["Fader Bank", "Path Processing", "VCA Masters", "12-Pedal Inserts"],
+            &["Faders", "Channel Strip", "Buses & Groups", "FX Pedals"],
         )),
     );
 
@@ -652,10 +655,10 @@ pub fn render_workspace_inputs(
                     }
                 }
                 ui.label(RichText::new("BUS:").monospace().size(8.5).color(TEXT_MUTED));
-                if ch.bus_sends_db.len() < 4 {
-                    ch.bus_sends_db.resize(4, -96.0);
+                if ch.bus_sends_db.len() < 8 {
+                    ch.bus_sends_db.resize(8, -96.0);
                 }
-                for (bi, send_val) in ch.bus_sends_db.iter_mut().enumerate().take(4usize) {
+                for (bi, send_val) in ch.bus_sends_db.iter_mut().enumerate().take(8usize) {
                     let send_on = *send_val > -79.0;
                     if console_tactile_button(ui, &format!("B{}", bi + 1), send_on, ACCENT_TEAL, locked).clicked() {
                         *send_val = if send_on { -96.0 } else { 0.0 };
@@ -1013,8 +1016,15 @@ pub fn render_workspace_inputs(
             console_panel(ui, total_w, bus_strip_h, Some(ACCENT_TEAL), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    ui.label(RichText::new("MIX BUSES (SUBGROUPS / AUX) & MUTE GROUPS").monospace().size(9.5).strong().color(ACCENT_TEAL));
-                    ui.add_space(8.0);
+                    ui.label(RichText::new("8 OUTPUT BUSES (SUBGROUPS / PARALLEL AUX) & MUTE GROUPS").monospace().size(9.5).strong().color(ACCENT_TEAL));
+                    if console_tactile_button(ui, "5-BUS PARALLEL SPLIT", false, ACCENT_EMERALD, locked)
+                        .on_hover_text("Route speakers 1..5+ each to their own independent Output Bus (Bus 1..5 -> DSP -> EQ -> Xover -> Amp)")
+                        .clicked()
+                    {
+                        state.apply_five_bus_parallel_split();
+                        changed = true;
+                    }
+                    ui.add_space(6.0);
                     for (mgi, mg_slot) in state.mute_groups.iter_mut().enumerate() {
                         let mg_on = *mg_slot;
                         if console_tactile_button(ui, &format!("MUTE GRP {}", mgi + 1), mg_on, ACCENT_CRIMSON, locked).clicked() {
@@ -1024,53 +1034,58 @@ pub fn render_workspace_inputs(
                     }
                 });
                 ui.add_space(4.0);
-                let bw = ((ui.available_width() - gap * 3.0) / 4.0).max(150.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (bi, b) in state.mix_buses.iter_mut().enumerate().take(4) {
-                        let bcol = strip_palette_color(&b.color_tag);
-                        let b_rms = if running && !b.mute {
-                            meters.bus_rms_db.get(bi).copied().unwrap_or(-60.0)
-                        } else {
-                            -60.0
-                        };
-                        let b_pk = if running && !b.mute {
-                            meters.bus_peak_db.get(bi).copied().unwrap_or(-60.0)
-                        } else {
-                            -60.0
-                        };
-                        console_well(ui, bw, 84.0, if b.mute { ACCENT_CRIMSON } else { bcol }, |ui| {
-                            let biw = ui.available_width();
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&b.name).monospace().size(8.5).strong().color(bcol));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(format!("{:+.1}dB", b.level_db)).monospace().size(8.5).color(TEXT_PRIMARY));
+                let bw = ((ui.available_width() - gap * 4.0) / 5.0).clamp(140.0, 210.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("hkm_output_buses_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (bi, b) in state.mix_buses.iter_mut().enumerate().take(8) {
+                                let bcol = strip_palette_color(&b.color_tag);
+                                let b_rms = if running && !b.mute {
+                                    meters.bus_rms_db.get(bi).copied().unwrap_or(-60.0)
+                                } else {
+                                    -60.0
+                                };
+                                let b_pk = if running && !b.mute {
+                                    meters.bus_peak_db.get(bi).copied().unwrap_or(-60.0)
+                                } else {
+                                    -60.0
+                                };
+                                console_well(ui, bw, 84.0, if b.mute { ACCENT_CRIMSON } else { bcol }, |ui| {
+                                    let biw = ui.available_width();
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&b.name).monospace().size(8.5).strong().color(bcol));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(RichText::new(format!("{:+.1}dB", b.level_db)).monospace().size(8.5).color(TEXT_PRIMARY));
+                                        });
+                                    });
+                                    console_horizontal_led_meter(ui, b_rms, b_pk, biw, 5.0, 12);
+                                    ui.add_space(2.0);
+                                    if console_horizontal_fader(ui, &mut b.level_db, -48.0, 10.0, 0.0, biw, bcol, locked) {
+                                        changed = true;
+                                    }
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if console_tactile_button(ui, "CUT", b.mute, ACCENT_CRIMSON, locked).clicked() {
+                                            b.mute = !b.mute;
+                                            changed = true;
+                                        }
+                                        if console_tactile_button(ui, "PFL", b.solo, ACCENT_AMBER, locked).clicked() {
+                                            b.solo = !b.solo;
+                                            changed = true;
+                                        }
+                                        if console_tactile_button(ui, if b.assign_main { "SUB→PA" } else { "AUX" }, b.assign_main, ACCENT_EMERALD, locked).clicked() {
+                                            b.assign_main = !b.assign_main;
+                                            changed = true;
+                                        }
+                                    });
                                 });
-                            });
-                            console_horizontal_led_meter(ui, b_rms, b_pk, biw, 5.0, 12);
-                            ui.add_space(2.0);
-                            if console_horizontal_fader(ui, &mut b.level_db, -48.0, 10.0, 0.0, biw, bcol, locked) {
-                                changed = true;
                             }
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                if console_tactile_button(ui, "CUT", b.mute, ACCENT_CRIMSON, locked).clicked() {
-                                    b.mute = !b.mute;
-                                    changed = true;
-                                }
-                                if console_tactile_button(ui, "PFL", b.solo, ACCENT_AMBER, locked).clicked() {
-                                    b.solo = !b.solo;
-                                    changed = true;
-                                }
-                                if console_tactile_button(ui, if b.assign_main { "SUB→PA" } else { "AUX" }, b.assign_main, ACCENT_EMERALD, locked).clicked() {
-                                    b.assign_main = !b.assign_main;
-                                    changed = true;
-                                }
-                            });
                         });
-                    }
-                });
+                    });
             });
         }
 
@@ -1207,28 +1222,237 @@ pub fn render_workspace_dsp(
     running: bool,
     sample_rate: u32,
     engine_dsp_ms: f32,
+    navigate_to: &mut Option<ConsoleTab>,
 ) -> bool {
     let mut changed = false;
-    render_workspace_header(
-        ui,
-        "MASTER DSP ENGINE",
-        "Clarity Kitchen, Bus Dynamics with live transfer curve, 31-Band GEQ, Broadcast Protection & AFS Pro",
-        Some((
-            &mut sel.dsp_subtab,
-            &[
-                "Clarity Kitchen",
-                "Bus Dynamics & Delay",
-                "31-Band GEQ",
-                "Broadcast Protection",
-                "Feedback AFS",
-            ],
-        )),
-    );
+    if sel.dsp_target_zone.map(|idx| idx >= state.zones.len()).unwrap_or(false) {
+        sel.dsp_target_zone = None;
+    }
+    if let Some(zi) = sel.dsp_target_zone {
+        render_workspace_header(
+            ui,
+            &format!("SPEAKER {} DEDICATED DSP", zi + 1),
+            "Isolated speaker-level DSP chain: Inputs -> Mixer -> Bus -> [SPK DSP] -> EQ -> Xover -> Amp -> Speaker",
+            None,
+        );
+    } else {
+        render_workspace_header(
+            ui,
+            "MASTER BUS DSP",
+            "Shared Master Bus processing (use target selector below for per-speaker dedicated DSP)",
+            Some((
+                &mut sel.dsp_subtab,
+                &[
+                    "Clarity",
+                    "Dynamics",
+                    "31-Band EQ",
+                    "Protection",
+                    "Feedback AFS",
+                ],
+            )),
+        );
+    }
 
     let avail = ui.available_size();
     let total_w = avail.x.max(660.0);
-    let total_h = avail.y.max(380.0);
+    let total_h = (avail.y - 30.0).max(340.0);
     let locked = sel.locked;
+
+    egui::ScrollArea::horizontal()
+        .id_salt("hkm_dsp_target_selector")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("DSP TARGET:").monospace().size(8.5).color(TEXT_MUTED));
+                if console_tactile_button(ui, "MASTER BUS (SHARED)", sel.dsp_target_zone.is_none(), ACCENT_TEAL, false).clicked() {
+                    sel.dsp_target_zone = None;
+                }
+                for (zi, z) in state.zones.iter().enumerate() {
+                    let active = sel.dsp_target_zone == Some(zi);
+                    let dot = if z.dsp.enabled { "● " } else { "" };
+                    let lbl = format!("{dot}SPK {}: {}", zi + 1, short_name(&z.name, 14));
+                    if console_tactile_button(
+                        ui,
+                        &lbl,
+                        active,
+                        if z.dsp.enabled { ACCENT_BLUE_BRIGHT } else { ACCENT_BLUE },
+                        false,
+                    )
+                    .on_hover_text("Independent Per-Speaker DSP (before this speaker's EQ, Crossover, and Amplifier)")
+                    .clicked()
+                    {
+                        sel.dsp_target_zone = Some(zi);
+                    }
+                }
+            });
+        });
+    ui.add_space(4.0);
+
+    if let Some(zi) = sel.dsp_target_zone {
+        let z = &mut state.zones[zi];
+        let zname = z.name.clone();
+        let src_str = if z.matrix_enabled {
+            "N x M MATRIX".to_string()
+        } else if let Some(bi) = z.bus_source {
+            format!("OUTPUT BUS {}", bi + 1)
+        } else {
+            "MASTER BUS".to_string()
+        };
+        let zdsp = &mut z.dsp;
+        console_panel(ui, total_w, (total_h * 0.96).max(320.0), Some(ACCENT_BLUE_BRIGHT), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                if console_led_switch(ui, &mut zdsp.enabled, ACCENT_BLUE_BRIGHT, locked) {
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(format!("SPK {} DEDICATED DSP — {} ({src_str})", zi + 1, zname.to_uppercase()))
+                        .monospace()
+                        .size(10.5)
+                        .strong()
+                        .color(ACCENT_BLUE_BRIGHT),
+                );
+                if console_tactile_button(ui, "FLAT UNITY", false, TEXT_MUTED, locked).clicked() {
+                    *zdsp = crate::state::RailDspModel::default();
+                    zdsp.enabled = true;
+                    changed = true;
+                }
+                if console_tactile_button(ui, "LOAD CLEAN PUNCH", false, ACCENT_EMERALD, locked).clicked() {
+                    zdsp.enabled = true;
+                    zdsp.clarity = ClarityModel::preset("clean-punch");
+                    changed = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if console_tactile_button(ui, "SPEAKERS →", false, TEXT_SECONDARY, false).clicked() {
+                        *navigate_to = Some(ConsoleTab::Outputs);
+                    }
+                    if console_tactile_button(ui, "XOVER →", false, ACCENT_TEAL, false).clicked() {
+                        sel.selected_zone = zi;
+                        *navigate_to = Some(ConsoleTab::Crossover);
+                    }
+                    if console_tactile_button(ui, "EDIT EQ →", false, ACCENT_BLUE, false).clicked() {
+                        sel.selected_zone = zi;
+                        *navigate_to = Some(ConsoleTab::OutputEq);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let gap = 8.0_f32;
+            let cw = ((total_w - gap * 2.0 - 24.0) / 3.0).max(200.0);
+            let ch = (total_h - 85.0).max(240.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                // Card 1: Trim, Width & Gate
+                console_panel(ui, cw, ch, Some(ACCENT_EMERALD), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("TRIM, WIDTH & GATE").monospace().size(9.5).strong().color(ACCENT_EMERALD));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if console_tactile_button(ui, "MONO", zdsp.mono_sum, ACCENT_AMBER, locked).clicked() {
+                                zdsp.mono_sum = !zdsp.mono_sum;
+                                changed = true;
+                            }
+                            if console_led_switch(ui, &mut zdsp.gate_enabled, ACCENT_EMERALD, locked) {
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        if console_encoder(ui, "TRIM", &mut zdsp.input_trim_db, -36.0, 24.0, 0.0, "dB", ACCENT_TEAL, 36.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "WIDTH", &mut zdsp.stereo_width, 0.0, 1.5, 1.0, "x", ACCENT_BLUE_BRIGHT, 36.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "GATE THR", &mut zdsp.gate_threshold_db, -80.0, -10.0, -50.0, "dB", ACCENT_EMERALD, 36.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "RANGE", &mut zdsp.gate_range_db, -60.0, 0.0, -30.0, "dB", ACCENT_TEAL, 36.0, locked) {
+                            changed = true;
+                        }
+                    });
+                });
+
+                // Card 2: Dedicated Per-Speaker Dynamics Compressor
+                console_panel(ui, cw, ch, Some(ACCENT_AMBER), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("SPEAKER DYNAMICS").monospace().size(9.5).strong().color(ACCENT_AMBER));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if console_led_switch(ui, &mut zdsp.comp_enabled, ACCENT_AMBER, locked) {
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        if console_encoder(ui, "THRESH", &mut zdsp.comp_threshold_db, -60.0, 0.0, -18.0, "dB", ACCENT_AMBER, 34.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "RATIO", &mut zdsp.comp_ratio, 1.0, 16.0, 2.5, ":1", ACCENT_ORANGE, 34.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "ATK", &mut zdsp.comp_attack_ms, 1.0, 200.0, 12.0, "ms", ACCENT_TEAL, 34.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "REL", &mut zdsp.comp_release_ms, 20.0, 1000.0, 140.0, "ms", ACCENT_BLUE_BRIGHT, 34.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "MAKEUP", &mut zdsp.comp_makeup_db, -6.0, 18.0, 0.0, "dB", ACCENT_EMERALD, 34.0, locked) {
+                            changed = true;
+                        }
+                    });
+                });
+
+                // Card 3: Dedicated Per-Speaker Clarity / Clean Punch
+                console_panel(ui, cw, ch, Some(ACCENT_BLUE), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        ui.label(RichText::new("RAIL CLARITY").monospace().size(9.5).strong().color(ACCENT_BLUE_BRIGHT));
+                        if console_led_switch(ui, &mut zdsp.clarity.enabled, ACCENT_BLUE, locked) {
+                            changed = true;
+                        }
+                        for (id, lbl) in [
+                            ("clean-punch", "PUNCH"),
+                            ("live-pa", "PA"),
+                            ("studio-clarity", "STUDIO"),
+                            ("reference-pure", "OFF"),
+                        ] {
+                            if console_tactile_button(ui, lbl, zdsp.clarity.profile == id, ACCENT_TEAL, locked).clicked() {
+                                zdsp.clarity = ClarityModel::preset(id);
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        if console_encoder(ui, "DE-MUD", &mut zdsp.clarity.de_mud_pct, 0.0, 100.0, 0.0, "%", ACCENT_AMBER, 32.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "FOCUS", &mut zdsp.clarity.focus_pct, 0.0, 100.0, 38.0, "%", ACCENT_TEAL, 32.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "AIR", &mut zdsp.clarity.air_silk_pct, 0.0, 100.0, 22.0, "%", ACCENT_BLUE_BRIGHT, 32.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "BASS", &mut zdsp.clarity.deep_bass_pct, 0.0, 100.0, 32.0, "%", ACCENT_EMERALD, 32.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "GLUE", &mut zdsp.clarity.glue_pct, 0.0, 100.0, 0.0, "%", ACCENT_BLUE, 32.0, locked) {
+                            changed = true;
+                        }
+                        if console_encoder(ui, "SPACE", &mut zdsp.clarity.space_pct, 0.0, 100.0, 0.0, "%", ACCENT_YELLOW, 32.0, locked) {
+                            changed = true;
+                        }
+                    });
+                });
+            });
+        });
+        return changed;
+    }
 
     match sel.dsp_subtab {
         // Sub-tab 0: Clarity Kitchen + Live RTA
@@ -1268,7 +1492,7 @@ pub fn render_workspace_dsp(
                         if console_led_switch(ui, &mut state.clarity.enabled, ACCENT_BLUE, locked) {
                             changed = true;
                         }
-                        ui.label(RichText::new("IN").monospace().size(9.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("CLARITY").monospace().size(9.0).color(TEXT_MUTED));
                     });
                 });
 
@@ -2815,6 +3039,13 @@ pub fn render_workspace_outputs(
             }
             changed = true;
         }
+        if console_tactile_button(ui, "5-BUS SPLIT", false, ACCENT_BLUE_BRIGHT, locked)
+            .on_hover_text("Assign Speaker 1..5+ each to its own independent Output Bus (Bus 1..5 -> DSP -> EQ -> Xover -> Amp)")
+            .clicked()
+        {
+            state.apply_five_bus_parallel_split();
+            changed = true;
+        }
     });
     ui.add_space(5.0);
     let extra_h = 28.0_f32;
@@ -2822,7 +3053,7 @@ pub fn render_workspace_outputs(
     let count = total_zones;
     let gap = 7.0_f32;
     let col_w = ((total_w - gap * (count as f32 - 1.0)) / count as f32).clamp(192.0, 265.0);
-    let card_h = (total_h - extra_h).max(385.0);
+    let card_h = (total_h - extra_h).max(430.0);
     let primary_ep = state.output_endpoint_id.clone();
 
     egui::ScrollArea::horizontal()
@@ -2861,6 +3092,7 @@ pub fn render_workspace_outputs(
                     is_primary,
                     &[
                         ("OVL", rm.clipping && running, ACCENT_CRIMSON),
+                        ("DSP", z.dsp.enabled, ACCENT_BLUE_BRIGHT),
                         ("LIM", z.limiter_enabled, ACCENT_EMERALD),
                     ],
                 );
@@ -2886,7 +3118,8 @@ pub fn render_workspace_outputs(
                 ui.add_space(3.0);
                 console_gr_bar(ui, "LIM GR", z_gr, iw);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                     let prot_on = z.protection.enabled;
                     if console_tactile_button(
                         ui,
@@ -2912,20 +3145,45 @@ pub fn render_workspace_outputs(
                         }
                         changed = true;
                     }
-                    if !z.matrix_enabled {
-                        let src_lbl = match z.bus_source {
-                            Some(bi) => format!("SRC: B{}", bi + 1),
-                            None => "SRC: MAIN".into(),
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("SRC:").monospace().size(8.5).color(TEXT_MUTED));
+                        let src_text = if z.matrix_enabled {
+                            "MATRIX".to_string()
+                        } else if let Some(bi) = z.bus_source {
+                            format!("BUS {}", bi + 1)
+                        } else {
+                            "MASTER".to_string()
                         };
-                        if console_tactile_button(ui, &src_lbl, z.bus_source.is_some(), ACCENT_TEAL, locked).clicked() {
-                            z.bus_source = match z.bus_source {
-                                None => Some(0),
-                                Some(b) if b < 3 => Some(b + 1),
-                                Some(_) => None,
-                            };
-                            changed = true;
-                        }
-                    }
+                        egui::ComboBox::from_id_salt(("hkm_zone_src_combo", i))
+                            .selected_text(RichText::new(src_text).monospace().size(8.5).color(ACCENT_TEAL))
+                            .width((iw - 108.0).clamp(64.0, 108.0))
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(!z.matrix_enabled && z.bus_source.is_none(), "MASTER BUS").clicked() {
+                                    z.matrix_enabled = false;
+                                    z.bus_source = None;
+                                    changed = true;
+                                }
+                                for bi in 0..8u8 {
+                                    let bname = state
+                                        .mix_buses
+                                        .get(bi as usize)
+                                        .map(|b| b.name.as_str())
+                                        .unwrap_or("BUS");
+                                    if ui
+                                        .selectable_label(!z.matrix_enabled && z.bus_source == Some(bi), format!("BUS {}: {bname}", bi + 1))
+                                        .clicked()
+                                    {
+                                        z.matrix_enabled = false;
+                                        z.bus_source = Some(bi);
+                                        changed = true;
+                                    }
+                                }
+                                if ui.selectable_label(z.matrix_enabled, "N x M MATRIX").clicked() {
+                                    z.matrix_enabled = true;
+                                    changed = true;
+                                }
+                            });
+                    });
                 });
                 ui.add_space(4.0);
 
@@ -2971,11 +3229,11 @@ pub fn render_workspace_outputs(
                     let bw = ((iw - 4.0) * 0.5).max(46.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if console_tactile_button_sized(ui, "CUT", z.mute, ACCENT_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "MUTE", z.mute, ACCENT_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.mute = !z.mute;
                             changed = true;
                         }
-                        if console_tactile_button_sized(ui, "STBY", z.standby, ACCENT_AMBER, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "STANDBY", z.standby, ACCENT_AMBER, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.standby = !z.standby;
                             changed = true;
                         }
@@ -2983,13 +3241,30 @@ pub fn render_workspace_outputs(
                     ui.add_space(3.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if console_tactile_button_sized(ui, "LIM", z.limiter_enabled, ACCENT_EMERALD, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "LIMITER", z.limiter_enabled, ACCENT_EMERALD, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.limiter_enabled = !z.limiter_enabled;
                             changed = true;
                         }
-                        if console_tactile_button_sized(ui, "Ø180", z.polarity_inverted, ACCENT_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
+                        if console_tactile_button_sized(ui, "POL Ø", z.polarity_inverted, ACCENT_CRIMSON, locked, Vec2::new(bw, 22.0)).clicked() {
                             z.polarity_inverted = !z.polarity_inverted;
                             changed = true;
+                        }
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let jw = ((iw - 6.0) / 3.0).max(36.0);
+                        if console_tactile_button_sized(ui, "DSP", z.dsp.enabled, ACCENT_BLUE_BRIGHT, false, Vec2::new(jw, 20.0)).clicked() {
+                            sel.dsp_target_zone = Some(i);
+                            *navigate_to = Some(ConsoleTab::Dsp);
+                        }
+                        if console_tactile_button_sized(ui, "EQ", z.eq_enabled, ACCENT_BLUE, false, Vec2::new(jw, 20.0)).clicked() {
+                            sel.selected_zone = i;
+                            *navigate_to = Some(ConsoleTab::OutputEq);
+                        }
+                        if console_tactile_button_sized(ui, "XOV", z.xover_enabled, ACCENT_TEAL, false, Vec2::new(jw, 20.0)).clicked() {
+                            sel.selected_zone = i;
+                            *navigate_to = Some(ConsoleTab::Crossover);
                         }
                     });
                 } else {
@@ -3032,8 +3307,15 @@ pub fn render_workspace_outputs(
                             .size(9.0)
                             .color(ACCENT_BLUE_BRIGHT),
                         );
+                        let feed_str = if z.matrix_enabled {
+                            "N x M Matrix".to_string()
+                        } else if let Some(bi) = z.bus_source {
+                            format!("Output Bus {}", bi + 1)
+                        } else {
+                            "Master Bus".to_string()
+                        };
                         ui.label(
-                            RichText::new(format!("FEED: {}", if z.matrix_enabled { "N x M Matrix" } else { "Master Bus" }))
+                            RichText::new(format!("FEED: {feed_str}  ·  DSP: {}", if z.dsp.enabled { "ON" } else { "OFF" }))
                                 .monospace()
                                 .size(9.0)
                                 .color(ACCENT_EMERALD),
@@ -3041,6 +3323,10 @@ pub fn render_workspace_outputs(
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        if console_tactile_button(ui, "DSP", false, ACCENT_BLUE_BRIGHT, false).clicked() {
+                            sel.dsp_target_zone = Some(i);
+                            *navigate_to = Some(ConsoleTab::Dsp);
+                        }
                         if console_tactile_button(ui, "EDIT EQ", false, ACCENT_BLUE, false).clicked() {
                             sel.selected_zone = i;
                             *navigate_to = Some(ConsoleTab::OutputEq);
@@ -3073,7 +3359,7 @@ pub struct BroadcastUiCtx<'a> {
 }
 
 // ===========================================================================
-// 6. ROUTING WORKSPACE (`Speaker Patchbay` | `N x M Matrix & N-1` | `Room Calibration` | `Engine Diagnostics` | `Broadcast · REC & OBS`)
+// 6. ROUTING & CALIBRATION WORKSPACE (`Patchbay` | `N x M Matrix` | `Room Cal` | `Diagnostics`)
 // ===========================================================================
 #[allow(clippy::too_many_arguments)]
 pub fn render_workspace_routing(
@@ -3091,23 +3377,22 @@ pub fn render_workspace_routing(
     rescan: &mut bool,
     save_now: &mut bool,
     trigger_sweep: &mut bool,
-    mut broadcast: BroadcastUiCtx<'_>,
     navigate_to: &mut Option<ConsoleTab>,
     toast_out: &mut Option<String>,
 ) -> bool {
     let mut changed = false;
+    sel.routing_subtab = sel.routing_subtab.min(3);
     render_workspace_header(
         ui,
-        "PATCHBAY, MATRIX, CALIBRATION & BROADCAST",
-        "Hardware speaker routing, N x M Matrix, Room Calibration, Studio WAV Recording & OBS Broadcast",
+        "ROUTING & CALIBRATION",
+        "Hardware speaker patchbay, N x M Matrix & Mix-Minus, Room Calibration & Engine Diagnostics",
         Some((
             &mut sel.routing_subtab,
             &[
-                "Speaker Patchbay",
-                "N x M Matrix & N-1",
-                "Room Calibration (ATM)",
-                "Engine Diagnostics",
-                "Broadcast · REC & OBS",
+                "Patchbay",
+                "N x M Matrix",
+                "Room Cal",
+                "Diagnostics",
             ],
         )),
     );
@@ -3484,7 +3769,7 @@ pub fn render_workspace_routing(
         }
 
         // Sub-tab 3: Zero-Latency Breakdown & 24/7 Stability Telemetry
-        3 => {
+        _ => {
             let gap = 8.0_f32;
             let half_w = ((total_w - gap) * 0.5).max(300.0);
 
@@ -3562,61 +3847,86 @@ pub fn render_workspace_routing(
                 });
             });
         }
+    }
 
-        // Sub-tab 4: Broadcast Stream Bus, Studio Lossless Recorder (FLAC/WAV) & OBS WebSocket v5 Remote
-        _ => {
-            let gap = 8.0_f32;
-            let stacked = total_w < 860.0;
-            let col_w = if stacked {
-                total_w
-            } else {
-                ((total_w - gap * 2.0) / 3.0).max(270.0)
-            };
-            let col_min_h = if stacked { 340.0 } else { total_h.max(430.0) };
-            let renders: Vec<&EngineDeviceInfo> =
-                devices.iter().filter(|d| d.direction == "render").collect();
+    changed
+}
 
-            if stacked {
-                if render_broadcast_stream_card(
-                    ui,
-                    col_w,
-                    col_min_h,
-                    state,
-                    devices,
-                    &renders,
-                    meters,
-                    locked,
-                    &mut broadcast,
-                    toast_out,
-                ) {
-                    changed = true;
-                }
-                ui.add_space(gap);
-                render_studio_recorder_card(ui, col_w, col_min_h, state, running, locked, &mut broadcast);
-                ui.add_space(gap);
-                render_obs_remote_card(ui, col_w, col_min_h, state, locked, &broadcast);
-            } else {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    if render_broadcast_stream_card(
-                        ui,
-                        col_w,
-                        col_min_h,
-                        state,
-                        devices,
-                        &renders,
-                        meters,
-                        locked,
-                        &mut broadcast,
-                        toast_out,
-                    ) {
-                        changed = true;
-                    }
-                    render_studio_recorder_card(ui, col_w, col_min_h, state, running, locked, &mut broadcast);
-                    render_obs_remote_card(ui, col_w, col_min_h, state, locked, &broadcast);
-                });
-            }
+// ===========================================================================
+// 7. DEDICATED BROADCAST WORKSPACE (`OBS Bridge` | `Studio FLAC/WAV Recorder` | `OBS Remote WS v5`)
+// ===========================================================================
+#[allow(clippy::too_many_arguments)]
+pub fn render_workspace_broadcast(
+    ui: &mut Ui,
+    state: &mut ConsoleState,
+    devices: &[EngineDeviceInfo],
+    meters: &FastMeters,
+    running: bool,
+    locked: bool,
+    mut broadcast: BroadcastUiCtx<'_>,
+    toast_out: &mut Option<String>,
+) -> bool {
+    let mut changed = false;
+    render_workspace_header(
+        ui,
+        "BROADCAST, RECORDING & OBS",
+        "Zero-dropout Stream Bus & OBS Native Plugin Bridge, Lossless FLAC/WAV Studio Recorder & OBS Remote Control",
+        None,
+    );
+
+    let avail = ui.available_size();
+    let total_w = avail.x.max(660.0);
+    let total_h = avail.y.max(360.0);
+    let gap = 8.0_f32;
+    let stacked = total_w < 860.0;
+    let col_w = if stacked {
+        total_w
+    } else {
+        ((total_w - gap * 2.0) / 3.0).max(270.0)
+    };
+    let col_min_h = if stacked { 340.0 } else { total_h.max(430.0) };
+    let renders: Vec<&EngineDeviceInfo> =
+        devices.iter().filter(|d| d.direction == "render").collect();
+
+    if stacked {
+        if render_broadcast_stream_card(
+            ui,
+            col_w,
+            col_min_h,
+            state,
+            devices,
+            &renders,
+            meters,
+            locked,
+            &mut broadcast,
+            toast_out,
+        ) {
+            changed = true;
         }
+        ui.add_space(gap);
+        render_studio_recorder_card(ui, col_w, col_min_h, state, running, locked, &mut broadcast);
+        ui.add_space(gap);
+        render_obs_remote_card(ui, col_w, col_min_h, state, locked, &broadcast);
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            if render_broadcast_stream_card(
+                ui,
+                col_w,
+                col_min_h,
+                state,
+                devices,
+                &renders,
+                meters,
+                locked,
+                &mut broadcast,
+                toast_out,
+            ) {
+                changed = true;
+            }
+            render_studio_recorder_card(ui, col_w, col_min_h, state, running, locked, &mut broadcast);
+            render_obs_remote_card(ui, col_w, col_min_h, state, locked, &broadcast);
+        });
     }
 
     changed

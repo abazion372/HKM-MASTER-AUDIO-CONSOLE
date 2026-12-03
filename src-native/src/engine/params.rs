@@ -995,6 +995,45 @@ impl Default for ProtectionProfile {
     }
 }
 
+/// Per-speaker-rail dedicated DSP stage (`Rail -> DSP -> EQ -> Crossover -> Amplifier -> Speaker`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RailDspConfig {
+    pub enabled: bool,
+    pub input_trim_db: f64,
+    pub stereo_width: f64,
+    pub gate_enabled: bool,
+    pub gate_threshold_db: f64,
+    pub gate_range_db: f64,
+    pub comp_enabled: bool,
+    pub comp_threshold_db: f64,
+    pub comp_ratio: f64,
+    pub comp_attack_ms: f64,
+    pub comp_release_ms: f64,
+    pub comp_makeup_db: f64,
+    pub clarity: ClarityConfig,
+}
+
+impl Default for RailDspConfig {
+    fn default() -> Self {
+        RailDspConfig {
+            enabled: false,
+            input_trim_db: 0.0,
+            stereo_width: 1.0,
+            gate_enabled: false,
+            gate_threshold_db: -50.0,
+            gate_range_db: -30.0,
+            comp_enabled: false,
+            comp_threshold_db: -18.0,
+            comp_ratio: 2.5,
+            comp_attack_ms: 12.0,
+            comp_release_ms: 140.0,
+            comp_makeup_db: 0.0,
+            clarity: ClarityConfig::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SpeakerZone {
@@ -1025,6 +1064,8 @@ pub struct SpeakerZone {
     pub bus_source: Option<u8>,
     /// Mandatory loudspeaker protection profile (minimum HPF & non-bypassable ceiling).
     pub protection: Option<ProtectionProfile>,
+    /// Dedicated per-speaker DSP stage running BEFORE per-rail EQ & Crossover.
+    pub dsp: Option<RailDspConfig>,
     pub amp: Option<OutputAmpConfig>,
     pub hardware_output_id: Option<String>,
     /// `${deviceId}::jack::${slot}` discrete jack patch.
