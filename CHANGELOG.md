@@ -5,6 +5,17 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-12-03 — v2.4.0 Unified Release, Signal-Chain Fixes & Green CI
+
+### Audio Engine & Console Fixes
+- **True-Peak Limiter Clean Headroom:** Adjusted `TruePeakLimiter::soft_ceiling` safety knee from `0.98 * ceiling` to `0.996 * ceiling` (preventing harmonic soft-clipping THD during steady +6 dB overdrive while keeping the `5 ms` lookahead PA punch curve intact), cached `slow_attack_coeff`, and hoisted polyphase FIR history slices.
+- **Glitch-Guard Microsecond Tracking:** Switched adaptive capture-ring clean streak tracking (`clean_us`) from truncated milliseconds to microseconds so sub-millisecond block intervals decay reliably after `10 s` of clean pulls.
+- **Reference-Pure Default Clarity:** Fixed `ClarityModel::preset("reference-pure")` so `auto_loudness_match` defaults to `false` for true bit-transparent out-of-the-box signal flow.
+- **v2.4.0 Merge & Cross-Platform Plumbing:** Fixed ASIO module visibility (`MAX_FEEDS`), synced `render_workspace_dsp` / `render_workspace_routing` latency telemetry parameters, and completed `engine-check` non-Windows cross-check dependencies (`flac-codec`, `winreg`, Win32 features).
+
+### CI & Supply Chain Security
+- Added repository [deny.toml](deny.toml) policy (`cargo-deny` licenses, advisories, bans, sources), upgraded `pin-project-lite` (`0.2.18 -> 0.2.19`), and configured `cargo-audit --deny warnings` for both `src-native` and `src-obs-plugin`.
+
 ## [2.4.0] - 2026-12-03 — Unified Merge: GitHub v2.1.6 (8-Bus + Per-Speaker DSP) integrated into the Pure-Rust v2.3.0 Console
 
 ### Merged from the parallel GitHub line (v2.1.6, `dfa2bce`)

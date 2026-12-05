@@ -61,7 +61,7 @@ import sys, pathlib
 ver = sys.argv[1]
 p = pathlib.Path("src-obs-plugin/Cargo.lock")
 s = p.read_text()
-for pkg in ('name = "hkm-audio-source", 'name = "hkm-obs-plugin"'):
+for pkg in ('name = "hkm-audio-source"', 'name = "hkm-obs-plugin"'):
     i = s.find(pkg)
     if i == -1:
         continue
