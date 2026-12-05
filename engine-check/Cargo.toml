@@ -2,6 +2,9 @@
 name = "engine-check"
 version = "0.1.0"
 edition = "2021"
+# Match src-native's MSRV so local clippy behaves exactly like the CI gate
+# (e.g. `manual_is_multiple_of` respects the MSRV and stays silent).
+rust-version = "1.77"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

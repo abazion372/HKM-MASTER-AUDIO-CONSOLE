@@ -655,7 +655,9 @@ pub(crate) fn align_iaudioclient3_period(
     let want = (sample_rate.max(8_000) * 3 / 1000).max(min_v).min(max_v);
     let steps = want.div_ceil(fund);
     let mut aligned = steps.saturating_mul(fund).clamp(min_v, max_v);
-    if !aligned.is_multiple_of(fund) {
+    // NOTE: keep the `%` form — `u32::is_multiple_of` is stable since 1.87 and the
+    // crate MSRV is 1.77 (clippy `incompatible_msrv` enforces it in CI).
+    if aligned % fund != 0 {
         let down = (aligned / fund).saturating_mul(fund);
         if down >= min_v {
             aligned = down;
