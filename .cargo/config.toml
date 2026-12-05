@@ -1,0 +1,13 @@
+# FMA baseline for the shipped build: the DSP core is dominated by
+# second-order recurrence chains (biquad sections, envelope followers) written
+# with explicit f64::mul_add, which halves their arithmetic dependency chain
+# (see docs/PERFORMANCE.md for the measured numbers). Rust never emits FMA
+# implicitly, so the engine spells every fused multiply-add out; without this
+# target feature LLVM lowers mul_add to a slow libm call, so do not build the
+# shipped app with custom RUSTFLAGS that drop it.
+#
+# CPU requirement this implies: AVX2/FMA-class x86-64 (Intel Haswell 2013+ /
+# AMD Excavator 2015+). `main()` checks for FMA at startup and exits with a
+# plain-language error on older CPUs instead of crashing.
+[build]
+rustflags = ["-C", "target-feature=+fma"]

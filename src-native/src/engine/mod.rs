@@ -30,6 +30,7 @@ pub mod obs_shm;
 pub mod params;
 pub mod rail;
 pub mod recorder;
+pub mod rew;
 pub mod strip;
 #[cfg(test)]
 mod tests;

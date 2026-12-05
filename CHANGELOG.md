@@ -5,6 +5,24 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-05 — Benchmark-Gap Release: Filter Parity With Hand-Tuned References, In-Repo Benchmark Suite, REW Import
+
+### Performance (all measured — see docs/PERFORMANCE.md)
+- **Core filter: 3.6x faster, now in the same speed class as the fastest hand-tuned f32 reference.** The settled-state biquad hot path was rewritten: register-resident integrator state, input-only branch-free conditioning, block-end sub-1e-24 flush, and — on the shipped x86-64+FMA tier — an explicit packed-stereo `__m128d` path with a fully fused (2-FMA-deep) algebraically expanded state update. Measured peaking-EQ cost dropped from **10.5 to 2.9-3.1 ns/stereo frame vs the `biquad` crate reference at 2.8-2.9 ns (3.67x slower → 1.03-1.15x, parity class)** — while keeping f64 precision, per-sample coefficient smoothing (measured at 2.96 ns while actively modulating — effectively free), and click-free bypass/topology crossfades the reference does not have.
+- **Full-graph throughput ~1.4x across the board** (same all-DSP-on worst-realistic configs as the v2.4.2 independent audit): typical show 8×2 now 463 µs/callback (17.4% of one weak vCPU core), big system 24×8+buses 1,591 µs (59.7%), absolute engine max 64×32+buses 5,759 µs (216%). Compressor: settled knob parameters snapped and hoisted out of the per-sample loop (bit-identical), below-knee path no longer calls `powf` twice per sample; `sanitize_f64`/`sanitize_f32` are branch-free everywhere.
+- **Shipped CPU baseline is now x86-64+FMA** (Intel Haswell 2013+ / AMD 2015+; `.cargo/config.toml`). `main()` gates on the feature at startup and exits with a plain-language error box on pre-2013 CPUs instead of crashing. A portable scalar fallback path with identical math stays compiled and test-locked on every target.
+- **Equivalence + accuracy tests added:** the packed-SIMD filter path is locked to the textbook TPT recurrence within f32 quantization across all 11 filter kinds; settled filter responses are locked to the analytic (RBJ cookbook) transfer function within 0.05 dB.
+
+### Honest Realtime Envelope
+- **Runtime load warning:** when the engine's continuously-measured per-callback cost exceeds 85% of the audio deadline, the console now shows a crimson banner naming the measured load and deadline misses, with the plain instruction to reduce load or move to a faster machine. The engine does not claim the absolute 64×32 configuration fits one weak core — the meter decides, not marketing (docs/PERFORMANCE.md states the same numbers).
+
+### Benchmark Suite Moves In-Repo (closes audit gap)
+- Added `engine-check/benches/dsp_core.rs` (criterion): settled and modulating filter micro-benchmarks head-to-head with the `biquad` crate (both topologies), full production-graph benches at the three honest system sizes, and the true-peak limiter bench. CI now runs the engine test suite on Linux and compile-gates the benchmark suite. Anyone can reproduce every performance claim with `cargo bench --manifest-path engine-check/Cargo.toml --bench dsp_core`.
+
+### Room-Tuning Ecosystem
+- **REW filter-settings import** (Output EQ workspace → IMPORT REW): paste a REW "Filter Settings" text export (comma or period decimal locales, PK/LS/HS/LP/HP/NO types, OFF/None lines) and it maps onto the zone's 20-band parametric EQ, with a report of applied/dropped filters. Parser lives in the engine (`engine/rew.rs`) with full tests.
+- **FIR ceiling raised 4096 → 8192 taps per rail** (64 × 128-frame partitions; convolver latency unchanged at 128 frames ≈ 2.7 ms), with an 8192-tap processing test.
+
 ## [2.4.2] - 2026-12-05 — Pro Gain-Staging, True Overload vs Limiter Telemetry & Low-Volume Protection
 
 ### Audio Engine & Protection Fixes

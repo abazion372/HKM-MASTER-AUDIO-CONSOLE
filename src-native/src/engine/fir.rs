@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 pub const FIR_PART: usize = 128;
 pub const FIR_FFT_LEN: usize = FIR_PART * 2; // 256-point radix-2 FFT
-pub const FIR_MAX_TAPS: usize = 4096;
-pub const FIR_MAX_PARTS: usize = FIR_MAX_TAPS / FIR_PART; // 32 partitions
+pub const FIR_MAX_TAPS: usize = 8192;
+pub const FIR_MAX_PARTS: usize = FIR_MAX_TAPS / FIR_PART; // 64 partitions
 
 /// Immutable pre-compiled partitioned FIR kernel (built OFF the render thread!).
 pub struct FirKernel {

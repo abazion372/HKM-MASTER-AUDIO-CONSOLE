@@ -13,7 +13,7 @@ use crate::engine::analyzer::SignalTelemetry;
 use crate::engine::calibrate::{MicCalibration, RoomCalibrationResult, TargetCurvePreset};
 use crate::engine::dsp::{eval_biquad_complex, BiquadKind};
 use crate::engine::fir::{design_linear_phase_crossover, design_room_eq_fir, load_impulse_file};
-use crate::engine::params::{
+use crate::engine::params::{EqFilterType,
     AfsFilterKind, AfsFilterMode, AfsFilterSpec, CallbackStats, EngineDeviceInfo,
     OutputCrossoverSlope,
 };
@@ -89,6 +89,8 @@ pub struct UiSelection {
     pub fir_taps_choice: usize,
     pub fir_import_path: String,
     pub fir_status: Option<String>,
+    /// REW filter-settings import dialog (Output EQ workspace).
+    pub rew_import: Option<RewImportUi>,
     pub locked: bool,
     pub eq_ab_is_b: bool,
     pub eq_ab_store: HashMap<String, Vec<EqBandModel>>,
@@ -126,6 +128,7 @@ impl Default for UiSelection {
             fir_taps_choice: 1025,
             fir_import_path: String::new(),
             fir_status: None,
+            rew_import: None,
             locked: false,
             eq_ab_is_b: false,
             eq_ab_store: HashMap::new(),
@@ -138,6 +141,14 @@ impl Default for UiSelection {
             dsp_target_zone: None,
         }
     }
+}
+
+/// State for the REW "Filter Settings" import dialog (Output EQ workspace).
+#[derive(Default)]
+pub struct RewImportUi {
+    pub text: String,
+    pub status: String,
+    pub error: bool,
 }
 
 const PEDAL_SPEC: [(&str, &str, Color32); 12] = [
@@ -2453,6 +2464,9 @@ pub fn render_workspace_output_eq(
             }
             changed = true;
         }
+        if console_tactile_button(ui, "IMPORT REW", false, ACCENT_TEAL, locked).clicked() {
+            sel.rew_import = Some(RewImportUi::default());
+        }
     });
 
     ui.add_space(6.0);
@@ -2569,6 +2583,125 @@ pub fn render_workspace_output_eq(
             });
         }
     });
+
+    // REW "Filter Settings" import dialog (opened by the IMPORT REW button).
+    if let Some(rew) = sel.rew_import.as_mut() {
+        let mut apply = false;
+        let mut close = false;
+        egui::Window::new("IMPORT REW FILTER SETTINGS")
+            .id(egui::Id::new("rew-import-window"))
+            .min_width(560.0)
+            .resizable(true)
+            .show(ui.ctx(), |ui| {
+                ui.label(
+                    RichText::new(
+                        "Paste the 'Filter Settings' block from REW (File -> Export -> \
+                         Filter settings as text). Both ',' and '.' decimal separators \
+                         are accepted; PK/LS/HS/LP/HP/NO filter types map onto the \
+                         20-band zone EQ.",
+                    )
+                    .monospace()
+                    .size(10.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut rew.text)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(10)
+                        .font(egui::TextStyle::Monospace),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("APPLY TO ZONE").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("CANCEL").clicked() {
+                        close = true;
+                    }
+                });
+                if !rew.status.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(&rew.status)
+                            .monospace()
+                            .size(10.5)
+                            .color(if rew.error {
+                                ACCENT_CRIMSON
+                            } else {
+                                ACCENT_EMERALD
+                            }),
+                    );
+                }
+            });
+        if apply {
+            match crate::engine::rew::parse_rew_bands(&rew.text) {
+                Ok(bands) => {
+                    let on: Vec<_> = bands.into_iter().filter(|b| b.enabled).collect();
+                    if on.is_empty() {
+                        rew.status = "No enabled filters found in the pasted text.".into();
+                        rew.error = true;
+                    } else {
+                        let dropped = on.len().saturating_sub(20);
+                        let mut full: Vec<EqBandModel> = on
+                            .iter()
+                            .take(20)
+                            .map(|b| {
+                                let ft = match b.type_ {
+                                    EqFilterType::Lowshelf => "lowshelf",
+                                    EqFilterType::Highshelf => "highshelf",
+                                    EqFilterType::Highpass => "highpass",
+                                    EqFilterType::Lowpass => "lowpass",
+                                    EqFilterType::Notch => "notch",
+                                    EqFilterType::Allpass => "allpass",
+                                    EqFilterType::Peaking => "peaking",
+                                };
+                                EqBandModel {
+                                    enabled: true,
+                                    filter_type: ft.into(),
+                                    frequency: b.frequency,
+                                    gain_db: b.gain_db,
+                                    q: b.q,
+                                }
+                            })
+                            .collect();
+                        while full.len() < 20 {
+                            full.push(EqBandModel {
+                                enabled: false,
+                                filter_type: "peaking".into(),
+                                frequency: 1000.0,
+                                gain_db: 0.0,
+                                q: 1.41,
+                            });
+                        }
+                        let zone_name = state.zones[sel.selected_zone].name.clone();
+                        let z = &mut state.zones[sel.selected_zone];
+                        z.eq_bands = full;
+                        z.eq_enabled = true;
+                        rew.status = format!(
+                            "Applied {} filter(s) to {}.{}",
+                            on.len().min(20),
+                            zone_name,
+                            if dropped > 0 {
+                                format!(" ({dropped} dropped: zone EQ has 20 slots)")
+                            } else {
+                                String::new()
+                            }
+                        );
+                        rew.error = false;
+                        changed = true;
+                    }
+                }
+                Err(e) => {
+                    rew.status = e;
+                    rew.error = true;
+                }
+            }
+        }
+        if close {
+            sel.rew_import = None;
+        }
+    }
 
     changed
 }

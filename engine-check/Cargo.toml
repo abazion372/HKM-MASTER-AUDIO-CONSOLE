@@ -24,4 +24,20 @@ windows = { version = "0.58", features = [
   "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+# In-repo DSP benchmark suite (closes the audit gap: benchmarks used to live
+# outside the repository). Criterion gives statistically sound measurements;
+# the `biquad` crate is the head-to-head reference (most deployed Rust biquad).
+criterion = "0.5"
+biquad = "0.4"
+
+[[bench]]
+name = "dsp_core"
+harness = false
+
+[profile.bench]
+codegen-units = 8
+lto = "thin"
+opt-level = 3
+
 [workspace]

@@ -1,6 +1,6 @@
 [package]
 name = "hkm-console-v2"
-version = "2.4.2"
+version = "2.5.0"
 description = "HKM Audio System v2.0 — Ultra-Lean Pure Native Rust GPU Pro-Audio Console"
 authors = ["HKM Audio Systems"]
 license = "MIT"

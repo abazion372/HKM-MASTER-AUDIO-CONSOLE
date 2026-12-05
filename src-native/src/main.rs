@@ -1927,6 +1927,46 @@ fn load_app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    // FMA is the shipped CPU baseline (see .cargo/config.toml and
+    // docs/PERFORMANCE.md): fail with a plain-language error on pre-2013
+    // CPUs instead of dying on an illegal instruction mid-session.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ok = std::arch::is_x86_feature_detected!("fma");
+        if !ok {
+            let msg = "HKM Audio System requires a CPU with FMA support \
+                       (Intel Haswell 2013+ / AMD Excavator 2015+). This CPU \
+                       does not provide it, so the DSP engine cannot run here.";
+            eprintln!("{msg}");
+            #[cfg(target_os = "windows")]
+            {
+                use windows::core::PCWSTR;
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+                };
+                fn wide(s: &str) -> Vec<u16> {
+                    s.encode_utf16().chain(std::iter::once(0)).collect()
+                }
+                let text = wide("HKM Audio System requires a CPU with FMA support \
+                                 (Intel Haswell 2013+ / AMD Excavator 2015+). \
+                                 This CPU cannot run it.");
+                let title = wide("HKM Audio System — unsupported CPU");
+                // SAFETY: plain Win32 message-box call with valid wide-string
+                // pointers of the exact expected lifetime (both outlive the call).
+                unsafe {
+                    let _ = MessageBoxW(
+                        HWND::default(),
+                        PCWSTR(text.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                    );
+                }
+            }
+            std::process::exit(0x10);
+        }
+    }
+
     win_rt::install_crash_hook();
     if !win_rt::acquire_single_instance_or_focus() {
         return Ok(());

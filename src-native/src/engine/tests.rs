@@ -5866,3 +5866,257 @@ fn audit_analyzer_gate_threshold_cap_hold_and_clip_events() {
     an.tick_with_dt(&plane, &cfg, 48_000, &quiet, &quiet, Some("Test"), 0.30);
     assert!(an.telemetry().gate_closed, "Noise gate should close after 350 ms hold");
 }
+
+// ===========================================================================
+// v2.5.0 additions: REW import, 8192-tap FIR ceiling, packed-FMA equivalence
+// ===========================================================================
+
+#[test]
+fn rew_import_parses_locale_decimals_types_and_off_lines() {
+    // Realistic REW V5 export block (comma decimal separators, OFF lines,
+    // a None line, shelves + peaking + notch).
+    let text = "\
+Room EQ V5.31
+Dated: Dec 05, 2026
+
+Filter Settings
+  Filter  1: ON  PK  Fc     31,50 Hz  Gain   4,50 dB  Q   1,410
+  Filter  2: ON  PK  Fc     44,20 Hz  Gain   3,50 dB  Q   1,410
+  Filter  3: OFF None
+  Filter  4: ON  LS  Fc    120,00 Hz  Gain   2,00 dB  Q   0,700
+  Filter  5: ON  HS  Fc   8000,00 Hz  Gain  -1,50 dB  Q   0,700
+  Filter  6: ON  NO  Fc    250,00 Hz                Q   8,000
+  Filter  7: ON  None
+";
+    let bands = super::rew::parse_rew_bands(text).expect("parse");
+    // OFF None and ON None lines are consumed, not errors.
+    assert_eq!(bands.len(), 5, "5 non-None filter lines expected");
+    assert!(bands.iter().all(|b| b.enabled));
+    let b0 = &bands[0];
+    assert_eq!(b0.frequency, 31.5);
+    assert_eq!(b0.gain_db, 4.5);
+    assert_eq!(b0.q, 1.41);
+    assert!(matches!(b0.type_, crate::engine::params::EqFilterType::Peaking));
+    assert!(matches!(bands[2].type_, crate::engine::params::EqFilterType::Lowshelf));
+    assert!(matches!(bands[3].type_, crate::engine::params::EqFilterType::Highshelf));
+    assert!(matches!(bands[4].type_, crate::engine::params::EqFilterType::Notch));
+    // Notch without Gain: gain lands on 0 dB, default Q honoured when given.
+    assert_eq!(bands[4].gain_db, 0.0);
+    assert_eq!(bands[4].q, 8.0);
+
+    // Period-decimal locale parses identically.
+    let dot_text = "  Filter  1: ON  PK  Fc 1000.00 Hz  Gain 6.00 dB  Q 2.20";
+    let bands = super::rew::parse_rew_bands(dot_text).expect("parse dot");
+    assert_eq!(bands[0].frequency, 1000.0);
+    assert_eq!(bands[0].gain_db, 6.0);
+    assert_eq!(bands[0].q, 2.2);
+
+    // Garbage input is a hard error, never a silent no-op.
+    assert!(super::rew::parse_rew_bands("hello world").is_err());
+    // Fc outside the engine range is rejected.
+    assert!(super::rew::parse_rew_bands("  Filter  1: ON  PK  Fc 40000.00 Hz  Gain 1.00 dB  Q 1.00").is_err());
+}
+
+#[test]
+fn rew_import_applies_to_zone_eq_with_report() {
+    use crate::engine::params::SpeakerZone;
+    let text = "\
+Filter Settings
+  Filter  1: ON  PK  Fc     31,50 Hz  Gain   4,50 dB  Q   1,410
+  Filter  2: ON  PK  Fc     63,00 Hz  Gain   3,00 dB  Q   1,410
+  Filter  3: OFF None
+  Filter  4: ON  HS  Fc   9000,00 Hz  Gain  -1,00 dB  Q   0,700
+";
+    let mut zone = SpeakerZone::default();
+    zone.eq_enabled = Some(false);
+    let report = super::rew::apply_rew_to_zone_eq(text, &mut zone).expect("apply");
+    assert_eq!(report.lines_found, 4);
+    assert_eq!(report.filters_on, 3);
+    assert_eq!(report.applied, 3);
+    assert_eq!(report.dropped, 0);
+    assert_eq!(zone.eq_bands.len(), 20, "zone EQ keeps exactly 20 slots");
+    assert_eq!(zone.eq_enabled, Some(true));
+    assert_eq!(zone.eq_bands[0].frequency, 31.5);
+    assert_eq!(zone.eq_bands[0].gain_db, 4.5);
+    assert!(zone.eq_bands[0].enabled);
+    assert!(!zone.eq_bands[19].enabled, "unused slots land disabled");
+    assert_eq!(zone.eq_bands[19].gain_db, 0.0);
+
+    // > 20 ON filters: report says what was dropped, first 20 applied.
+    let many: String = (1..=25)
+        .map(|i| format!("  Filter {i:2}: ON  PK  Fc {:.2} Hz  Gain 1.00 dB  Q 1.41\n", 100.0 * i as f64))
+        .collect();
+    let report = super::rew::apply_rew_to_zone_eq(&many, &mut zone).expect("apply many");
+    assert_eq!(report.applied, 20);
+    assert_eq!(report.dropped, 5);
+    assert_eq!(zone.eq_bands.len(), 20);
+}
+
+#[test]
+fn fir_ceiling_is_8192_taps_and_processes_cleanly() {
+    use super::fir::FirKernel;
+    // 8192-tap linear-phase lowpass at the new v2.5.0 ceiling (was 4096).
+    let taps: Vec<f32> = (0..8192)
+        .map(|i| {
+            let t = i as f64 - (8192.0 - 1.0) / 2.0;
+            let fc = 0.30;
+            let sinc = if t.abs() < 1e-9 {
+                2.0 * fc
+            } else {
+                (2.0 * fc * std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t)
+            };
+            (sinc * 0.5) as f32
+        })
+        .collect();
+    let kernel = FirKernel::from_taps(1, &taps, 48_000, "test-8192");
+    assert_eq!(kernel.tap_count, 8192, "8192-tap kernels must load at the v2.5.0 ceiling");
+    assert_eq!(kernel.partitions, 64, "8192 taps = 64 x 128-frame partitions");
+    // Pass a signal through the real partitioned convolver: 1 kHz sine at -6 dBFS.
+    let mut conv = super::fir::PartitionedFirConvolver::new();
+    conv.apply(true, Some(&kernel));
+    let mut block: Vec<(f32, f32)> = (0..512)
+        .map(|i| {
+            let v = 0.5 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin();
+            (v as f32, v as f32)
+        })
+        .collect();
+    for chunk in block.chunks_mut(128) {
+        conv.process_block(chunk, 48_000.0);
+    }
+    let tail = &block[256..];
+    let peak = tail.iter().map(|&(l, r)| l.abs().max(r.abs())).fold(0.0f32, f32::max);
+    assert!(peak > 0.02 && peak < 0.6, "filtered sine stays bounded, got {peak}");
+    assert!(block.iter().all(|&(l, r)| l.is_finite() && r.is_finite()));
+}
+
+#[test]
+fn biquad_packed_fma_path_matches_textbook_within_f32_quantization() {
+    use super::dsp::{set_nominal_fs, Biquad, BiquadCoeffs, BiquadKind};
+    set_nominal_fs(48_000.0);
+    // Reference: the textbook per-sample TPT recurrence from
+    // Biquad::process_f64, run sample-by-sample.
+    struct Ref {
+        ic1l: f64,
+        ic2l: f64,
+        ic1r: f64,
+        ic2r: f64,
+    }
+    impl Ref {
+        fn step(&mut self, xl: f64, xr: f64, c: &BiquadCoeffs) -> (f64, f64) {
+            let v3l = xl - self.ic2l;
+            let v1l = c.a1 * self.ic1l + c.a2 * v3l;
+            let v2l = self.ic2l + c.a2 * self.ic1l + c.a3 * v3l;
+            self.ic1l = 2.0 * v1l - self.ic1l;
+            self.ic2l = 2.0 * v2l - self.ic2l;
+            let yl = c.m0 * xl + c.m1 * v1l + c.m2 * v2l;
+            let v3r = xr - self.ic2r;
+            let v1r = c.a1 * self.ic1r + c.a2 * v3r;
+            let v2r = self.ic2r + c.a2 * self.ic1r + c.a3 * v3r;
+            self.ic1r = 2.0 * v1r - self.ic1r;
+            self.ic2r = 2.0 * v2r - self.ic2r;
+            let yr = c.m0 * xr + c.m1 * v1r + c.m2 * v2r;
+            (yl, yr)
+        }
+    }
+    for kind in [
+        BiquadKind::Peaking,
+        BiquadKind::Lowpass,
+        BiquadKind::Highpass,
+        BiquadKind::Lowpass1,
+        BiquadKind::Highpass1,
+        BiquadKind::Allpass1,
+        BiquadKind::Bandpass,
+        BiquadKind::Notch,
+        BiquadKind::Allpass,
+        BiquadKind::Lowshelf,
+        BiquadKind::Highshelf,
+    ] {
+        for f in [60.0f32, 750.0, 4800.0, 16000.0] {
+            for (q, g) in [(1.4f32, 4.0f32), (0.71, -6.0), (3.5, 0.0)] {
+                let coeffs = BiquadCoeffs::design(kind, 48_000.0, f, q, g, false);
+                if coeffs.is_identity {
+                    continue;
+                }
+                let mut reference = Ref { ic1l: 0.0, ic2l: 0.0, ic1r: 0.0, ic2r: 0.0 };
+                let mut engine = Biquad::new(coeffs);
+                let mut worst = 0.0f64;
+                for blk in 0..32usize {
+                    let mut block = [(0.0f32, 0.0f32); 128];
+                    for (j, slot) in block.iter_mut().enumerate() {
+                        let i = (blk * 128 + j) as f64;
+                        slot.0 = (0.35 * (2.0 * std::f64::consts::PI * 440.0 * i / 48_000.0).sin()) as f32;
+                        slot.1 = (0.22 * (2.0 * std::f64::consts::PI * 911.0 * i / 48_000.0).sin()) as f32;
+                    }
+                    let inputs = block;
+                    engine.process_block(&mut block);
+                    for (j, &(xl, xr)) in inputs.iter().enumerate() {
+                        let (yl_ref, yr_ref) = reference.step(xl as f64, xr as f64, &coeffs);
+                        let dl = (block[j].0 as f64 - yl_ref).abs();
+                        let dr = (block[j].1 as f64 - yr_ref).abs();
+                        worst = worst.max(dl).max(dr);
+                    }
+                }
+                // The packed path rounds differently (fused ops), so exact
+                // equality is not expected — agreement to f32 quantization
+                // noise is. 2e-7 relative-scale absolute bound at |x|<=0.35.
+                assert!(
+                    worst <= 2e-7,
+                    "{kind:?} f={f} q={q} g={g}: packed path deviates by {worst:.3e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn settled_filter_response_matches_analytic_transfer_function() {
+    // Empirical steady-state sine response vs the engine's own analytic
+    // transfer-function evaluation (bilinear z-domain |H(e^jw)|, the RBJ
+    // cookbook math). Locks "textbook-exact" as a testable claim.
+    use super::dsp::{eval_biquad_complex, set_nominal_fs, BiquadKind, SmoothBiquad};
+    set_nominal_fs(48_000.0);
+    let fs = 48_000.0f64;
+    for kind in [BiquadKind::Peaking, BiquadKind::Lowshelf, BiquadKind::Highshelf] {
+        let (f0, q, gain) = match kind {
+            BiquadKind::Peaking => (1000.0f64, 2.2f64, 6.0f64),
+            BiquadKind::Lowshelf => (180.0, 0.71, 4.0),
+            BiquadKind::Highshelf => (6000.0, 0.71, -3.0),
+            _ => unreachable!(),
+        };
+        // Integer-period probes at 48 kHz so the RMS window can use an exact
+        // integer number of sine periods (measurement is then exact, with no
+        // window-truncation bias).
+        for probe in [40.0f64, 120.0, 400.0, 1000.0, 2400.0, 6000.0, 12000.0, 16000.0] {
+            let n = (fs as usize) / 2; // 0.5 s settles the filter
+            let ph = 0.25f64;
+            let mut sig = Vec::with_capacity(n);
+            for i in 0..n {
+                let v = ph * (2.0 * std::f64::consts::PI * probe * i as f64 / fs).sin();
+                sig.push((v as f32, v as f32));
+            }
+            let mut filt = SmoothBiquad::new(kind, fs as f32, f0 as f32, q as f32, gain as f32, false);
+            for chunk in sig.chunks_mut(128) {
+                filt.process_block(chunk);
+            }
+            // RMS over an exact integer number of sine periods: immune to
+            // the peak-sample alignment artifact near Nyquist AND to window
+            // truncation (both documented as measurement artifacts in the
+            // v2.4.2 audit).
+            let period = (48_000.0 / probe).round() as usize;
+            let n_use = (8192 / period) * period;
+            let tail = &sig[sig.len() - n_use..];
+            let ms: f64 = tail.iter().map(|&(l, _)| (l as f64) * (l as f64)).sum::<f64>()
+                / tail.len() as f64;
+            let db_measured = 20.0 * ((ms.sqrt() * std::f64::consts::SQRT_2) / ph).log10();
+            let (re, im) = eval_biquad_complex(kind, fs, f0, q, gain, probe);
+            let db_analytic = 20.0 * (re * re + im * im).sqrt().log10();
+            let dev = (db_measured - db_analytic).abs();
+            // 0.05 dB tolerance: both sides carry measurement-window error
+            // (non-integer sine periods); the audit measured ~0.02 dB worst.
+            assert!(
+                dev <= 0.05,
+                "{kind:?} @ {probe} Hz: measured {db_measured:.4} dB vs analytic {db_analytic:.4} dB (dev {dev:.4})"
+            );
+        }
+    }
+}

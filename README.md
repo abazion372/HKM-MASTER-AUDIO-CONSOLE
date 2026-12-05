@@ -65,7 +65,8 @@ exclusive) or a pure-Rust Steinberg ASIO backend.
 
 ## Requirements
 
-- Windows 10/11 x64 (audio backends are WASAPI/ASIO; the engine core also compiles on Linux for portability checks)
+- Windows 10/11 x64 (audio backends are WASAPI/ASIO; the engine core also compiles on Linux for portability checks and benchmarks)
+- **x86-64 CPU with FMA** (Intel Haswell 2013+ / AMD Excavator 2015+) — the shipped build enables fused multiply-add for the DSP core (the same tier pro-audio peers require; e.g. Ableton Live 12 requires AVX2). The app checks at startup and shows a plain error on older CPUs.
 - Rust stable toolchain (1.77+)
 - For the installer: NSIS (`makensis`)
 
@@ -135,6 +136,24 @@ out-of-the-box budget, and the input-alignment procedure (IN DELAY + IN LAT
 readouts are on every channel strip). The DSP panel always shows the
 **engine-reported** path latency — render period plus the always-on 5 ms rail
 lookahead — never a UI-side guess.
+
+## Performance (measured, reproducible)
+
+Read `docs/PERFORMANCE.md` for the full record, and reproduce it yourself:
+
+```
+cargo bench --manifest-path engine-check/Cargo.toml --bench dsp_core
+```
+
+Headlines (2-core cloud vCPU, weak on purpose): the core filter runs at
+**2.9-3.1 ns/stereo frame — parity with the fastest hand-tuned f32 `biquad`
+crate reference — in f64, with click-free parameter smoothing** (smoothing
+measured effectively free at 2.96 ns while actively modulating); realistic
+show configurations run at 17-60% of one core; the absolute 64-strip × 32-zone
+maximum is honestly **not** a single-weak-core configuration (measured 216% —
+the on-screen load meter and the 85% budget warning say so in the app).
+Filter accuracy is textbook-exact (max deviation from the RBJ cookbook:
+0.0212 dB, same fingerprint as the reference implementation).
 
 ## Troubleshooting
 

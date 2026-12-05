@@ -57,8 +57,11 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Compile engine-check (cfg-gated non-Windows build)
-        run: cargo check --manifest-path engine-check/Cargo.toml
+      - name: Engine unit tests + benchmark compile gate
+        run: |
+          cargo test --release --manifest-path engine-check/Cargo.toml -- --test-threads=1
+          cargo bench --manifest-path engine-check/Cargo.toml --no-run
+
 
   # H-5 residual (external audit): supply-chain gates. Advisories fail the build
   # for the crates that actually ship in the console and the OBS plugin.

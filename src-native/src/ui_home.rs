@@ -226,6 +226,58 @@ pub fn render_overview_dashboard(
     ui.add_space(gap);
 
     // -----------------------------------------------------------------------
+    // 1b. REALTIME BUDGET WARNING (measured, not estimated)
+    // The engine continuously measures its own per-callback cost against the
+    // audio deadline. Above 85% the configured system does not safely fit this
+    // CPU core anymore — tell the operator plainly, before it becomes
+    // dropouts. This is the honest-envelope companion to docs/PERFORMANCE.md:
+    // the engine supports far more than one weak core can carry; the meter,
+    // not a marketing number, decides.
+    // -----------------------------------------------------------------------
+    if engine_running && diag.cpu_load_pct >= 85.0 {
+        let misses = diag.deadline_misses;
+        egui::Frame::default()
+            .fill(ACCENT_CRIMSON.gamma_multiply(0.10))
+            .stroke(egui::Stroke::new(1.0_f32, ACCENT_CRIMSON))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("!")
+                            .monospace()
+                            .size(15.0)
+                            .strong()
+                            .color(ACCENT_CRIMSON),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "ENGINE LOAD {:.0}% — this configuration exceeds the safe realtime budget on this CPU{}.",
+                            diag.cpu_load_pct,
+                            if misses > 0 {
+                                format!(" ({misses} deadline misses)")
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .strong()
+                        .color(ACCENT_CRIMSON),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Reduce strips / zones / FIR load or run on a faster machine.",
+                        )
+                        .monospace()
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+        ui.add_space(gap);
+    }
+
+    // -----------------------------------------------------------------------
     // 2. ROW 1: 4 TELEMETRY KPI TILES (`78 px`)
     // -----------------------------------------------------------------------
     let kpi_h = 78.0_f32;

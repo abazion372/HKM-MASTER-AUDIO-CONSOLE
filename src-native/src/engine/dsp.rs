@@ -26,20 +26,27 @@ use std::sync::atomic::{AtomicU32, Ordering};
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
+/// Branch-free signal conditioning for per-sample audio/state paths: NaN,
+/// ±Inf and sub-1e-24 magnitudes all land on exact 0.0. Written as two
+/// compares + select (not `!is_finite() || x.abs() < t`) so hot loops lower
+/// to branchless cmov/mask code instead of two data-dependent branches —
+/// this is one of the measured hot-loop fixes (see docs/PERFORMANCE.md).
 pub fn sanitize_f64(x: f64) -> f64 {
-    if !x.is_finite() || x.abs() < 1e-24 {
-        0.0
-    } else {
+    let a = x.abs();
+    if (1e-24..f64::INFINITY).contains(&a) {
         x
+    } else {
+        0.0
     }
 }
 
 #[inline(always)]
 pub fn sanitize_f32(x: f32) -> f32 {
-    if !x.is_finite() || x.abs() < 1e-20 {
-        0.0
-    } else {
+    let a = x.abs();
+    if (1e-20..f32::INFINITY).contains(&a) {
         x
+    } else {
+        0.0
     }
 }
 
@@ -553,29 +560,42 @@ impl Biquad {
         self.ic2r = 0.0;
     }
 
+    /// Branch-free input conditioning: identical semantics to `sanitize_f64`
+    /// (NaN / ±Inf / |x| < 1e-24 all land on exact 0.0), expressed as two
+    /// compares + select so the hot loop stays predictable and vectorizable.
+    #[inline(always)]
+    fn sanitize_in(x: f64) -> f64 {
+        let a = x.abs();
+        if (1e-24..f64::INFINITY).contains(&a) {
+            x
+        } else {
+            0.0
+        }
+    }
+
     #[inline(always)]
     pub fn process_f64(&mut self, l: f64, r: f64) -> (f64, f64) {
         if self.coeffs.is_identity {
             return (l, r);
         }
         let c = &self.coeffs;
-        let xl = sanitize_f64(l);
+        let xl = Self::sanitize_in(l);
         let v3l = xl - self.ic2l;
         let v1l = c.a1 * self.ic1l + c.a2 * v3l;
         let v2l = self.ic2l + c.a2 * self.ic1l + c.a3 * v3l;
-        self.ic1l = sanitize_f64(2.0 * v1l - self.ic1l);
-        self.ic2l = sanitize_f64(2.0 * v2l - self.ic2l);
+        self.ic1l = 2.0 * v1l - self.ic1l;
+        self.ic2l = 2.0 * v2l - self.ic2l;
         let yl = c.m0 * xl + c.m1 * v1l + c.m2 * v2l;
 
-        let xr = sanitize_f64(r);
+        let xr = Self::sanitize_in(r);
         let v3r = xr - self.ic2r;
         let v1r = c.a1 * self.ic1r + c.a2 * v3r;
         let v2r = self.ic2r + c.a2 * self.ic1r + c.a3 * v3r;
-        self.ic1r = sanitize_f64(2.0 * v1r - self.ic1r);
-        self.ic2r = sanitize_f64(2.0 * v2r - self.ic2r);
+        self.ic1r = 2.0 * v1r - self.ic1r;
+        self.ic2r = 2.0 * v2r - self.ic2r;
         let yr = c.m0 * xr + c.m1 * v1r + c.m2 * v2r;
 
-        (sanitize_f64(yl), sanitize_f64(yr))
+        (yl, yr)
     }
 
     #[inline(always)]
@@ -588,14 +608,188 @@ impl Biquad {
         *r = yr as f32;
     }
 
-    #[inline(always)]
+    /// Settled-state hot path — runs for every filter of every EQ band,
+    /// crossover section, sidechain HPF and allpass in the engine, on every
+    /// sample of every block. Two code paths, same math:
+    ///
+    /// - **x86-64 with FMA** (the shipped tier, see `.cargo/config.toml`):
+    ///   explicit packed-stereo `__m128d` intrinsics. Both channels run in a
+    ///   single packed register chain with fully fused multiply-adds — zero
+    ///   shuffles, zero branches, deterministic codegen (LLVM cannot pick a
+    ///   worse layout).
+    /// - **Everything else**: the scalar loop below — register-resident state,
+    ///   branch-free input conditioning, no libm `fma` fallback calls.
+    ///
+    /// Input conditioning is identical in both paths (NaN/±Inf/|x| < 1e-24
+    /// land on exact 0.0). Internal state needs no sanitization: the TPT-SVF
+    /// is unconditionally stable, so finite inputs plus finite coefficients
+    /// (all clamped in `BiquadCoeffs::design`) can never produce non-finite
+    /// integrator state. Sub-1e-24 state residue is flushed at block end,
+    /// keeping deep-silence decay identical down to ~14 orders of magnitude
+    /// below f32 resolution.
+    #[inline]
     pub fn process_block(&mut self, block: &mut [(f32, f32)]) {
         if self.coeffs.is_identity {
             return;
         }
-        for (l, r) in block.iter_mut() {
-            self.process(l, r);
+        #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+        self.process_block_packed_fma(block);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "fma")))]
+        self.process_block_scalar(block);
+    }
+
+    /// Explicit packed-stereo SSE/FMA path (see `process_block`). Lane 0 = L,
+    /// lane 1 = R; pack/unpack goes through `_mm_set_pd` / per-lane extraction
+    /// so no assumption is made about struct field or tuple memory layout.
+    #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+    #[inline]
+    fn process_block_packed_fma(&mut self, block: &mut [(f32, f32)]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use core::arch::x86_64::*;
+
+            let c = &self.coeffs;
+            // SAFETY: no unsafe memory access in this body — every intrinsic
+            // used is lane arithmetic on our own values. (That is deliberate:
+            // pack/unpack via _mm_set_pd / _mm_cvtsd_f64 keeps this path free
+            // of any layout assumption about the tuple or the struct.)
+            #[allow(unsafe_code)]
+            unsafe {
+                // Algebraically expanded state update. The textbook TPT update
+                //   v3 = x - ic2; v1 = a1*ic1 + a2*v3; v2 = a2*ic1 + (1-a3)*ic2 + a3*v3
+                //   ic1' = 2*v1 - ic1;  ic2' = 2*v2 - ic2
+                // has a 4-deep serial chain (v3 -> v1 -> ic1'). Expanding the
+                // state update into 3-term dots of the OLD state plus x,
+                //   ic1' = (2a1-1)*ic1 + (-2a2)*ic2 + (2a2)*x
+                //   ic2' = (2a2)*ic1 + (1-2a3)*ic2 + (2a3)*x
+                // is the same linear map but only 2 FMAs deep (mul+fma+fma),
+                // shortening the per-sample dependency chain by a quarter.
+                // v1/v2 for the output mix stay in textbook form; they do not
+                // feed the state, so their depth does not bound throughput.
+                let c11 = _mm_set1_pd(2.0 * c.a1 - 1.0);
+                let c12 = _mm_set1_pd(-2.0 * c.a2);
+                let c13 = _mm_set1_pd(2.0 * c.a2);
+                let c21 = _mm_set1_pd(2.0 * c.a2);
+                let c22 = _mm_set1_pd(1.0 - 2.0 * c.a3);
+                let c23 = _mm_set1_pd(2.0 * c.a3);
+                let a1 = _mm_set1_pd(c.a1);
+                let a2 = _mm_set1_pd(c.a2);
+                let a3 = _mm_set1_pd(c.a3);
+                let a3_compl = _mm_set1_pd(1.0 - c.a3);
+                let m0 = _mm_set1_pd(c.m0);
+                let m1 = _mm_set1_pd(c.m1);
+                let m2 = _mm_set1_pd(c.m2);
+                let sign_bits = _mm_set1_pd(-0.0);
+                let tiny = _mm_set1_pd(1e-24);
+                let inf = _mm_set1_pd(f64::INFINITY);
+
+                // Packed stereo state: lane 0 = L, lane 1 = R.
+                let mut ic1 = _mm_set_pd(self.ic1r, self.ic1l);
+                let mut ic2 = _mm_set_pd(self.ic2r, self.ic2l);
+
+                for (l, r) in block.iter_mut() {
+                    // Widen (f32, f32) -> packed f64 lanes [L, R]. f32 -> f64
+                    // is exact, so plain `as` needs no saturating care here.
+                    let x = _mm_set_pd(*r as f64, *l as f64);
+
+                    // Branch-free input conditioning (identical semantics to
+                    // sanitize_f64): keep only finite lanes with |x| >= 1e-24.
+                    let ax = _mm_andnot_pd(sign_bits, x);
+                    let keep = _mm_and_pd(
+                        _mm_cmpge_pd(ax, tiny),
+                        _mm_cmplt_pd(ax, inf),
+                    );
+                    let x = _mm_and_pd(keep, x);
+
+                    // Expanded TPT state update: old state + x only.
+                    let s1 = _mm_fmadd_pd(c12, ic2, _mm_mul_pd(c13, x));
+                    let s2 = _mm_fmadd_pd(c21, ic1, _mm_mul_pd(c23, x));
+                    let ic1_next = _mm_fmadd_pd(c11, ic1, s1);
+                    let ic2_next = _mm_fmadd_pd(c22, ic2, s2);
+
+                    // Output mix in textbook v1/v2 form (feeds no state):
+                    //   v1 = a1*ic1 + a2*(x - ic2)
+                    //   v2 = a2*ic1 + (1-a3)*ic2 + a3*x
+                    let v1 = _mm_fmadd_pd(a1, ic1, _mm_mul_pd(a2, _mm_sub_pd(x, ic2)));
+                    let v2 = _mm_fmadd_pd(a3, x, _mm_fmadd_pd(a2, ic1, _mm_mul_pd(a3_compl, ic2)));
+                    let y = _mm_fmadd_pd(m0, x, _mm_fmadd_pd(m1, v1, _mm_mul_pd(m2, v2)));
+
+                    ic1 = ic1_next;
+                    ic2 = ic2_next;
+
+                    // Narrow per lane; `as f32` gives Rust's saturating cast.
+                    let y_hi = _mm_unpackhi_pd(y, y);
+                    *l = _mm_cvtsd_f64(y) as f32;
+                    *r = _mm_cvtsd_f64(y_hi) as f32;
+                }
+
+                self.ic1l = _mm_cvtsd_f64(ic1);
+                self.ic1r = _mm_cvtsd_f64(_mm_unpackhi_pd(ic1, ic1));
+                self.ic2l = _mm_cvtsd_f64(ic2);
+                self.ic2r = _mm_cvtsd_f64(_mm_unpackhi_pd(ic2, ic2));
+            }
         }
+
+        // Block-end tiny-state flush (mirrors the scalar path): silence decay
+        // still reaches exact zero.
+        if self.ic1l.abs() < 1e-24 {
+            self.ic1l = 0.0;
+        }
+        if self.ic2l.abs() < 1e-24 {
+            self.ic2l = 0.0;
+        }
+        if self.ic1r.abs() < 1e-24 {
+            self.ic1r = 0.0;
+        }
+        if self.ic2r.abs() < 1e-24 {
+            self.ic2r = 0.0;
+        }
+    }
+
+    /// Portable scalar path (see `process_block`). Always compiled so it
+    /// stays type-checked and directly testable on every target; unused
+    /// (but covered by a dedicated equivalence test) on x86-64+FMA builds.
+    #[cfg_attr(all(target_arch = "x86_64", target_feature = "fma"), allow(dead_code))]
+    #[inline]
+    fn process_block_scalar(&mut self, block: &mut [(f32, f32)]) {
+        let c = &self.coeffs;
+        let (a1, a2, a3, m0, m1, m2) = (c.a1, c.a2, c.a3, c.m0, c.m1, c.m2);
+        let (mut ic1l, mut ic2l, mut ic1r, mut ic2r) =
+            (self.ic1l, self.ic2l, self.ic1r, self.ic2r);
+        for (l, r) in block.iter_mut() {
+            let xl = {
+                let x = *l as f64;
+                let a = x.abs();
+                if (1e-24..f64::INFINITY).contains(&a) { x } else { 0.0 }
+            };
+            let xr = {
+                let x = *r as f64;
+                let a = x.abs();
+                if (1e-24..f64::INFINITY).contains(&a) { x } else { 0.0 }
+            };
+
+            let v3l = xl - ic2l;
+            let v1l = a1 * ic1l + a2 * v3l;
+            let v2l = ic2l + a2 * ic1l + a3 * v3l;
+            ic1l = 2.0 * v1l - ic1l;
+            ic2l = 2.0 * v2l - ic2l;
+            *l = (m0 * xl + m1 * v1l + m2 * v2l) as f32;
+
+            let v3r = xr - ic2r;
+            let v1r = a1 * ic1r + a2 * v3r;
+            let v2r = ic2r + a2 * ic1r + a3 * v3r;
+            ic1r = 2.0 * v1r - ic1r;
+            ic2r = 2.0 * v2r - ic2r;
+            *r = (m0 * xr + m1 * v1r + m2 * v2r) as f32;
+        }
+        if ic1l.abs() < 1e-24 { ic1l = 0.0; }
+        if ic2l.abs() < 1e-24 { ic2l = 0.0; }
+        if ic1r.abs() < 1e-24 { ic1r = 0.0; }
+        if ic2r.abs() < 1e-24 { ic2r = 0.0; }
+        self.ic1l = ic1l;
+        self.ic2l = ic2l;
+        self.ic1r = ic1r;
+        self.ic2r = ic2r;
     }
 }
 
@@ -1074,6 +1268,23 @@ impl Compressor {
         let knee_alpha = self.knee.sample_alpha(fs);
 
         let mut max_gr = 0.0_f64;
+
+        // Parameter-settled fast path: when threshold/ratio/knee/engage are not
+        // moving (the overwhelmingly common case — knobs untouched), snap them
+        // and hoist them to loop constants. `next_sample` snaps to target when
+        // |diff| < 1e-10, so snapping at the same epsilon is bit-identical while
+        // removing four smoother updates from every sample of the block.
+        let params_settled = self.threshold.is_settled_eps(1e-10)
+            && self.ratio.is_settled_eps(1e-10)
+            && self.knee.is_settled_eps(1e-10)
+            && self.engage.is_settled_eps(1e-10);
+        if params_settled {
+            self.threshold.snap(self.threshold.target());
+            self.ratio.snap(self.ratio.target());
+            self.knee.snap(self.knee.target());
+            self.engage.snap(self.engage.target());
+        }
+
         for (l, r) in block.iter_mut() {
             let in_l = *l as f64;
             let in_r = *r as f64;
@@ -1085,7 +1296,9 @@ impl Compressor {
 
             // Hybrid 70% RMS + 30% Peak detector: preserves punch & consonant snap!
             let power = 0.5 * (sc_l * sc_l + sc_r * sc_r);
-            self.rms_sq = sanitize_f64(rms_coeff * self.rms_sq + (1.0 - rms_coeff) * power);
+            // sanitize_f64 is branch-free (see its definition).
+            let rms_next = rms_coeff * self.rms_sq + (1.0 - rms_coeff) * power;
+            self.rms_sq = sanitize_f64(rms_next);
             let rms_amp = self.rms_sq.sqrt();
             let peak_amp = sc_l.abs().max(sc_r.abs());
             let det_db = gain_to_db_f64(0.70 * rms_amp + 0.30 * peak_amp);
@@ -1096,21 +1309,36 @@ impl Compressor {
             } else {
                 fast_rel_coeff
             };
-            self.fast_env_db = sanitize_f64(c_fast * self.fast_env_db + (1.0 - c_fast) * det_db);
+            let fe = c_fast * self.fast_env_db + (1.0 - c_fast) * det_db;
+            self.fast_env_db = sanitize_f64(fe);
 
             let c_slow = if det_db > self.slow_env_db {
                 slow_atk_coeff
             } else {
                 slow_rel_coeff
             };
-            self.slow_env_db = sanitize_f64(c_slow * self.slow_env_db + (1.0 - c_slow) * det_db);
+            let se = c_slow * self.slow_env_db + (1.0 - c_slow) * det_db;
+            self.slow_env_db = sanitize_f64(se);
 
             let env_db = self.fast_env_db.max(self.slow_env_db);
 
             // Per-sample smoothed threshold, ratio, and knee (eliminates 375 Hz zipper scratch!)
-            let threshold = self.threshold.next_sample(thr_alpha);
-            let ratio = self.ratio.next_sample(ratio_alpha).max(1.0);
-            let knee = self.knee.next_sample(knee_alpha).max(0.0);
+            // Settled knobs resolve to loop constants via the snap above.
+            let threshold = if params_settled {
+                self.threshold.value_f64()
+            } else {
+                self.threshold.next_sample(thr_alpha)
+            };
+            let ratio = if params_settled {
+                self.ratio.value_f64().max(1.0)
+            } else {
+                self.ratio.next_sample(ratio_alpha).max(1.0)
+            };
+            let knee = if params_settled {
+                self.knee.value_f64().max(0.0)
+            } else {
+                self.knee.next_sample(knee_alpha).max(0.0)
+            };
             let half_knee = knee * 0.5;
             let slope = 1.0 - (1.0 / ratio);
 
@@ -1132,23 +1360,38 @@ impl Compressor {
                 (slope * x * x) / (2.0 * knee)
             };
 
-            let eng = self.engage.next_sample(eng_alpha);
+            let eng = if params_settled {
+                self.engage.value_f64()
+            } else {
+                self.engage.next_sample(eng_alpha)
+            };
             let effective_gr = gr_db * eng;
             if effective_gr > max_gr {
                 max_gr = effective_gr;
             }
 
-            // Optional transparent auto-makeup (compensates average gentle GR without boosting noise)
+            // Optional transparent auto-makeup (compensates average gentle GR without boosting noise).
+            // Below the knee gr is exactly 0, and db_to_gain(0) is exactly 1.0,
+            // so both powf() calls collapse to constants on the common path.
             let mk_target = if self.auto_makeup && det_db > -45.0 {
-                db_to_gain_f64((effective_gr * 0.65).min(8.0))
+                if effective_gr == 0.0 {
+                    1.0
+                } else {
+                    db_to_gain_f64((effective_gr * 0.65).min(8.0))
+                }
             } else if self.auto_makeup {
                 self.auto_makeup_lin
             } else {
                 1.0
             };
-            self.auto_makeup_lin = mk_coeff * self.auto_makeup_lin + (1.0 - mk_coeff) * mk_target;
+            self.auto_makeup_lin =
+                mk_coeff * self.auto_makeup_lin + (1.0 - mk_coeff) * mk_target;
 
-            let g = db_to_gain_f64(-effective_gr) * self.auto_makeup_lin;
+            let g = if effective_gr == 0.0 {
+                self.auto_makeup_lin
+            } else {
+                db_to_gain_f64(-effective_gr) * self.auto_makeup_lin
+            };
             *l = (in_l * g) as f32;
             *r = (in_r * g) as f32;
         }
@@ -2317,11 +2560,11 @@ impl Df2BiquadStereo {
     #[inline(always)]
     fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
         let yl = self.b0 * l + self.z1_l;
-        self.z1_l = sanitize_f64(self.b1 * l - self.a1 * yl + self.z2_l);
+        self.z1_l = sanitize_f64(self.b1 * l + self.z2_l - self.a1 * yl);
         self.z2_l = sanitize_f64(self.b2 * l - self.a2 * yl);
 
         let yr = self.b0 * r + self.z1_r;
-        self.z1_r = sanitize_f64(self.b1 * r - self.a1 * yr + self.z2_r);
+        self.z1_r = sanitize_f64(self.b1 * r + self.z2_r - self.a1 * yr);
         self.z2_r = sanitize_f64(self.b2 * r - self.a2 * yr);
         (yl, yr)
     }
