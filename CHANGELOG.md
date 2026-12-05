@@ -5,6 +5,83 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-07 — Constant Studio Loudness to OBS + Xonar DGX Capture Rescue
+
+### 1. Constant studio loudness to OBS — Broadcast Loudness Ride (`engine/loudness.rs`, new)
+The stream/OBS bus now carries the studio-standard broadcast processor chain, researched
+and implemented against EBU R 128 / R 128 s2, EBU Tech 3343/3344, ITU-R BS.1770-5 and the
+FFmpeg `loudnorm` reference implementation:
+
+```
+master mix → stream trim → Loudness Rider (slow LUFS AGC) → 4× True-Peak Limiter → OBS
+```
+
+- **The problem:** program levels reaching OBS varied wildly between songs/segments —
+  "hikes and lower peaks". Fast compressors fix this audibly (pumping); the studio answer
+  is a slow loudness-domain gain rider plus a true-peak limiter (exactly what loudnorm,
+  Orban/Angel's Wings-class processors and every broadcast chain do).
+- **LoudnessRider:** gain decisions every 100 ms from the **3 s short-term LUFS** of the
+  *final* broadcast output (closed loop — post-rider, post-limiter), target **−16 LUFS**
+  (EBU R 128 s2 streaming band / AES streaming recommendation), **±1.5 LU punch window**
+  (program dynamics inside the window pass completely untouched — punch is preserved,
+  no "loudness sausage"), slew-limited to **2 dB/s up / 3 dB/s down** (inaudible,
+  loudnorm-class Gaussian-equivalent ballistics), **R128-style silence gate at −50 LUFS**
+  (never amplifies room tone; quiet-but-real program still gets full boost authority),
+  and authority clamps **+6/−12 dB** (operator-controlled).
+- **Console UI (Broadcast tab):** `RIDE ON/OFF` keycap, `TARGET` (LUFS), `BOOST`/`CUT`
+  authority encoders, and a live `M / S / I LUFS + RIDER dB` readout (green when the
+  stream is on target, amber >4 LU off). Settings persist (`monitor.streamLoudnessRider`
+  etc.).
+- **Telemetry:** lock-free atomic LUFS meters (`streamLufsM/S/I`, `streamRiderDb`)
+  published per block.
+- **Limiter follows the broadcast targets:** the stream True-Peak limiter stays ahead of
+  the rider (slow-to-fast studio order is never violated); ceiling still operator-set
+  (−1 dBTP default; −2 dBTP recommended when the encoder overshoots — EBU Tech 3344).
+- Six new unit tests: wire bypass when disabled, hot-signal cut toward target, silence
+  gate (zeros + room tone never boost), slew/clamp invariants, quiet-signal boost capped.
+
+### 2. Xonar DGX / legacy C-Media capture rescue — `capture init failed: ... 0x888900xx` fixed
+- **Root cause class:** the ASUS Xonar DGX (C-Media CMI8786) — like other legacy
+  ASIO-class cards — ships a capture APO that can reject *every* `IAudioClient::Initialize`
+  in shared mode, including the driver's own `GetMixFormat()` (`AUDCLNT_E_UNSUPPORTED_FORMAT
+  0x88890008`, the `0x888900` truncated rendering in the field report). Laptop onboard
+  Realtek devices never hit this — which is exactly why the laptop copy works.
+- **Fix A — Stage 5 exclusive-mode rescue (new):** after all shared modes
+  (IAudioClient3 WaveRT → events-shared mix format → autoconvert fallbacks → polling)
+  fail, the capture ladder now negotiates a native device format via
+  `IsFormatSupported`-with-quirks (WAVEFORMATEX + channel-mask fallbacks, CamillaDSP's
+  proven driver-quirk playbook) on the mix format plus six common native formats, and
+  opens event-driven then polling **exclusive** capture with the driver's default device
+  period. Exclusive bypasses the broken shared-mode APO entirely and talks to the KS pins
+  these drivers support (they ship ASIO on the same pins).
+- **Fix B — self-healing from the very first open (stability foundation):** an initial
+  capture open failure used to **kill the feed thread permanently** — the input stayed
+  dead until a settings change, and a cold start with one failing input aborted the whole
+  engine with a joined error. Now the feed enters the same backoff reconnect loop
+  (150 ms → 1.2 s) as lost-stream self-healing, surfaces the decoded reason in the
+  status line, and the input comes alive automatically the moment the driver accepts a
+  stream (OBS Studio reconnect semantics).
+- **Fix C — full AUDCLNT_E decode table:** every `0x888900xx` code now decodes to an
+  actionable operator hint (device-in-use, service-not-running, exclusive-mode-disabled
+  policy, buffer alignment, CPU usage, resources invalidated, ...), **including truncated
+  `0x888900`-style renderings** that previously fell through with no diagnosis (the exact
+  field-report failure). Retryable classes are retried with backoff.
+- Windows-only paths were cross-validated by clippy/check for the `x86_64-pc-windows-msvc`
+  target (this caught a real `&mut` error before it could reach Windows CI).
+
+### 3. OBS plugin: live loudness telemetry in the Properties panel
+- The engine now publishes live BS.1770 loudness (M/S/I LUFS + Loudness Rider gain) into
+  the SHM bridge's previously-reserved slots — **byte-compatible with the v1 layout**
+  (old plugins ignore it, old engines simply don't show it).
+- The OBS source's Properties panel displays the true broadcast loudness
+  (`Loudness S −16.2 LUFS (I −16.0, M −15.4) | Rider −0.8 dB`) alongside the connection
+  status and a sample-rate/sync guidance line — verify your stream loudness without
+  leaving OBS.
+- New `docs/OBS-INTEGRATION.md`: the full researched OBS feature map — what's integrated
+  (plugin, WS v5 remote, loudness telemetry), per-source OBS features (sync offset,
+  tracks, monitoring, hotkeys), obs-websocket v5 capability categories, and a feasibility
+  matrix for deeper integrations (OBS audio-filter variant, marketplace listing).
+
 ## [2.6.0] - 2026-12-06 — Latency Audit Release: Zero-Latency FIR Convolution + Automatic Input Alignment (ADC)
 
 ### Latency Audit (every input & output path, engine-side)

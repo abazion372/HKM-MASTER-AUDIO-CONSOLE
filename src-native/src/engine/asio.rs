@@ -493,6 +493,15 @@ mod win64_asio {
         if dsp_ok && !st.out.stream.is_empty() {
             if let Some(shm) = st.obs_shm.as_ref() {
                 shm.push_block(&st.out.stream);
+                // Publish live broadcast loudness telemetry so the OBS plugin's
+                // properties panel shows true LUFS (matches the WASAPI loop).
+                let lm = &st.plane.meters;
+                shm.publish_loudness(
+                    f32::from_bits(lm.stream_lufs_m.load(Ordering::Relaxed)),
+                    f32::from_bits(lm.stream_lufs_s.load(Ordering::Relaxed)),
+                    f32::from_bits(lm.stream_lufs_i.load(Ordering::Relaxed)),
+                    f32::from_bits(lm.stream_rider_db.load(Ordering::Relaxed)),
+                );
             }
         }
         if let Some(cs) = st.cue_sink.as_mut() {

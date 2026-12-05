@@ -33,7 +33,11 @@ pub struct ObsShmLayout {
     pub reader_count: AtomicU32,
     pub _pad0: u32,
     pub reader_heartbeat_ms: AtomicU64,
-    pub _reserved: [u64; 2],
+    /// v1-compatible loudness telemetry slots (were zero/unused in v1):
+    /// `[0]` = momentary LUFS bits (low 32) | short-term LUFS bits (high 32);
+    /// `[1]` = integrated LUFS bits (low 32) | rider gain dB bits (high 32).
+    /// Old plugins ignore them; new plugins treat all-zero as "not published".
+    pub _reserved: [AtomicU64; 2],
     pub pcm: [f32; OBS_SHM_CAP_FRAMES * 2],
 }
 
@@ -164,6 +168,29 @@ mod win_imp {
                 l.producer_heartbeat_ms.store(epoch_ms(), Ordering::Relaxed);
                 l.active.store(1, Ordering::Relaxed);
                 l.write_frame.store(w, Ordering::Release);
+            }
+        }
+
+        /// Publish live broadcast loudness telemetry (BS.1770 LUFS M/S/I + rider
+        /// gain dB) into the v1-compatible reserved slots so the OBS plugin's
+        /// properties panel can show the true broadcast-bus loudness.
+        pub fn publish_loudness(&self, lufs_m: f32, lufs_s: f32, lufs_i: f32, rider_db: f32) {
+            let pack = |v: f32| -> u64 {
+                if v.is_finite() {
+                    v.to_bits() as u64
+                } else {
+                    0
+                }
+            };
+            let m = pack(lufs_m);
+            let s = pack(lufs_s);
+            let i = pack(lufs_i);
+            let r = pack(rider_db);
+            // SAFETY: `self.layout` is mapped and valid while `self` is alive.
+            unsafe {
+                let l = &*self.layout;
+                l._reserved[0].store(m | (s << 32), Ordering::Release);
+                l._reserved[1].store(i | (r << 32), Ordering::Release);
             }
         }
 
@@ -380,6 +407,7 @@ mod win_imp {
         }
         pub fn set_sample_rate(&self, _sample_rate: u32) {}
         pub fn push_block(&self, _block: &[(f32, f32)]) {}
+        pub fn publish_loudness(&self, _lufs_m: f32, _lufs_s: f32, _lufs_i: f32, _rider_db: f32) {}
         pub fn snapshot_status(&self) -> ObsBridgeStatus {
             ObsBridgeStatus::default()
         }

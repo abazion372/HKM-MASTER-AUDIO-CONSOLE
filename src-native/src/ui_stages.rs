@@ -4569,6 +4569,87 @@ fn render_broadcast_stream_card(
             }
         });
 
+        // Broadcast Loudness Ride — constant studio loudness to OBS (EBU R128-class).
+        ui.add_space(6.0);
+        ui.label(RichText::new("LOUDNESS RIDE (CONSTANT LUFS TO OBS)").monospace().size(8.5).color(TEXT_MUTED));
+        ui.horizontal(|ui| {
+            if console_tactile_button(
+                ui,
+                if state.stream_loudness_rider { "RIDE ON" } else { "RIDE OFF" },
+                state.stream_loudness_rider,
+                crate::theme::ACCENT_EMERALD,
+                locked,
+            )
+            .clicked()
+            {
+                state.stream_loudness_rider = !state.stream_loudness_rider;
+                changed = true;
+            }
+            if console_encoder(
+                ui,
+                "TARGET",
+                &mut state.stream_loudness_target_lufs,
+                -30.0,
+                -8.0,
+                -16.0,
+                "LUFS",
+                ACCENT_TEAL,
+                28.0,
+                locked || !state.stream_loudness_rider,
+            ) {
+                changed = true;
+            }
+            if console_encoder(
+                ui,
+                "BOOST",
+                &mut state.stream_rider_max_boost_db,
+                0.0,
+                18.0,
+                6.0,
+                "dB",
+                ACCENT_TEAL,
+                26.0,
+                locked || !state.stream_loudness_rider,
+            ) {
+                changed = true;
+            }
+            if console_encoder(
+                ui,
+                "CUT",
+                &mut state.stream_rider_max_cut_db,
+                0.0,
+                24.0,
+                12.0,
+                "dB",
+                ACCENT_CRIMSON,
+                26.0,
+                locked || !state.stream_loudness_rider,
+            ) {
+                changed = true;
+            }
+        });
+        {
+            let lufs_m = meters.stream_lufs_m;
+            let lufs_s = meters.stream_lufs_s;
+            let lufs_i = meters.stream_lufs_i;
+            let rider_db = meters.stream_rider_db;
+            let readout_col = if !state.stream_loudness_rider {
+                TEXT_MUTED
+            } else if (lufs_s - state.stream_loudness_target_lufs as f32).abs() > 4.0 {
+                ACCENT_AMBER
+            } else {
+                crate::theme::ACCENT_EMERALD
+            };
+            ui.label(
+                RichText::new(format!(
+                    "M {lufs_m:6.1}   S {lufs_s:6.1}   I {lufs_i:6.1} LUFS    RIDER {rider_db:+.1} dB",
+                ))
+                .monospace()
+                .size(8.5)
+                .color(readout_col),
+            );
+        }
+
         ui.add_space(6.0);
         ui.label(RichText::new("BROADCAST OUTPUT LEVEL").monospace().size(8.5).color(TEXT_MUTED));
         console_horizontal_led_meter(ui, meters.stream_rms_db, meters.stream_peak_db, iw, 7.0, 16);

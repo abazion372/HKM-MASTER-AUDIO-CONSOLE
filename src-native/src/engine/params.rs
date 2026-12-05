@@ -1119,6 +1119,22 @@ fn default_stream_ceiling_db() -> f64 {
     -1.0
 }
 
+fn default_stream_loudness_rider() -> bool {
+    true
+}
+
+fn default_stream_loudness_target_lufs() -> f64 {
+    -16.0
+}
+
+fn default_stream_rider_max_boost_db() -> f64 {
+    6.0
+}
+
+fn default_stream_rider_max_cut_db() -> f64 {
+    12.0
+}
+
 fn default_center_lfe_hz() -> f64 {
     120.0
 }
@@ -1157,6 +1173,20 @@ pub struct MonitorParams {
     /// Dedicated broadcast stream bus True-Peak ceiling (-12..-0.1 dBTP).
     #[serde(default = "default_stream_ceiling_db")]
     pub stream_limiter_ceiling_db: f64,
+    /// Broadcast Loudness Ride: constant-LUFS gain rider on the OBS/stream bus
+    /// (EBU R128-class short-term loudness AGC; punch window preserved).
+    #[serde(default = "default_stream_loudness_rider")]
+    pub stream_loudness_rider: bool,
+    /// OBS/stream loudness ride target in LUFS (-30..-8, default -16:
+    /// EBU R 128 s2 streaming band / AES streaming recommendation).
+    #[serde(default = "default_stream_loudness_target_lufs")]
+    pub stream_loudness_target_lufs: f64,
+    /// Rider maximum boost authority in dB (0..18, default +6).
+    #[serde(default = "default_stream_rider_max_boost_db")]
+    pub stream_rider_max_boost_db: f64,
+    /// Rider maximum cut authority in dB (0..24, default 12).
+    #[serde(default = "default_stream_rider_max_cut_db")]
+    pub stream_rider_max_cut_db: f64,
     /// Single-speaker / raw native path override.
     pub raw_output: RawOutputConfig,
     /// Broadcast alignment test tone oscillator.
@@ -1183,6 +1213,10 @@ impl Default for MonitorParams {
             stream_enabled: true,
             stream_gain_db: 0.0,
             stream_limiter_ceiling_db: -1.0,
+            stream_loudness_rider: true,
+            stream_loudness_target_lufs: -16.0,
+            stream_rider_max_boost_db: 6.0,
+            stream_rider_max_cut_db: 12.0,
             raw_output: RawOutputConfig::default(),
             test_tone_enabled: false,
             test_tone_hz: 1000.0,

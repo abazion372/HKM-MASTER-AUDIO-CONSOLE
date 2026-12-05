@@ -99,6 +99,37 @@ from playing to that endpoint. If an exclusive request cannot be opened, HKM's
 engine can recover using shared mode. Check the live `renderMode` instead of
 assuming a requested mode became active.
 
+## Capture open ladder & self-healing (v2.7.0)
+
+Input capture opens through a five-stage ladder, tried in order until one
+succeeds:
+
+1. `IAudioClient3` WaveRT ~3 ms low-latency shared stream (raw + standard APO)
+2. Events-shared with the driver's own mix format
+3. Events-shared with `AUDCLNT_STREAMFLAGS_AUTOCONVERTSRC` + common fallback
+   formats (rescues `0x88890008` unsupported-format APO quirks)
+4. Polling-shared (rescues drivers that reject event callbacks)
+5. **Exclusive-mode rescue** — last resort for legacy C-Media/ASIO-class
+   capture drivers (e.g. ASUS Xonar DGX / CMI8786) whose shared-mode capture
+   APO rejects *every* shared `Initialize`, including the driver's own
+   `GetMixFormat()` (the classic `capture init failed ... 0x88890008` /
+   `0x888900xx` failure). The stage negotiates a native format via
+   `IsFormatSupported`-with-quirks (WAVEFORMATEX + channel-mask fallbacks) and
+   opens event-driven or polling exclusive with the driver's default period.
+
+**Self-healing from the first open (stability foundation):** a capture feed
+whose initial open fails (device busy at startup, audio service warming up,
+driver APO bug) is never dead-listed anymore — since v2.7.0 the feed keeps
+retrying with backoff (150 ms → 1.2 s) exactly like lost-stream reconnects,
+surfaces the decoded reason in the status line, and comes alive automatically
+the moment the driver accepts a stream. Transient `AUDCLNT_E_*` classes
+(device-in-use, invalidated, endpoint-not-ready, service-not-running, CPU
+usage, buffer alignment, resources invalidated) are retried automatically.
+
+If an input reports `exclusive` capture mode, that endpoint is locked to HKM
+while bound (expected on Xonar-class hardware); unbind the input to release
+it for other apps.
+
 ## Find the cause of audible delay or misaligned inputs
 
 1. Check the active endpoint, render mode, sample rate, period, and underrun

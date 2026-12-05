@@ -22,7 +22,11 @@ pub struct ObsShmLayout {
     pub reader_count: AtomicU32,
     pub _pad0: u32,
     pub reader_heartbeat_ms: AtomicU64,
-    pub _reserved: [u64; 2],
+    /// v1-compatible loudness telemetry slots (zero/unused by v1 producers):
+    /// `[0]` = momentary LUFS bits (low 32) | short-term LUFS bits (high 32);
+    /// `[1]` = integrated LUFS bits (low 32) | rider gain dB bits (high 32).
+    /// All-zero = producer has not published loudness (older engine build).
+    pub _reserved: [AtomicU64; 2],
     pub pcm: [f32; OBS_SHM_CAP_FRAMES * 2],
 }
 
@@ -119,6 +123,23 @@ mod win_imp {
                     read_frame: start_frame,
                     last_hb_ms: now,
                 })
+            }
+        }
+
+        /// Raw packed loudness slots (`[0]`=M|S, `[1]`=I|rider); `None` when the
+        /// producer never published (both zero). Unpack: low 32 = M/I, high 32 =
+        /// S/rider (f32 bits).
+        pub fn loudness_packed(&self) -> Option<(u64, u64)> {
+            // SAFETY: `self.layout` points to an immutable mapped `ObsShmLayout`
+            // already validated in `open_named`; only atomic slots are read.
+            unsafe {
+                let l = &*self.layout;
+                let packed0 = l._reserved[0].load(Ordering::Acquire);
+                let packed1 = l._reserved[1].load(Ordering::Acquire);
+                if packed0 == 0 && packed1 == 0 {
+                    return None;
+                }
+                Some((packed0, packed1))
             }
         }
 

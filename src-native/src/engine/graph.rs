@@ -10,6 +10,7 @@
 
 use super::control::ControlPlane;
 use super::dsp::*;
+use super::loudness::LoudnessRider;
 use super::master::{AdaptiveTargets, MasterChain};
 use super::params::{EngineConfig, SpeakerZone};
 use super::rail::OutputRail;
@@ -282,6 +283,8 @@ pub struct EngineGraph {
     cue_gain: Smoother,
     /// Dedicated broadcast True-Peak Limiter for the pre-rail OBS/Stream bus (M-1).
     stream_limiter: TruePeakLimiter,
+    /// Broadcast Loudness Gain Rider (constant-LUFS AGC) ahead of the limiter.
+    stream_rider: LoudnessRider,
     stream_meter: Meter,
     cue_meter: Meter,
     // routing state
@@ -368,6 +371,7 @@ impl EngineGraph {
             stream_gain: Smoother::new(0.0, 0.015),
             cue_gain: Smoother::new(0.0, 0.010),
             stream_limiter: TruePeakLimiter::new(fs),
+            stream_rider: LoudnessRider::new(fs as f64),
             stream_meter: Meter::new(),
             cue_meter: Meter::with_window(1024),
             primary_channels: 2,
@@ -435,6 +439,7 @@ impl EngineGraph {
             d.reset();
         }
         self.stream_limiter.reset();
+        self.stream_rider.reset();
         self.stream_meter.reset();
         self.cue_meter.reset();
         self.fc_lpf.reset();
@@ -532,6 +537,15 @@ impl EngineGraph {
                 .stream_limiter_ceiling_db
                 .clamp(-12.0, -0.1) as f32,
             cfg.dsp.limiter.release_ms.clamp(40.0, 500.0) as f32,
+        );
+
+        // Configure the Broadcast Loudness Ride (constant-LUFS AGC ahead of the limiter).
+        // Rider authority clamps mirror the UI encoders (-30..-8 LUFS target, +0..18 boost, 0..24 cut).
+        self.stream_rider.configure(
+            cfg.monitor.stream_loudness_rider,
+            cfg.monitor.stream_loudness_target_lufs.clamp(-30.0, -8.0) as f32,
+            cfg.monitor.stream_rider_max_boost_db.clamp(0.0, 18.0) as f32,
+            cfg.monitor.stream_rider_max_cut_db.clamp(0.0, 24.0) as f32,
         );
 
         // All MAX_RAILS (32) rails are pre-allocated; rebind zone IDs in place (ZERO heap alloc!)
@@ -1292,9 +1306,17 @@ impl EngineGraph {
         if !stream_on && self.stream_gain.is_settled() && block_peak_abs(stream_slice) < SILENCE_THRESH {
             self.stream_limiter.warm_bypass_block(stream_slice);
             self.stream_meter.feed_silence(n);
+            self.stream_rider.idle_block(n);
         } else {
+            // Broadcast Loudness Ride: slow constant-LUFS AGC AHEAD of the broadcast
+            // limiter (studio order: loudness rider -> true-peak limiter -> encoder).
+            // The rider internally bypasses to a pure wire when disabled & settled.
+            self.stream_rider.process_block(stream_slice);
             self.stream_limiter.process_block(stream_slice);
             self.stream_meter.feed(stream_slice);
+            // Closed-loop loudness measurement of the true broadcast output
+            // (post-rider + post-limiter) drives the next gain decisions.
+            self.stream_rider.measure_block(stream_slice);
         }
 
         // 5b. Dedicated Pre-Fader PFL / Cue Monitor Bus (`HKM-001`, 100% isolated from PA!)
@@ -1345,6 +1367,14 @@ impl EngineGraph {
             .store(self.stream_meter.read_peak_db().to_bits(), Ordering::Relaxed);
         m.stream_gr_db
             .store(self.stream_limiter.reduction_db().to_bits(), Ordering::Relaxed);
+        m.stream_lufs_m
+            .store(self.stream_rider.momentary_lufs().to_bits(), Ordering::Relaxed);
+        m.stream_lufs_s
+            .store(self.stream_rider.short_term_lufs().to_bits(), Ordering::Relaxed);
+        m.stream_lufs_i
+            .store(self.stream_rider.integrated_lufs().to_bits(), Ordering::Relaxed);
+        m.stream_rider_db
+            .store(self.stream_rider.gain_db().to_bits(), Ordering::Relaxed);
         m.cue_rms_db
             .store(self.cue_meter.read_rms_db().to_bits(), Ordering::Relaxed);
         m.cue_peak_db

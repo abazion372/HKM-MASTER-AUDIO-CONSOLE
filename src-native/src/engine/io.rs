@@ -655,7 +655,7 @@ pub(crate) fn align_iaudioclient3_period(
     let want = (sample_rate.max(8_000) * 3 / 1000).max(min_v).min(max_v);
     let steps = want.div_ceil(fund);
     let mut aligned = steps.saturating_mul(fund).clamp(min_v, max_v);
-    if aligned % fund != 0 {
+    if !aligned.is_multiple_of(fund) {
         let down = (aligned / fund).saturating_mul(fund);
         if down >= min_v {
             aligned = down;
@@ -664,21 +664,39 @@ pub(crate) fn align_iaudioclient3_period(
     aligned.max(min_v)
 }
 
-/// Decode common Windows `AUDCLNT_E_*` (`0x888900xx`) HRESULTs into clear actionable diagnostics.
+/// Decode Windows `AUDCLNT_E_*` (`0x888900xx`) HRESULTs into clear actionable diagnostics.
+/// Matches full 8-digit codes, truncated renderings (e.g. a log line that only kept
+/// `0x888900`) and is case-insensitive, so a driver quirk or UI truncation can never
+/// hide the actionable hint from the operator.
 pub(crate) fn describe_wasapi_hresult(raw: &str) -> String {
     let low = raw.to_ascii_lowercase();
-    let hint = if low.contains("88890004") {
+    let hint = if low.contains("88890001") {
+        "Audio client was never initialized (driver activation race) — Windows will retry automatically"
+    } else if low.contains("88890004") {
         "Device invalidated or unplugged — reconnect USB/audio cable"
     } else if low.contains("88890008") {
-        "Driver rejected requested sample rate/bit format — verify Windows Sound sample rate matches 48 kHz"
+        "Driver rejected the requested sample rate/bit format — set the card's Windows Sound 'Default Format' to 2-channel 48 kHz (or use 'Listen' off) and retry; HKM will also try exclusive mode as a last resort"
     } else if low.contains("8889000a") {
-        "Device in exclusive use by another app — uncheck Exclusive Mode in Windows Sound"
+        "Device in exclusive use by another app — uncheck Exclusive Mode in Windows Sound and close other audio apps using this input"
+    } else if low.contains("8889000e") {
+        "Exclusive mode disabled by Windows policy (Group Policy 'Allow Exclusive Mode') — enable it in Sound > Advanced or keep using shared mode"
     } else if low.contains("8889000f") {
         "Windows audio endpoint not ready (USB suspend or busy) — replug USB or Rescan Hardware"
-    } else if low.contains("88890017") || low.contains("88890019") {
-        "Driver rejected low-latency buffer alignment or event callback"
-    } else if low.contains("88890021") {
-        "Driver rejected buffer duration"
+    } else if low.contains("88890010") {
+        "Windows Audio service is not running — start 'Windows Audio' (audiosrv) in services.msc"
+    } else if low.contains("88890013") {
+        "Driver rejected buffer duration/period combination (event timing) — HKM will retry with polling timing"
+    } else if low.contains("88890016") || low.contains("88890020") || low.contains("88890021") {
+        "Driver rejected the requested buffer/period size — HKM will retry with the device's own default period"
+    } else if low.contains("88890017") {
+        "Windows reported excessive CPU usage on the audio stream — close background apps and retry"
+    } else if low.contains("88890019") {
+        "Driver requires an aligned buffer size — HKM will retry with the aligned period"
+    } else if low.contains("88890026") {
+        "Stream resources were invalidated (device suspended/reconfigured) — HKM will reopen the stream"
+    } else if low.contains("888900") {
+        // Truncated HRESULT: still the AUDCLNT facility — give the actionable family hint.
+        "Windows audio engine (AUDCLNT) rejected the stream — check the input's Windows Sound settings (format/exclusive mode) and replug the device"
     } else {
         ""
     };
@@ -958,6 +976,97 @@ fn try_open_capture_ladder(
         }
     }
 
+    // Stage 5: Exclusive-mode rescue — LAST resort for legacy C-Media / ASIO-class
+    // capture drivers (e.g. ASUS Xonar DGX, CMI8786) whose shared-mode capture APO
+    // rejects every shared Initialize — including the driver's own GetMixFormat() —
+    // with AUDCLNT_E_UNSUPPORTED_FORMAT (0x88890008). Exclusive mode bypasses the
+    // shared-mode engine APO and talks to the kernel-streaming pin directly, which
+    // these drivers support (they ship ASIO on the same pins). Uses
+    // IsFormatSupported-with-quirks (WAVEFORMATEX + channel-mask fallbacks) on the
+    // device's own mix format and common native formats, with the driver's default
+    // device period. Only for real hardware capture: never loopback/process-loopback.
+    if !loopback {
+        let mut exclusive_candidates: Vec<wasapi::WaveFormat> = Vec::new();
+        if let Ok(probe) = device.get_iaudioclient() {
+            if let Ok(mix) = probe.get_mixformat() {
+                exclusive_candidates.push(mix);
+            }
+        }
+        for (store, valid, st, rate, ch) in [
+            (32usize, 32usize, wasapi::SampleType::Float, 48_000usize, 2usize),
+            (32, 32, wasapi::SampleType::Float, 44_100, 2),
+            (16, 16, wasapi::SampleType::Int, 48_000, 2),
+            (16, 16, wasapi::SampleType::Int, 44_100, 2),
+            (32, 32, wasapi::SampleType::Int, 48_000, 2),
+            (24, 24, wasapi::SampleType::Int, 48_000, 2),
+        ] {
+            exclusive_candidates.push(wasapi::WaveFormat::new(store, valid, st, rate, ch, None));
+        }
+
+        for fmt in exclusive_candidates {
+            // Negotiate an exclusive-supported format (quirks: WAVEFORMATEX + masks).
+            let supported = match device
+                .get_iaudioclient()
+                .and_then(|c| c.is_supported_exclusive_with_quirks(&fmt))
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            let (def_hns, _min_hns) = device
+                .get_iaudioclient()
+                .and_then(|c| c.get_device_period())
+                .unwrap_or((100_000, 50_000));
+            let periods = [
+                wasapi::StreamMode::EventsExclusive {
+                    period_hns: def_hns,
+                },
+                wasapi::StreamMode::PollingExclusive {
+                    period_hns: def_hns,
+                    buffer_duration_hns: (def_hns.saturating_mul(4)).clamp(100_000, 2_000_000),
+                },
+            ];
+            for mode in periods {
+                // Fresh IAudioClient per attempt (Initialize is one-shot per client).
+                let Ok(mut client) = device.get_iaudioclient() else {
+                    continue;
+                };
+                match client.initialize_client(&supported, wasapi::Direction::Capture, mode, None) {
+                    Ok(()) => {
+                        let buffer_frames = client.get_buffer_size().unwrap_or(960);
+                        let dev_fmt = waveformat_to_device(&supported);
+                        let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
+                        let event = if matches!(
+                            mode,
+                            wasapi::StreamMode::EventsExclusive { .. }
+                        ) {
+                            match client.set_get_eventhandle() {
+                                Ok(ev) => Some(ev),
+                                Err(e) => {
+                                    last_err = e.to_string();
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        return Ok(OpenStream {
+                            client,
+                            format: dev_fmt,
+                            buffer_frames,
+                            period_frames: pf,
+                            event,
+                            mode: "exclusive",
+                        });
+                    }
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+        }
+    }
+
     Err(last_err)
 }
 
@@ -979,17 +1088,28 @@ fn open_capture_shared(endpoint_id: Option<&str>, loopback: bool) -> Result<Open
     let allow_ll_raw = !loopback && !is_vcab && !is_bt;
 
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         match try_open_capture_ladder(&device, loopback, allow_ll_raw) {
             Ok(stream) => return Ok(stream),
             Err(err) => {
                 last_err = err;
                 let low_err = last_err.to_ascii_lowercase();
+                // Retryable classes per Microsoft IAudioClient::Initialize docs:
+                // device-in-use (0x8889000A), invalidated/unplugged (0x88890004),
+                // endpoint not ready (0x8889000F), audio service not yet running
+                // (0x88890010), CPU usage (0x88890017), buffer alignment (0x88890019),
+                // resources invalidated (0x88890026). OBS Studio itself retries
+                // capture in a 3 s loop forever — we retry short-term here and let
+                // the feed's self-healing reconnect loop take over long-term.
                 let transient = low_err.contains("88890004")
                     || low_err.contains("8889000a")
-                    || low_err.contains("8889000f");
-                if attempt == 0 && transient {
-                    std::thread::sleep(Duration::from_millis(120));
+                    || low_err.contains("8889000f")
+                    || low_err.contains("88890010")
+                    || low_err.contains("88890017")
+                    || low_err.contains("88890019")
+                    || low_err.contains("88890026");
+                if attempt < 2 && transient {
+                    std::thread::sleep(Duration::from_millis(150));
                     continue;
                 }
                 break;
@@ -997,7 +1117,7 @@ fn open_capture_shared(endpoint_id: Option<&str>, loopback: bool) -> Result<Open
         }
     }
     Err(format!(
-        "capture init failed: {}",
+        "capture init failed (all shared modes + exclusive rescue exhausted): {}",
         describe_wasapi_hresult(&last_err)
     ))
 }
@@ -1681,19 +1801,33 @@ pub fn start_capture(
                 } else {
                     open_capture_shared(ep_clone.as_deref(), loopback)
                 };
-                let initial_stream = match initial {
+                // Self-healing from the VERY FIRST open: an initial open failure
+                // (broken driver APO, device busy at startup, audio service still
+                // warming up, Xonar-class exclusive quirks...) must NEVER kill
+                // the feed thread — that permanently dead-listed the input until
+                // a settings change. Surface the reason via the status plane and
+                // let the reconnect loop below keep retrying with backoff, exactly
+                // like OBS Studio's own capture reconnect: the input comes alive
+                // automatically the moment the driver accepts a stream.
+                let mut stream_opt: Option<OpenStream> = match initial {
                     Ok(s) => {
                         let est = estimate_device_latency_ms(&s, engine_rate);
                         let _ = ready_tx.send(Ok(est));
-                        s
+                        Some(s)
                     }
                     Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
+                        eprintln!(
+                            "[hkm-audio] capture '{label_clone}' initial open failed: {e}; self-healing retry loop engaged"
+                        );
+                        plane.set_status(|st| {
+                            st.last_error =
+                                Some(format!("Capture '{label_clone}' (retrying): {e}"));
+                        });
+                        // Unblock start_capture: the feed IS alive and retrying.
+                        let _ = ready_tx.send(Ok(0));
+                        None
                     }
                 };
-
-                let mut stream_opt = Some(initial_stream);
                 let mut backoff_ms = 150u64;
                 let mut raw: Vec<u8> = Vec::with_capacity(4096 * 8);
                 let mut stereo: Vec<(f32, f32)> = Vec::with_capacity(4096);
@@ -2561,6 +2695,15 @@ pub fn start_primary(
                             if dsp_ok && !out.stream.is_empty() {
                                 if let Some(shm) = obs_shm.as_ref() {
                                     shm.push_block(&out.stream);
+                                    // Publish live broadcast loudness telemetry so the
+                                    // OBS plugin's properties panel shows true LUFS.
+                                    let lm = &plane.meters;
+                                    shm.publish_loudness(
+                                        f32::from_bits(lm.stream_lufs_m.load(Ordering::Relaxed)),
+                                        f32::from_bits(lm.stream_lufs_s.load(Ordering::Relaxed)),
+                                        f32::from_bits(lm.stream_lufs_i.load(Ordering::Relaxed)),
+                                        f32::from_bits(lm.stream_rider_db.load(Ordering::Relaxed)),
+                                    );
                                 }
                             }
 

@@ -13,8 +13,8 @@ use obs_ffi::{
     OBS_SOURCE_TYPE_INPUT, OBS_TEXT_INFO, SPEAKERS_STEREO,
 };
 use shm::ShmClient;
-use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -35,6 +35,9 @@ struct SourceCtx {
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     live_sample_rate: Arc<AtomicU32>,
+    /// Packed v1-compatible loudness telemetry mirrored from the SHM reserved
+    /// slots by the reader thread (`[0]`=M|S, `[1]`=I|rider) for the properties panel.
+    lufs_packed: Arc<[AtomicU64; 2]>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -115,26 +118,52 @@ unsafe extern "C" fn source_get_properties(data: *mut c_void) -> *mut ObsPropert
         if props.is_null() {
             return props;
         }
-        let info_text = if !data.is_null() {
-            let ctx = &*(data as *const SourceCtx);
+
+        // Live broadcast loudness telemetry (BS.1770 LUFS + loudness rider gain)
+        // published by the engine into the SHM reserved slots — the professional
+        // workflow touch: the OBS properties panel shows the TRUE stream loudness.
+        let lufs_line: Option<String> = data.cast::<SourceCtx>().as_ref().map(|ctx| {
+            let p0 = ctx.lufs_packed[0].load(Ordering::Acquire);
+            let p1 = ctx.lufs_packed[1].load(Ordering::Acquire);
+            let unpack = |bits: u64| f32::from_bits(bits as u32);
+            if p0 == 0 && p1 == 0 {
+                String::new()
+            } else {
+                format!(
+                    " | Loudness S {:+.1} LUFS (I {:+.1}, M {:+.1}) | Rider {:+.1} dB",
+                    unpack(p0 >> 32),
+                    unpack(p1 & 0xFFFF_FFFF),
+                    unpack(p0 & 0xFFFF_FFFF),
+                    unpack(p1 >> 32),
+                )
+            }
+        });
+
+        let info_text = if let Some(ctx) = data.cast::<SourceCtx>().as_ref() {
             if ctx.connected.load(Ordering::Acquire) {
                 let sr = ctx.live_sample_rate.load(Ordering::Acquire);
-                if sr >= 88_200 {
-                    c"CONNECTED: Receiving direct float32 stereo Broadcast Bus (High-Res 96 kHz)."
+                let rate_txt = if sr >= 88_200 {
+                    "High-Res 96 kHz"
                 } else {
-                    c"CONNECTED: Receiving direct float32 stereo Broadcast Bus (48 kHz)."
-                }
+                    "48 kHz"
+                };
+                format!("CONNECTED: Direct float32 stereo Broadcast Bus ({rate_txt}).{}
+Sync tip: use OBS Advanced Audio Properties for per-source Sync Offset; set the OBS project sample rate to 48 kHz for a 1:1 sample-locked feed.",
+                    lufs_line.unwrap_or_default())
             } else {
-                c"WAITING: Start HKM Audio System and click LIVE AUDIO to stream directly into OBS."
+                "WAITING: Start HKM Audio System and click LIVE AUDIO to stream directly into OBS.".to_string()
             }
         } else {
-            c"HKM Audio Console Broadcast Bus"
+            "HKM Audio Console Broadcast Bus".to_string()
         };
 
+        let c_info = CString::new(info_text.replace('\n', " ")).unwrap_or_else(|_| {
+            CString::new("HKM Audio Console Broadcast Bus").unwrap_or_default()
+        });
         props_add_text(
             props,
             c"hkm_status".as_ptr(),
-            info_text.as_ptr(),
+            c_info.as_ptr(),
             OBS_TEXT_INFO,
         );
         props
@@ -156,21 +185,25 @@ unsafe extern "C" fn source_create(
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let live_sample_rate = Arc::new(AtomicU32::new(48_000));
+        let lufs_packed: Arc<[AtomicU64; 2]> =
+            Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
 
         let stop_w = stop.clone();
         let conn_w = connected.clone();
         let sr_w = live_sample_rate.clone();
+        let lufs_w = lufs_packed.clone();
         let src_ptr = SendSourcePtr(source);
 
         let join = std::thread::Builder::new()
             .name("hkm-obs-reader".into())
-            .spawn(move || reader_thread(src_ptr, stop_w, conn_w, sr_w))
+            .spawn(move || reader_thread(src_ptr, stop_w, conn_w, sr_w, lufs_w))
             .ok();
 
         let ctx = Box::new(SourceCtx {
             stop,
             connected,
             live_sample_rate,
+            lufs_packed,
             join,
         });
         Box::into_raw(ctx) as *mut c_void
@@ -196,6 +229,7 @@ fn reader_thread(
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     live_sample_rate: Arc<AtomicU32>,
+    lufs_packed: Arc<[AtomicU64; 2]>,
 ) {
     let Some(api) = OBS_API.get() else {
         return;
@@ -229,6 +263,12 @@ fn reader_thread(
             ts_ns = 0;
             std::thread::sleep(Duration::from_millis(100));
             continue;
+        }
+
+        // Mirror the engine's live loudness telemetry into the properties panel state.
+        if let Some((p0, p1)) = cl.loudness_packed() {
+            lufs_packed[0].store(p0, Ordering::Release);
+            lufs_packed[1].store(p1, Ordering::Release);
         }
 
         if reset {

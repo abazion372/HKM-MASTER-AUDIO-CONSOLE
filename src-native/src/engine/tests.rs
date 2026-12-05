@@ -4586,8 +4586,14 @@ fn audit_wasapi_period_alignment_and_hresult_diagnostics() {
         ("HRESULT(0x88890008)", "sample rate"),
         ("HRESULT(0x8889000A)", "exclusive"),
         ("HRESULT(0x88890004)", "unplugged"),
-        ("HRESULT(0x88890017)", "alignment"),
+        ("HRESULT(0x88890017)", "cpu usage"),
+        ("HRESULT(0x88890019)", "aligned"),
         ("HRESULT(0x8889000F)", "endpoint"),
+        ("HRESULT(0x88890010)", "service"),
+        ("HRESULT(0x88890026)", "invalidated"),
+        // Truncated AUDCLNT renderings (e.g. UI/log line truncation) still decode
+        // to the actionable family hint — this is the exact Xonar DGX failure class.
+        ("windows returned an error 0x888900", "audio engine"),
     ] {
         let msg = describe_wasapi_hresult(code);
         assert!(

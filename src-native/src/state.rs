@@ -1071,6 +1071,22 @@ fn default_stream_ceiling() -> f64 {
     -1.0
 }
 
+fn default_stream_loudness_rider() -> bool {
+    true
+}
+
+fn default_stream_loudness_target_lufs() -> f64 {
+    -16.0
+}
+
+fn default_stream_rider_max_boost_db() -> f64 {
+    6.0
+}
+
+fn default_stream_rider_max_cut_db() -> f64 {
+    12.0
+}
+
 fn default_record_dir() -> String {
     AudioRecorder::default_recordings_dir()
         .display()
@@ -1555,6 +1571,18 @@ pub struct ConsoleState {
     pub stream_gain_db: f64,
     #[serde(default = "default_stream_ceiling")]
     pub stream_limiter_ceiling_db: f64,
+    /// Broadcast Loudness Ride: constant-LUFS gain rider on the OBS/stream bus.
+    #[serde(default = "default_stream_loudness_rider")]
+    pub stream_loudness_rider: bool,
+    /// OBS/stream loudness ride target (LUFS).
+    #[serde(default = "default_stream_loudness_target_lufs")]
+    pub stream_loudness_target_lufs: f64,
+    /// Rider maximum boost authority (dB).
+    #[serde(default = "default_stream_rider_max_boost_db")]
+    pub stream_rider_max_boost_db: f64,
+    /// Rider maximum cut authority (dB).
+    #[serde(default = "default_stream_rider_max_cut_db")]
+    pub stream_rider_max_cut_db: f64,
     /// Studio Lossless WAV Recorder settings.
     #[serde(default = "default_record_dir")]
     pub record_dir: String,
@@ -1663,6 +1691,10 @@ impl Default for ConsoleState {
             stream_endpoint_id: None,
             stream_gain_db: 0.0,
             stream_limiter_ceiling_db: -1.0,
+            stream_loudness_rider: true,
+            stream_loudness_target_lufs: -16.0,
+            stream_rider_max_boost_db: 6.0,
+            stream_rider_max_cut_db: 12.0,
             record_dir: default_record_dir(),
             record_format: RecordFormat::Wav24Bit,
             record_source: RecordSource::MasterMix,
@@ -2831,6 +2863,10 @@ impl ConsoleState {
                 stream_enabled: self.stream_enabled,
                 stream_gain_db: self.stream_gain_db,
                 stream_limiter_ceiling_db: self.stream_limiter_ceiling_db,
+                stream_loudness_rider: self.stream_loudness_rider,
+                stream_loudness_target_lufs: self.stream_loudness_target_lufs,
+                stream_rider_max_boost_db: self.stream_rider_max_boost_db,
+                stream_rider_max_cut_db: self.stream_rider_max_cut_db,
                 raw_output: RawOutputConfig {
                     enabled: self.exclusive_mode || out_ep.is_some() || required_multichannels > 2,
                     endpoint_id: out_ep,

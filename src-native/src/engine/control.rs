@@ -301,6 +301,11 @@ pub struct SharedMeters {
     pub stream_rms_db: AtomicU32,
     pub stream_peak_db: AtomicU32,
     pub stream_gr_db: AtomicU32,
+    // broadcast loudness telemetry (LUFS: momentary / short-term / integrated + rider gain dB)
+    pub stream_lufs_m: AtomicU32,
+    pub stream_lufs_s: AtomicU32,
+    pub stream_lufs_i: AtomicU32,
+    pub stream_rider_db: AtomicU32,
     // dedicated PFL / Cue monitor bus meters
     pub cue_rms_db: AtomicU32,
     pub cue_peak_db: AtomicU32,
@@ -331,6 +336,10 @@ impl SharedMeters {
             stream_rms_db: AtomicU32::new(f32_to_bits(-96.0)),
             stream_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
             stream_gr_db: AtomicU32::new(0),
+            stream_lufs_m: AtomicU32::new(f32_to_bits(-70.0)),
+            stream_lufs_s: AtomicU32::new(f32_to_bits(-70.0)),
+            stream_lufs_i: AtomicU32::new(f32_to_bits(-70.0)),
+            stream_rider_db: AtomicU32::new(0),
             cue_rms_db: AtomicU32::new(f32_to_bits(-96.0)),
             cue_peak_db: AtomicU32::new(f32_to_bits(-96.0)),
             cue_active: AtomicBool::new(false),

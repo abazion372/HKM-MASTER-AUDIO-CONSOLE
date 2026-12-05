@@ -25,6 +25,7 @@ pub mod fir;
 pub mod fx;
 pub mod graph;
 pub mod io;
+pub mod loudness;
 pub mod master;
 pub mod obs_shm;
 pub mod params;
@@ -75,6 +76,11 @@ pub struct FastMeters {
     pub stream_rms_db: f32,
     pub stream_peak_db: f32,
     pub stream_gr_db: f32,
+    /// Broadcast loudness telemetry (LUFS M/S/I) + loudness rider gain (dB).
+    pub stream_lufs_m: f32,
+    pub stream_lufs_s: f32,
+    pub stream_lufs_i: f32,
+    pub stream_rider_db: f32,
     pub cue_rms_db: f32,
     pub cue_peak_db: f32,
     pub cue_active: bool,
@@ -1379,6 +1385,10 @@ impl NativeEngine {
             stream_rms_db: f(&m.stream_rms_db),
             stream_peak_db: f(&m.stream_peak_db),
             stream_gr_db: f(&m.stream_gr_db),
+            stream_lufs_m: f(&m.stream_lufs_m),
+            stream_lufs_s: f(&m.stream_lufs_s),
+            stream_lufs_i: f(&m.stream_lufs_i),
+            stream_rider_db: f(&m.stream_rider_db),
             cue_rms_db: f(&m.cue_rms_db),
             cue_peak_db: f(&m.cue_peak_db),
             cue_active: m.cue_active.load(Ordering::Relaxed),
