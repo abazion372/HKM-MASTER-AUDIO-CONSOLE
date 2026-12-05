@@ -1627,6 +1627,27 @@ impl ResamplerFeed {
 // Capture feed pump (with automatic self-healing reconnect!)
 // ---------------------------------------------------------------------------
 
+/// Compute per-feed capture ring target (ms) so shared/polling sources (e.g. Virtual
+/// Cable at 10-20 ms WASAPI bursts) never underrun under an 8 ms low-latency render stream,
+/// while WaveRT `shared-ll` / `exclusive` mics keep their tight 4-8 ms target.
+#[inline]
+pub(crate) fn effective_capture_ring_ms(
+    mode: &str,
+    period_frames: u32,
+    sample_rate: u32,
+    engine_target_ms: usize,
+) -> usize {
+    let base = engine_target_ms.clamp(4, 40);
+    if matches!(mode, "shared" | "shared-poll") {
+        let cap_period_ms =
+            ((period_frames as usize * 1000) / sample_rate.max(1) as usize).max(1);
+        let floor_ms = (cap_period_ms + 4).clamp(12, 24);
+        base.max(floor_ms)
+    } else {
+        base
+    }
+}
+
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub fn start_capture(
@@ -1733,10 +1754,12 @@ pub fn start_capture(
                         .target_engine_rate
                         .load(Ordering::Relaxed)
                         .clamp(8_000, 384_000);
-                    let mut live_ring_ms = plane
-                        .capture_ring_target_ms
-                        .load(Ordering::Relaxed)
-                        .clamp(4, 40) as usize;
+                    let mut live_ring_ms = effective_capture_ring_ms(
+                        stream.mode,
+                        stream.period_frames,
+                        stream.format.sample_rate,
+                        plane.capture_ring_target_ms.load(Ordering::Relaxed) as usize,
+                    );
                     let mut resampler = ResamplerFeed::new_with_target(
                         stream.format.sample_rate,
                         live_target_rate,
@@ -1753,10 +1776,12 @@ pub fn start_capture(
                             .target_engine_rate
                             .load(Ordering::Relaxed)
                             .clamp(8_000, 384_000);
-                        let cur_ring_ms = plane
-                            .capture_ring_target_ms
-                            .load(Ordering::Relaxed)
-                            .clamp(4, 40) as usize;
+                        let cur_ring_ms = effective_capture_ring_ms(
+                            stream.mode,
+                            stream.period_frames,
+                            stream.format.sample_rate,
+                            plane.capture_ring_target_ms.load(Ordering::Relaxed) as usize,
+                        );
                         if cur_target != live_target_rate || cur_ring_ms != live_ring_ms {
                             live_target_rate = cur_target;
                             live_ring_ms = cur_ring_ms;

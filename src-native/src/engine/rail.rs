@@ -505,10 +505,6 @@ pub struct OutputRail {
     limiter: TruePeakLimiter,
     pub meter: Meter,
     clipping: bool,
-    /// Consecutive ~2.7 ms blocks with limiter GR >= 3 dB — drives the CLIP LED
-    /// when the limiter is riding constantly (old CLIP only lit at -0.2 dBFS peak,
-    /// so 8 dB of steady GR showed as "clean").
-    gr_sustain_blocks: u32,
     was_in_fast_bypass: bool,
     silent_samples: usize,
     sleeping: bool,
@@ -570,7 +566,6 @@ impl OutputRail {
             limiter: TruePeakLimiter::new(fs),
             meter: Meter::with_window(256),
             clipping: false,
-            gr_sustain_blocks: 0,
             was_in_fast_bypass: false,
             silent_samples: 0,
             sleeping: false,
@@ -683,7 +678,6 @@ impl OutputRail {
         self.limiter.reset();
         self.meter.reset();
         self.clipping = false;
-        self.gr_sustain_blocks = 0;
         self.silent_samples = 0;
     }
 
@@ -1088,17 +1082,12 @@ impl OutputRail {
         self.limiter.process_block(block);
 
         self.meter.feed(block);
-        // Sustained-GR CLIP indication: >= 3 dB of gain reduction held for ~21 ms means
-        // the limiter is riding the program (running out of headroom), even though the
-        // output peaks never exceed the ceiling. Operators need to SEE that.
-        if self.limiter.reduction_db() <= -3.0 {
-            self.gr_sustain_blocks = self.gr_sustain_blocks.saturating_add(1);
-        } else {
-            self.gr_sustain_blocks = 0;
-        }
-        self.clipping = self.meter.read_peak_db() >= -0.2
-            || self.limiter.last_true_peak_db() >= -0.15
-            || self.gr_sustain_blocks >= 8;
+        // Report genuine overload ONLY (true near-0 dBFS peaks or hitting the DAC
+        // safety ceiling on an unprotected rail); protective limiting is surfaced
+        // separately as active LIM GR instead of false red OVL clipping.
+        self.clipping = self.meter.read_peak_db() >= -0.1
+            || (!self.limiter.is_enabled() && self.limiter.last_true_peak_db() >= -0.1)
+            || (self.limiter.is_enabled() && self.limiter.last_true_peak_db() >= -0.05);
     }
 
     pub fn telemetry(&self) -> super::params::RailMeter {

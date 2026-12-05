@@ -1591,11 +1591,11 @@ impl TruePeakLimiter {
             self.last_gr_db = 0.0;
             self.held_gain = 1.0;
             self.slow_gain = 1.0;
-            // Memoryless DAC safety ceiling above -0.35 dBFS (0.96): bit-exact below 0.96,
+            // Memoryless DAC safety ceiling above -0.31 dBFS (0.965): bit-exact below 0.965,
             // smooth soft saturation below Windows Shared Mode CAudioLimiter (-0.14 dBFS / 0.984)
             // with zero envelope pumping when opt-in brickwall limiter is bypassed!
-            let safe_l = Self::soft_ceiling_range(l, 0.96, 0.982);
-            let safe_r = Self::soft_ceiling_range(r, 0.96, 0.982);
+            let safe_l = Self::soft_ceiling_range(l, 0.965, 0.983);
+            let safe_r = Self::soft_ceiling_range(r, 0.965, 0.983);
             return (safe_l, safe_r);
         }
 
@@ -1669,13 +1669,13 @@ impl TruePeakLimiter {
         let final_l = if eng >= 0.9999 {
             lim_l
         } else {
-            let dry_l = Self::soft_ceiling_range(l, 0.96, 0.982);
+            let dry_l = Self::soft_ceiling_range(l, 0.965, 0.983);
             dry_l * (1.0 - eng) + lim_l * eng
         };
         let final_r = if eng >= 0.9999 {
             lim_r
         } else {
-            let dry_r = Self::soft_ceiling_range(r, 0.96, 0.982);
+            let dry_r = Self::soft_ceiling_range(r, 0.965, 0.983);
             dry_r * (1.0 - eng) + lim_r * eng
         };
 

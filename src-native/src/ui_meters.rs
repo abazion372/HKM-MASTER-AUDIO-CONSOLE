@@ -168,6 +168,8 @@ pub fn render_meters_dashboard(
                                     } else {
                                         ("PFL", ACCENT_AMBER)
                                     }
+                                } else if pk >= -0.15 && running {
+                                    ("CLIP", ACCENT_CRIMSON)
                                 } else if pk > -60.0 && running {
                                     ("ON", ACCENT_EMERALD)
                                 } else {
@@ -253,6 +255,8 @@ pub fn render_meters_dashboard(
                                     ("OFF", TEXT_MUTED)
                                 } else if z.mute || z.standby {
                                     ("CUT", ACCENT_CRIMSON)
+                                } else if running && z.limiter_enabled && rm.limiter_reduction_db >= 0.5 {
+                                    ("LIM", ACCENT_AMBER)
                                 } else {
                                     ("OK", ACCENT_EMERALD)
                                 };

@@ -36,6 +36,8 @@ console-v2.json
 
 # Local scratch
 /local-*
+/release/
+/dist-release/
 node_modules
 # stray web-era build artifacts (defense in depth)
 *.tsbuildinfo

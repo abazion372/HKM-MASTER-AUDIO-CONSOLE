@@ -368,6 +368,12 @@ pub fn render_overview_dashboard(
                                 act.changed = true;
                             }
                         }
+                        if engine_running && telemetry.standby_closed {
+                            ui.label(RichText::new("STBY MUTE").monospace().size(8.5).strong().color(ACCENT_AMBER));
+                        }
+                        if engine_running && telemetry.gate_closed {
+                            ui.label(RichText::new("GATE SHUT").monospace().size(8.5).strong().color(ACCENT_AMBER));
+                        }
                         if telemetry.mud_risk.detected {
                             ui.label(RichText::new("MUD").monospace().size(8.5).strong().color(ACCENT_YELLOW));
                         }
@@ -522,12 +528,12 @@ pub fn render_overview_dashboard(
                             for (idx, ch) in state.channels.iter_mut().enumerate() {
                         let ch_col = strip_palette_color(&ch.color_tag);
                         let ch_rms = if engine_running && !ch.mute {
-                            meters.channel_rms_db.get(idx).copied().unwrap_or(meters.pre_rms_db)
+                            meters.channel_rms_db.get(idx).copied().unwrap_or(-60.0)
                         } else {
                             -60.0
                         };
                         let ch_pk = if engine_running && !ch.mute {
-                            meters.channel_peak_db.get(idx).copied().unwrap_or(ch_rms)
+                            meters.channel_peak_db.get(idx).copied().unwrap_or(-60.0)
                         } else {
                             -60.0
                         };
@@ -560,6 +566,15 @@ pub fn render_overview_dashboard(
                                             .size(8.5)
                                             .color(TEXT_PRIMARY),
                                     );
+                                    if engine_running && !ch.mute && ch_pk >= -0.15 {
+                                        ui.label(
+                                            RichText::new("CLIP")
+                                                .monospace()
+                                                .size(8.0)
+                                                .strong()
+                                                .color(ACCENT_CRIMSON),
+                                        );
+                                    }
                                 });
                             });
                             ui.add_space(2.0);

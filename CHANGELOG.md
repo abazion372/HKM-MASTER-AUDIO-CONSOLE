@@ -5,6 +5,19 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.2] - 2026-12-05 — Pro Gain-Staging, True Overload vs Limiter Telemetry & Low-Volume Protection
+
+### Audio Engine & Protection Fixes
+- **Separate Active Limiting (`LIM`) from True Overload (`OVL`):** Removed the sustained-GR (`gr_sustain_blocks >= 8`) trigger in `OutputRail` that flashed red `OVL` whenever a protective limiter cleanly absorbed `>= 3 dB` below ceiling; red `OVL` and `Clip Events` now fire strictly on genuine near-`0 dBFS` overloads while active limiting glows amber `LIM` with exact `LIM GR` telemetry.
+- **Noise Gate & Low-Volume Safeguards:** Added a `350 ms` hold timer before `Analyzer` closes the Master Noise Gate, clamped master/zone gate thresholds safely (`-80..-20 dBFS`) and standby thresholds (`-85..-40 dBFS`), surfaced `GATE SHUT` / `STBY MUTE` status alerts, and added `audio_profile_rev < 4` self-healing in `load_from_disk()` to rescue extreme (`> -20 dBFS`) gate thresholds.
+- **Mixed-Period Shared / Virtual Cable Capture Stability:** Added `effective_capture_ring_ms` so `"shared"` / `"shared-poll"` sources (such as VB-Audio Virtual Cable 10–20 ms bursts) receive a period-safe capture ring floor (`12..24 ms`) under low-latency `shared-ll` render loops without adding delay to WaveRT/Exclusive inputs.
+- **Disabled-Limiter Safety Knee Tuning:** Raised `TruePeakLimiter`'s memoryless bypass safety knee slightly to `0.965..0.983` (`-0.31 dBFS`) while keeping `D-1` / `R-1` protection intact.
+
+### Native Console UX & Cleanup
+- **Signed Input Preamp/Trim (`0.0 dB` Unity):** Non-loopback `TRIM` / `PREAMP` encoders now present signed gain around unity (`-24.0..+36.0 dB` centered at `0.0 dB`) with pre-fader `PRE` peak readouts and dedicated red strip `CLIP` indicators (`>= -0.15 dBFS`), while preserving `gain_db = 24.0` serialization compatibility.
+- **Scroll-Wheel Protection:** Rotary `console_encoder` widgets now require `Ctrl` or `Shift` held during wheel scroll so panel/trackpad scrolling never accidentally spikes Gain, Gate, Width, or Delay parameters.
+- **Repository Hygiene:** Removed untracked pre-`v2.3.0` leftovers (`db/`, `next-env.d.ts`, `src-tauri/`, local `release/` outputs) and added `/release/` and `/dist-release/` to `.gitignore`.
+
 ## [2.4.1] - 2026-12-03 — v2.4.0 Unified Release, Signal-Chain Fixes & Green CI
 
 ### Audio Engine & Console Fixes

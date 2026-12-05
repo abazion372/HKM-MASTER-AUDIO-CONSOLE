@@ -1369,13 +1369,19 @@ impl eframe::App for HkmNativeConsoleApp {
                     if self.state.talkback_active {
                         ui.label(RichText::new("TB DIM").monospace().size(8.5).strong().color(ACCENT_AMBER));
                     }
+                    if self.running && self.telemetry.gate_closed {
+                        ui.label(RichText::new("GATE SHUT").monospace().size(8.5).strong().color(ACCENT_AMBER));
+                    }
+                    if self.running && self.telemetry.standby_closed {
+                        ui.label(RichText::new("STBY MUTE").monospace().size(8.5).strong().color(ACCENT_AMBER));
+                    }
                     if self.state.test_tone_enabled {
                         ui.label(RichText::new("TONE ON").monospace().size(8.5).strong().color(ACCENT_AMBER));
                     }
                     if screen_w >= 960.0 {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new("CTRL +/-: ZOOM  |  SHIFT: FINE  |  DBL-CLICK: UNITY  |  WHEEL: TRIM")
+                                RichText::new("CTRL +/-: ZOOM  |  DRAG / CTRL+WHEEL: ADJUST  |  SHIFT: FINE  |  DBL-CLICK: UNITY")
                                     .monospace()
                                     .size(8.0)
                                     .color(TEXT_MUTED),

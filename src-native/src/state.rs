@@ -1667,7 +1667,7 @@ impl Default for ConsoleState {
             allow_default_failover: false,
             center_lfe_xover_hz: default_center_lfe_hz(),
             afs: AfsModel::default(),
-            audio_profile_rev: 2,
+            audio_profile_rev: 4,
         }
     }
 }
@@ -2420,7 +2420,21 @@ impl ConsoleState {
         self.polarity_inverted = false;
         self.master_delay_ms = 0.0;
         self.clarity = ClarityModel::preset("reference-pure");
+        self.gate_enabled = false;
+        self.gate_threshold_db = -50.0;
+        self.de_esser_enabled = false;
         self.comp_enabled = false;
+        self.standby_gate_enabled = false;
+        self.smart_agc_enabled = false;
+        for ch in &mut self.channels {
+            ch.gain_db = if ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID {
+                0.0
+            } else {
+                24.0
+            };
+            ch.fader_db = 0.0;
+            ch.pad_db = false;
+        }
         // Clean reset = unity gains, NOT protection removal (audit D-1:
         // fail safe by default — a mandatory limiter is not a "colour").
         self.limiter_enabled = true;
@@ -2711,7 +2725,7 @@ impl ConsoleState {
                 },
                 gate: GateConfig {
                     enabled: self.gate_enabled,
-                    threshold_db: self.gate_threshold_db,
+                    threshold_db: self.gate_threshold_db.clamp(-80.0, -20.0),
                     range_db: self.gate_range_db,
                 },
                 de_esser: DeEsserConfig {
@@ -2751,7 +2765,7 @@ impl ConsoleState {
                     dc_blocker_enabled: self.dc_blocker_enabled,
                     adaptive_standby_gate: self.standby_gate_enabled,
                     standby_gate_enabled: Some(self.standby_gate_enabled),
-                    standby_gate_threshold_db: self.standby_gate_threshold_db,
+                    standby_gate_threshold_db: self.standby_gate_threshold_db.clamp(-85.0, -40.0),
                     standby_gate_hold_ms: self.standby_gate_hold_ms,
                     mains_hum_notch: self.mains_hum_notch.clone(),
                 },
@@ -2890,6 +2904,36 @@ impl ConsoleState {
                         }
                     }
                     parsed.audio_profile_rev = 3;
+                    let _ = parsed.save_to_disk();
+                }
+                if parsed.audio_profile_rev < 4 {
+                    // Self-heal extreme/hover-scrolled Noise Gate thresholds (> -20 dBFS)
+                    // that silenced low-volume audio and drove operators into preamp clipping.
+                    if parsed.gate_threshold_db > -20.0 || !parsed.gate_threshold_db.is_finite() {
+                        parsed.gate_enabled = false;
+                        parsed.gate_threshold_db = -50.0;
+                    }
+                    if parsed.standby_gate_threshold_db > -40.0
+                        || !parsed.standby_gate_threshold_db.is_finite()
+                    {
+                        parsed.standby_gate_threshold_db = -64.0;
+                    }
+                    for z in &mut parsed.zones {
+                        if z.dsp.gate_threshold_db > -20.0 || !z.dsp.gate_threshold_db.is_finite() {
+                            z.dsp.gate_enabled = false;
+                            z.dsp.gate_threshold_db = -50.0;
+                        }
+                    }
+                    for ch in &mut parsed.channels {
+                        if !ch.gain_db.is_finite() {
+                            ch.gain_db = if ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID {
+                                0.0
+                            } else {
+                                24.0
+                            };
+                        }
+                    }
+                    parsed.audio_profile_rev = 4;
                     let _ = parsed.save_to_disk();
                 }
                 return parsed;
@@ -3096,5 +3140,34 @@ mod audit_defaults_tests {
         st.channels[0].input_delay_ms = 999.0; // hand-edited state file
         let ec = st.to_engine_config();
         assert!((ec.channels[0].input_delay_ms - 250.0).abs() < 1e-9, "must clamp to 250 ms");
+    }
+
+    #[test]
+    fn clean_unity_reset_and_extreme_gate_clamp_protect_low_volumes() {
+        let mut st = ConsoleState {
+            channels: vec![ChannelModel::from_hardware(0, "cap-1".into(), "Mic 1".into(), true)],
+            gate_enabled: true,
+            gate_threshold_db: -10.0,
+            standby_gate_enabled: true,
+            standby_gate_threshold_db: -25.0,
+            ..Default::default()
+        };
+        st.channels[0].gain_db = 60.0;
+        let ec = st.to_engine_config();
+        assert!(
+            ec.dsp.gate.threshold_db <= -20.0,
+            "extreme -10 dB gate threshold must clamp <= -20 dB: {}",
+            ec.dsp.gate.threshold_db
+        );
+        assert!(
+            ec.dsp.clean_standby.standby_gate_threshold_db <= -40.0,
+            "standby gate threshold must clamp <= -40 dB"
+        );
+
+        st.reset_clean_unity();
+        assert!(!st.gate_enabled, "clean unity reset must disable stray global noise gate");
+        assert!(!st.standby_gate_enabled, "clean unity reset must disable standby gate");
+        assert!((st.channels[0].gain_db - 24.0).abs() < 1e-9, "clean unity reset restores 0 dB preamp unity (gain_db=24)");
+        assert!(st.limiter_enabled, "clean reset must keep D-1 protection active");
     }
 }

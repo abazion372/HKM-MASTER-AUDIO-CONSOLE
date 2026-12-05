@@ -567,8 +567,11 @@ pub fn console_encoder(
                 changed = true;
             }
         } else if resp.hovered() {
+            // Require Ctrl or Shift while scrolling over knobs so trackpad/panel
+            // scrolling never accidentally pegs Gain/Gate/Delay controls.
+            let mod_ok = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl);
             let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-            if scroll_y.abs() > 0.1 {
+            if mod_ok && scroll_y.abs() > 0.1 {
                 let fine = ui.input(|i| i.modifiers.shift);
                 let step = (max - min).max(1e-6) * if fine { 0.005 } else { 0.025 };
                 let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
@@ -680,10 +683,16 @@ pub fn console_encoder(
     p.text(
         pill.center(),
         Align2::CENTER_CENTER,
-        txt,
+        &txt,
         FontId::monospace(8.5),
         if disabled { TEXT_MUTED } else { active_col },
     );
+
+    if !disabled {
+        resp.on_hover_text(format!(
+            "{label}: {txt} — Drag to adjust · Ctrl/Shift+Wheel to trim · Double-click to reset"
+        ));
+    }
 
     changed
 }
@@ -1006,7 +1015,7 @@ pub fn console_broadcast_lr_meter(
     let r_x = cx + 22.0 - bar_w * 0.5;
 
     let draw_bar = |x0: f32, lbl: &str, rms_db: f32, peak_db: f32| {
-        let ovl = peak_db > -0.3;
+        let ovl = peak_db >= -0.1;
         p.circle_filled(
             Pos2::new(x0 + bar_w * 0.5, rect.top() + 7.0),
             3.0,
@@ -1145,13 +1154,16 @@ pub fn console_strip_meter_with_gr(
     let lit = (rms_norm * segs as f32).round() as usize;
     let pk_idx = (((peak_db + 60.0) / 60.0).clamp(0.0, 1.0) * (segs as f32 - 1.0)).round() as usize;
 
+    let is_clipping = peak_db >= -0.15;
     for i in 0..segs {
         let y1 = rect.bottom() - 3.0 - i as f32 * (seg_h + gap);
         let y0 = y1 - seg_h;
         let srect = Rect::from_min_max(Pos2::new(sig_x, y0), Pos2::new(sig_x + sig_w, y1));
         let frac = (i as f32 + 1.0) / segs as f32;
         let base = meter_segment_color(frac);
-        let col = if peak_db > -58.0 && i == pk_idx {
+        let col = if is_clipping && i == segs - 1 {
+            ACCENT_CRIMSON
+        } else if peak_db > -58.0 && i == pk_idx {
             Color32::WHITE
         } else if i < lit {
             base

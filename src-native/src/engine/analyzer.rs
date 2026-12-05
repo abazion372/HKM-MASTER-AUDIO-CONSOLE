@@ -107,6 +107,10 @@ pub struct SignalTelemetry {
     pub hum_risk: HumRisk,
     pub mud_risk: MudRisk,
     pub clipping_events: u64,
+    #[serde(default)]
+    pub gate_closed: bool,
+    #[serde(default)]
+    pub standby_closed: bool,
 }
 
 pub struct Analyzer {
@@ -121,6 +125,7 @@ pub struct Analyzer {
     // state
     agc_gain_db: f32,
     gate_closed: bool,
+    gate_hold_sec: f32,
     standby_silence_sec: f32,
     standby_closed: bool,
     persistent_peak_bin: i32,
@@ -159,6 +164,7 @@ impl Analyzer {
             post_spec: vec![-96.0; BIN_COUNT],
             agc_gain_db: 0.0,
             gate_closed: false,
+            gate_hold_sec: 0.0,
             standby_silence_sec: 0.0,
             standby_closed: false,
             persistent_peak_bin: -1,
@@ -239,6 +245,8 @@ impl Analyzer {
                 center_hz: 220.0,
             },
             clipping_events: 0,
+            gate_closed: false,
+            standby_closed: false,
         }
     }
 
@@ -361,14 +369,21 @@ impl Analyzer {
         let dsp = &cfg.dsp;
         let bypassed = dsp.bypassed;
 
-        // 1. noise gate (2 dB hysteresis)
+        // 1. noise gate (2 dB hysteresis + 350 ms hold + safe <= -20 dBFS ceiling)
         if !bypassed && dsp.gate.enabled {
+            let thr = (dsp.gate.threshold_db as f32).clamp(-80.0, -20.0);
             if self.gate_closed {
-                if pre_stats.1 >= dsp.gate.threshold_db as f32 + 2.0 {
+                if pre_stats.1 >= thr + 2.0 {
                     self.gate_closed = false;
+                    self.gate_hold_sec = 0.0;
                 }
-            } else if pre_stats.1 < dsp.gate.threshold_db as f32 {
-                self.gate_closed = true;
+            } else if pre_stats.1 < thr {
+                self.gate_hold_sec += delta_sec;
+                if self.gate_hold_sec >= 0.35 {
+                    self.gate_closed = true;
+                }
+            } else {
+                self.gate_hold_sec = 0.0;
             }
             let gate_linear = if self.gate_closed {
                 db_to_gain_f32(-dsp.gate.range_db.abs() as f32)
@@ -378,6 +393,7 @@ impl Analyzer {
             set_f(&adaptive.gate_gain, gate_linear);
         } else {
             self.gate_closed = false;
+            self.gate_hold_sec = 0.0;
             set_f(&adaptive.gate_gain, 1.0);
         }
 
@@ -452,7 +468,7 @@ impl Analyzer {
             set_f(&adaptive.de_ess_cut_db, 0.0);
         }
 
-        if post_stats.0 > -0.2 {
+        if post_stats.0 > -0.1 {
             self.clipping_count += 1;
         }
 
@@ -636,9 +652,9 @@ impl Analyzer {
         let mut quality = 100.0f32;
         let mut quality_reason: Option<String> = None;
         let quality_engaged = false;
-        if post_stats.0 > -0.3 {
+        if post_stats.0 > -0.15 {
             quality -= 25.0;
-            quality_reason = Some("Peak > -0.3 dBFS (Safety Limiter + Normalize active)".into());
+            quality_reason = Some("Peak > -0.15 dBFS (Safety Limiter active)".into());
         }
         if feedback_detected {
             quality -= 25.0;
@@ -782,6 +798,8 @@ impl Analyzer {
                 center_hz: 220.0,
             },
             clipping_events: self.clipping_count,
+            gate_closed: self.gate_closed,
+            standby_closed: self.standby_closed,
         };
         *self
             .last_telemetry

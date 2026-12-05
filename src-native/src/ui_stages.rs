@@ -470,9 +470,25 @@ pub fn render_workspace_inputs(
                         } else {
                             format!("WASAPI · IN {in_lat_ms:.1}ms")
                         };
+                        let ch_rms = if running && !ch.mute {
+                            meters.channel_rms_db.get(i).copied().unwrap_or(-60.0)
+                        } else {
+                            -60.0
+                        };
+                        let ch_pk = if running && !ch.mute {
+                            meters.channel_peak_db.get(i).copied().unwrap_or(-60.0)
+                        } else {
+                            -60.0
+                        };
+                        let ch_gr = if running && !ch.mute {
+                            meters.channel_comp_gr_db.get(i).copied().unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
                         let eq_on = ch.eq_low_db.abs() > 0.1 || ch.eq_mid_db.abs() > 0.1 || ch.eq_high_db.abs() > 0.1 || ch.hpf_hz > 25.0;
                         let vca_lbl = ch.vca_group.map(|g| format!("V{}", g + 1));
                         let mut badges: Vec<(&str, bool, Color32)> = vec![
+                            ("CLIP", running && !ch.mute && ch_pk >= -0.15, ACCENT_CRIMSON),
                             ("EQ", eq_on, ACCENT_BLUE_BRIGHT),
                             ("DYN", ch.comp_enabled, ACCENT_AMBER),
                             ("FX", ch.fx_enabled, ACCENT_TEAL),
@@ -497,14 +513,21 @@ pub fn render_workspace_inputs(
 
                         ui.add_space(5.0);
 
-                        // TRIM & PAN LED-Ring Encoders
+                        // TRIM & PAN LED-Ring Encoders (signed dB around 0.0 dB unity!)
                         let is_loopback = ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID;
-                        let (trim_min, trim_max, trim_def) = if is_loopback { (-24.0, 24.0, 0.0) } else { (0.0, 60.0, 24.0) };
                         ui.horizontal(|ui| {
                             let pad = ((iw - 134.0) * 0.5).max(0.0);
                             ui.add_space(pad);
-                            if console_encoder(ui, "TRIM", &mut ch.gain_db, trim_min, trim_max, trim_def, "dB", ACCENT_TEAL, 34.0, locked) {
-                                changed = true;
+                            if is_loopback {
+                                if console_encoder(ui, "TRIM", &mut ch.gain_db, -24.0, 24.0, 0.0, "dB", ACCENT_TEAL, 34.0, locked) {
+                                    changed = true;
+                                }
+                            } else {
+                                let mut trim_db = (ch.gain_db - 24.0).clamp(-24.0, 36.0);
+                                if console_encoder(ui, "TRIM", &mut trim_db, -24.0, 36.0, 0.0, "dB", ACCENT_TEAL, 34.0, locked) {
+                                    ch.gain_db = (trim_db + 24.0).clamp(0.0, 60.0);
+                                    changed = true;
+                                }
                             }
                             ui.add_space(6.0);
                             if console_encoder(ui, "PAN", &mut ch.pan, -1.0, 1.0, 0.0, "", ACCENT_BLUE_BRIGHT, 34.0, locked) {
@@ -515,21 +538,6 @@ pub fn render_workspace_inputs(
                         ui.add_space(5.0);
 
                         // Vertical 3D Linear Fader + Real Channel Level & GR Meter
-                        let ch_rms = if running && !ch.mute {
-                            meters.channel_rms_db.get(i).copied().unwrap_or(meters.pre_rms_db)
-                        } else {
-                            -60.0
-                        };
-                        let ch_pk = if running && !ch.mute {
-                            meters.channel_peak_db.get(i).copied().unwrap_or(ch_rms)
-                        } else {
-                            -60.0
-                        };
-                        let ch_gr = if running && !ch.mute {
-                            meters.channel_comp_gr_db.get(i).copied().unwrap_or(0.0)
-                        } else {
-                            0.0
-                        };
                         ui.horizontal(|ui| {
                             let pad = ((iw - 76.0) * 0.5).max(0.0);
                             ui.add_space(pad);
@@ -690,7 +698,12 @@ pub fn render_workspace_inputs(
             let gap = 8.0_f32;
             let col_w = ((total_w - gap * 2.0) / 3.0).max(195.0);
             let ch_rms = if running && !ch.mute {
-                meters.channel_rms_db.get(ch_idx).copied().unwrap_or(meters.pre_rms_db)
+                meters.channel_rms_db.get(ch_idx).copied().unwrap_or(-60.0)
+            } else {
+                -60.0
+            };
+            let ch_pk = if running && !ch.mute {
+                meters.channel_peak_db.get(ch_idx).copied().unwrap_or(-60.0)
             } else {
                 -60.0
             };
@@ -703,18 +716,21 @@ pub fn render_workspace_inputs(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
-                // Panel 1: Input Stage & Preamp
+                // Panel 1: Input Stage & Preamp (signed dB around 0.0 dB unity!)
                 console_panel(ui, col_w, card_h, Some(ACCENT_TEAL), |ui| {
                     ui.label(RichText::new("INPUT STAGE & PREAMP").monospace().size(10.5).strong().color(ACCENT_TEAL));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let (trim_min, trim_max, trim_unity) = if is_loopback {
-                            (-24.0, 24.0, 0.0)
+                        if is_loopback {
+                            if console_encoder(ui, "PREAMP", &mut ch.gain_db, -24.0, 24.0, 0.0, "dB", ACCENT_TEAL, 44.0, locked) {
+                                changed = true;
+                            }
                         } else {
-                            (0.0, 60.0, 24.0)
-                        };
-                        if console_encoder(ui, "PREAMP", &mut ch.gain_db, trim_min, trim_max, trim_unity, "dB", ACCENT_TEAL, 44.0, locked) {
-                            changed = true;
+                            let mut trim_db = (ch.gain_db - 24.0).clamp(-24.0, 36.0);
+                            if console_encoder(ui, "PREAMP", &mut trim_db, -24.0, 36.0, 0.0, "dB", ACCENT_TEAL, 44.0, locked) {
+                                ch.gain_db = (trim_db + 24.0).clamp(0.0, 60.0);
+                                changed = true;
+                            }
                         }
                         ui.add_space(6.0);
                         if console_encoder(ui, "HPF CUT", &mut ch.hpf_hz, 20.0, 300.0, 20.0, "Hz", ACCENT_AMBER, 44.0, locked) {
@@ -753,6 +769,23 @@ pub fn render_workspace_inputs(
                             "IN LAT --".into()
                         };
                         ui.label(RichText::new(lat_txt).monospace().size(9.5).strong().color(lat_col));
+                        let pk_col = if running && !ch.mute && ch_pk >= -0.15 {
+                            ACCENT_CRIMSON
+                        } else if running && !ch.mute && ch_pk > -6.0 {
+                            ACCENT_AMBER
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        let pk_txt = if running && !ch.mute && ch_pk > -60.0 {
+                            if ch_pk >= -0.15 {
+                                format!("PRE CLIP {ch_pk:.1}dB")
+                            } else {
+                                format!("PRE {ch_pk:.1}dB")
+                            }
+                        } else {
+                            "PRE --".into()
+                        };
+                        ui.label(RichText::new(pk_txt).monospace().size(9.0).strong().color(pk_col));
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -1365,7 +1398,7 @@ pub fn render_workspace_dsp(
                         if console_encoder(ui, "WIDTH", &mut zdsp.stereo_width, 0.0, 1.5, 1.0, "x", ACCENT_BLUE_BRIGHT, 36.0, locked) {
                             changed = true;
                         }
-                        if console_encoder(ui, "GATE THR", &mut zdsp.gate_threshold_db, -80.0, -10.0, -50.0, "dB", ACCENT_EMERALD, 36.0, locked) {
+                        if console_encoder(ui, "GATE THR", &mut zdsp.gate_threshold_db, -80.0, -20.0, -50.0, "dB", ACCENT_EMERALD, 36.0, locked) {
                             changed = true;
                         }
                         if console_encoder(ui, "RANGE", &mut zdsp.gate_range_db, -60.0, 0.0, -30.0, "dB", ACCENT_TEAL, 36.0, locked) {
@@ -1621,7 +1654,7 @@ pub fn render_workspace_dsp(
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if console_encoder(ui, "THRESH", &mut state.gate_threshold_db, -80.0, -10.0, -50.0, "dB", ACCENT_EMERALD, 34.0, locked) {
+                        if console_encoder(ui, "THRESH", &mut state.gate_threshold_db, -80.0, -20.0, -50.0, "dB", ACCENT_EMERALD, 34.0, locked) {
                             changed = true;
                         }
                         if console_encoder(ui, "RANGE", &mut state.gate_range_db, -60.0, 0.0, -30.0, "dB", ACCENT_TEAL, 34.0, locked) {
@@ -1905,7 +1938,7 @@ pub fn render_workspace_dsp(
                         if console_encoder(ui, "MIN SCORE", &mut state.quality_gate_min_score, 40.0, 95.0, 80.0, "%", ACCENT_EMERALD, 40.0, locked) {
                             changed = true;
                         }
-                        if console_encoder(ui, "STBY THR", &mut state.standby_gate_threshold_db, -75.0, -30.0, -58.0, "dB", ACCENT_TEAL, 40.0, locked) {
+                        if console_encoder(ui, "STBY THR", &mut state.standby_gate_threshold_db, -85.0, -45.0, -64.0, "dB", ACCENT_TEAL, 40.0, locked) {
                             changed = true;
                         }
                         if console_encoder(ui, "HOLD", &mut state.standby_gate_hold_ms, 500.0, 8000.0, 2000.0, "ms", ACCENT_BLUE, 40.0, locked) {
@@ -3092,7 +3125,15 @@ pub fn render_workspace_outputs(
                     &[
                         ("OVL", rm.clipping && running, ACCENT_CRIMSON),
                         ("DSP", z.dsp.enabled, ACCENT_BLUE_BRIGHT),
-                        ("LIM", z.limiter_enabled, ACCENT_EMERALD),
+                        (
+                            "LIM",
+                            z.limiter_enabled,
+                            if running && z.limiter_enabled && rm.limiter_reduction_db >= 0.5 {
+                                ACCENT_AMBER
+                            } else {
+                                ACCENT_EMERALD
+                            },
+                        ),
                     ],
                 );
                 if !is_primary {

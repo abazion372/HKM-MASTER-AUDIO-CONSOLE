@@ -5734,3 +5734,135 @@ fn audit_lat3_cushion_ratchets_up_on_underrun_and_decays_after_stability() {
     }
     assert_eq!(zero, 0, "cushion decay saturates at 0 ms");
 }
+
+/// Protective limiting cleanly holding peaks at -1.0 dBFS must report active
+/// `limiter_reduction_db`, NEVER false red OVL `clipping`; true near-0 dBFS
+/// overload still trips `clipping`.
+#[test]
+fn audit_rail_limiting_vs_true_overload_clipping() {
+    set_nominal_fs(48_000.0);
+    let mut rail = OutputRail::new("z-lim-ovl".into());
+    rail.apply(&SpeakerZone {
+        id: "z-lim-ovl".into(),
+        amp: Some(OutputAmpConfig {
+            standby: false,
+            limiter_enabled: true,
+            limiter_ceiling_db: -1.0,
+            limiter_release_ms: 80.0,
+        }),
+        ..Default::default()
+    });
+    let dt = 128.0 / 48_000.0;
+    let mut blk = vec![(0.0_f32, 0.0_f32); 128];
+    for b in 0..24 {
+        for (i, sample) in blk.iter_mut().enumerate() {
+            let idx = b * 128 + i;
+            let s = (1.5 * (2.0 * PI * 1000.0 * idx as f64 / 48_000.0).sin()) as f32;
+            *sample = (s, s);
+        }
+        rail.process(&mut blk, dt, false);
+    }
+    let tel = rail.telemetry();
+    assert!(
+        tel.limiter_reduction_db >= 3.0,
+        "Expected heavy active limiting, got {} dB",
+        tel.limiter_reduction_db
+    );
+    assert!(
+        !tel.clipping,
+        "Cleanly limited -1.0 dBFS rail must NOT report red OVL clipping (peak={}, gr={})",
+        tel.peak_db, tel.limiter_reduction_db
+    );
+
+    // Unprotected rail hitting >= -0.1 dBFS must trip OVL clipping.
+    let mut hot_rail = OutputRail::new("z-hot".into());
+    hot_rail.apply(&SpeakerZone {
+        id: "z-hot".into(),
+        amp: Some(OutputAmpConfig {
+            standby: false,
+            limiter_enabled: false,
+            limiter_ceiling_db: -1.0,
+            ..Default::default()
+        }),
+        protection: Some(ProtectionProfile {
+            enabled: false,
+            commissioning_override: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    for b in 0..36 {
+        let mut hot = vec![(0.0_f32, 0.0_f32); 128];
+        for (i, sample) in hot.iter_mut().enumerate() {
+            let idx = b * 128 + i;
+            let s = (1.05 * (2.0 * PI * 1000.0 * idx as f64 / 48_000.0).sin()) as f32;
+            *sample = (s, s);
+        }
+        hot_rail.process(&mut hot, dt, false);
+    }
+    assert!(
+        hot_rail.telemetry().clipping,
+        "True >= -0.1 dBFS overload must trigger OVL clipping (peak={}, tp_gr={})",
+        hot_rail.telemetry().peak_db,
+        hot_rail.telemetry().limiter_reduction_db
+    );
+}
+
+#[test]
+fn audit_mixed_period_shared_capture_ring_target_floor() {
+    use super::io::effective_capture_ring_ms;
+    assert_eq!(effective_capture_ring_ms("exclusive", 192, 48_000, 4), 4);
+    assert_eq!(effective_capture_ring_ms("shared-ll", 144, 48_000, 8), 8);
+    // 10 ms shared capture (e.g. Virtual Cable) under 8 ms render rises to 14 ms floor.
+    assert_eq!(effective_capture_ring_ms("shared", 480, 48_000, 8), 14);
+    // 20 ms polling shared capture rises to 24 ms floor.
+    assert_eq!(effective_capture_ring_ms("shared-poll", 960, 48_000, 8), 24);
+}
+
+#[test]
+fn audit_analyzer_gate_threshold_cap_hold_and_clip_events() {
+    use super::analyzer::Analyzer;
+    set_nominal_fs(48_000.0);
+    let plane = Arc::new(ControlPlane::new());
+    let mut cfg = EngineConfig {
+        dsp: DspConfig {
+            gate: GateConfig {
+                enabled: true,
+                threshold_db: -10.0, // legacy extreme setting must cap at -20 dB
+                range_db: -48.0,
+            },
+            clean_standby: CleanStandbyConfig {
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    plane.store_config(cfg.clone());
+    let mut an = Analyzer::new(48_000);
+
+    // Low-to-moderate signal (-16 dBFS RMS) must stay un-gated even if gate threshold was -10 dB.
+    let amp_m16 = 10.0_f32.powf(-16.0 / 20.0);
+    let tone_m16: Vec<f32> = (0..2048)
+        .map(|i| amp_m16 * std::f32::consts::SQRT_2 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    // Safe -0.3 dBFS post peak (0.966) must NOT count as clipping.
+    let post_safe: Vec<f32> = (0..2048)
+        .map(|i| 0.966 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    an.tick_with_dt(&plane, &cfg, 48_000, &tone_m16, &post_safe, Some("Test"), 0.25);
+    assert!(!an.telemetry().gate_closed, "Gate must cap <= -20 dB and pass -16 dBFS audio");
+    assert_eq!(an.telemetry().clipping_events, 0, "-0.3 dBFS safety-limited output must not count as Clip Events");
+
+    // Brief 100 ms drop below -50 dB threshold must hold open (350 ms hold prevents choppy pauses).
+    cfg.dsp.gate.threshold_db = -50.0;
+    plane.store_config(cfg.clone());
+    let quiet = vec![0.0_f32; 2048];
+    an.tick_with_dt(&plane, &cfg, 48_000, &quiet, &quiet, Some("Test"), 0.10);
+    assert!(!an.telemetry().gate_closed, "Noise gate must hold through brief 100 ms pauses");
+    // Sustaining past 350 ms closes cleanly.
+    an.tick_with_dt(&plane, &cfg, 48_000, &quiet, &quiet, Some("Test"), 0.30);
+    assert!(an.telemetry().gate_closed, "Noise gate should close after 350 ms hold");
+}
