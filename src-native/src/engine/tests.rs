@@ -5927,8 +5927,7 @@ Filter Settings
   Filter  3: OFF None
   Filter  4: ON  HS  Fc   9000,00 Hz  Gain  -1,00 dB  Q   0,700
 ";
-    let mut zone = SpeakerZone::default();
-    zone.eq_enabled = Some(false);
+    let mut zone = SpeakerZone { eq_enabled: Some(false), ..Default::default() };
     let report = super::rew::apply_rew_to_zone_eq(text, &mut zone).expect("apply");
     assert_eq!(report.lines_found, 4);
     assert_eq!(report.filters_on, 3);
