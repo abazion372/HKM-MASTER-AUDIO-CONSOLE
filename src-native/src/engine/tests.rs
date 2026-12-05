@@ -6189,10 +6189,9 @@ fn fir_convolver_zero_latency_at_sub128_block_sizes() {
     //    match the reference direct convolution sample-for-sample (this proves
     //    partition 0 fires on time AND the FFT partitions contribute at the
     //    correct, non-shifted history positions).
-    for j in 0..taps.len() {
+    for (j, &exp) in taps.iter().enumerate() {
         let t = IMPULSE_AT + j;
         let (got_l, _) = out[t];
-        let exp = taps[j];
         assert!(
             (got_l - exp).abs() < 2e-4,
             "IR sample {j} misaligned or wrong: got {got_l:.6}, expected {exp:.6}"
@@ -6381,8 +6380,8 @@ fn auto_input_alignment_delays_fast_strips_to_slowest_input() {
         }
         let applied_ms =
             f32::from_bits(plane.meters.strips.align_ms[strip_idx].load(std::sync::atomic::Ordering::Relaxed));
-        for i in 0..MAX_STRIPS {
-            inp[i].fill((0.0, 0.0));
+        for p in inp.iter_mut() {
+            p.fill((0.0, 0.0));
         }
         inp[strip_idx][0] = (0.5, 0.5);
         let mut peak_idx = 0usize;
