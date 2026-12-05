@@ -12,7 +12,7 @@ use crate::engine::params::{
     FxSlotState, GateConfig, GraphicEq31Band, GraphicEq31Config, InputChannel, LimiterConfig,
     MixBusConfig, MonitorParams, OutputAmpConfig, OutputCrossoverConfig, OutputCrossoverSlope,
     ProtectionProfile, QualityGateConfig, RailDspConfig, RailFirConfig, RawOutputConfig,
-    SmartAgcConfig,
+    SmartAgcConfig, AlignConfig,
     SpeakerZone, SuperBassConfig, ENGINE_CONFIG_SCHEMA_VERSION,
 };
 use crate::engine::recorder::{AudioRecorder, RecordFormat, RecordSource};
@@ -1426,6 +1426,11 @@ pub struct ShowMemory {
     pub limiter_ceiling_db: f64,
     pub limiter_release_ms: f64,
     pub zero_latency_mode: bool,
+    /// Automatic Input Alignment (ADC): delays faster inputs to the slowest
+    /// bound input's timeline so structurally-unfixable input latencies
+    /// (loopback / virtual cable / mismatched-rate) never skew the mix.
+    #[serde(default = "default_true")]
+    pub auto_input_align: bool,
     pub geq31_enabled: bool,
     pub geq31_gains: Vec<f64>,
     pub zones: Vec<ZoneModel>,
@@ -1464,6 +1469,10 @@ pub struct ConsoleState {
     /// Zero-Latency Live Mode (default: `true` = exact 0.00 ms DSP algorithmic latency out-of-box!)
     #[serde(default = "default_true")]
     pub zero_latency_mode: bool,
+    /// Automatic Input Alignment / ADC (default: `true` out-of-box — prepared
+    /// for inputs whose structural latency cannot be reduced any further).
+    #[serde(default = "default_true")]
+    pub auto_input_align: bool,
     pub geq31_enabled: bool,
     pub geq31_gains: Vec<f64>,
     pub zones: Vec<ZoneModel>,
@@ -1613,6 +1622,7 @@ impl Default for ConsoleState {
             limiter_ceiling_db: -0.3,
             limiter_release_ms: 80.0,
             zero_latency_mode: true,
+            auto_input_align: true,
             geq31_enabled: false,
             geq31_gains: vec![0.0; 31],
             zones: Vec::new(), // Populated strictly from real detected hardware speakers!
@@ -2046,6 +2056,7 @@ impl ConsoleState {
             limiter_ceiling_db: self.limiter_ceiling_db,
             limiter_release_ms: self.limiter_release_ms,
             zero_latency_mode: self.zero_latency_mode,
+            auto_input_align: self.auto_input_align,
             geq31_enabled: self.geq31_enabled,
             geq31_gains: self.geq31_gains.clone(),
             zones: self.zones.clone(),
@@ -2134,6 +2145,7 @@ impl ConsoleState {
             self.limiter_ceiling_db = mem.limiter_ceiling_db;
             self.limiter_release_ms = mem.limiter_release_ms;
             self.zero_latency_mode = mem.zero_latency_mode;
+            self.auto_input_align = mem.auto_input_align;
             self.geq31_enabled = mem.geq31_enabled;
             if mem.geq31_gains.len() >= 31 {
                 self.geq31_gains = mem.geq31_gains[..31].to_vec();
@@ -2722,6 +2734,9 @@ impl ConsoleState {
                     ceiling_db: self.limiter_ceiling_db,
                     release_ms: self.limiter_release_ms,
                     zero_latency: self.zero_latency_mode,
+                },
+                align: AlignConfig {
+                    auto_input_align: self.auto_input_align,
                 },
                 gate: GateConfig {
                     enabled: self.gate_enabled,

@@ -28,8 +28,11 @@ latency" figure that applies to every computer or installation.
 
 Common output path: **+5 ms** per-zone rail limiter lookahead (always on —
 punch-preserving; irrelevant on a PA feed), plus any intentional zone
-alignment delay (0-2000 ms). The stream/cue buses stay 0.00 ms in
-zero-latency mode.
+alignment delay (0-2000 ms). Per-zone linear-phase FIR convolution adds
+**exactly 0.00 ms** on every machine since v2.6.0 (Gardner hybrid — the wet
+path emits its first sample with the input sample that produced it, at any
+host period size; before v2.6.0 it carried a machine-dependent 0-2.67 ms
+staging delay). The stream/cue buses stay 0.00 ms in zero-latency mode.
 
 Key engineering truths:
 
@@ -37,12 +40,16 @@ Key engineering truths:
   more latency than ASIO-direct or IAudioClient3 mic inputs. The engine
   minimizes the slow paths (process-loopback now requests the device-minimum
   buffer first) and the rest is physics.
-- **Alignment is the fix for the remainder.** Every channel strip has an
-  `inputDelayMs` delay line (0-250 ms, dual-tap crossfaded, pre-preamp).
-  Read each channel's live "IN LATENCY" readout (ring occupancy + device
-  estimate, published per render pull) and delay the fast sources to match
-  the slowest input. All inputs then land on one timeline regardless of
-  source type — the practical meaning of "zero latency across all inputs".
+- **Automatic input alignment is the engine's fix for the remainder.** Since
+  v2.6.0 the console defaults to `ALIGN AUTO` (automatic delay compensation,
+  the same doctrine as Pro Tools ADC / Cubase-Logic PDC / digital consoles):
+  the engine EMA-tracks every bound input's live latency (~1.5 s smoothing),
+  anchors on the slowest one, and delays every faster input by (anchor − own)
+  so **all inputs land on one shared timeline with no manual work**. The
+  per-channel `inputDelayMs` knob (0-250 ms, dual-tap crossfaded) remains
+  available and stays additive on top. Toggle `ALIGN AUTO` in the master top
+  bar to return to fully manual alignment; with a single input (or uniform
+  inputs) auto alignment applies exactly 0 ms — nothing changes.
 - **The glitch-guard cushion decays.** After any underrun, a feed's
   prebuffer gate grows +4 ms (max 16 ms). It now also shrinks back
   (-4 ms per 10 s of clean pulls), so one OS stall can no longer
@@ -65,12 +72,17 @@ When the engine is running, the native status reports:
   whether the selected period is stable on this machine.
 - `reportedLatencyMs` — engine estimate: render period duration + 5 ms
   whenever zone rails exist (their limiters always run the punch-preserving
-  lookahead). The estimate omits capture buffering, Windows/device-internal
-  buffering, DAC group delay, and acoustic propagation, so it is not an
-  end-to-end measurement.
+  lookahead) **plus the automatic input alignment anchor while `ALIGN AUTO`
+  is engaged**. The estimate omits Windows/device-internal buffering, DAC
+  group delay, and acoustic propagation, so it is not an end-to-end
+  measurement.
 - Per-channel fast meters include a live **input latency (ms)** column
   (`channelLatencyMs`) — the ring occupancy plus device-side estimate per
   strip. 0.0 means an ASIO-direct hardware input or an unbound strip.
+- Per-channel fast meters also include the **automatic alignment delay
+  (ms)** currently applied by `ALIGN AUTO` (`channelAlignMs`, shown as the
+  `+AUTO x.xms` chip next to the live IN LAT readout) and the shared anchor
+  (`alignAnchorMs`) all bound inputs are aligned to.
 
 For the reported period duration, use:
 
@@ -91,9 +103,12 @@ assuming a requested mode became active.
 
 1. Check the active endpoint, render mode, sample rate, period, and underrun
    count in Hardware Diagnostics.
-2. Read the per-channel **IN LATENCY** chip in the channel editor: inputs that
-   report materially different latencies are misaligned — delay the faster
-   ones with the **IN DELAY** knob until all read the same total.
+2. With `ALIGN AUTO` on (default since v2.6.0), the engine already delays
+   faster inputs to the slowest bound input — check each channel's
+   `+AUTO x.xms` chip next to the IN LATENCY readout to see the applied
+   compensation. For fully manual alignment, toggle `ALIGN AUTO` off, read
+   the per-channel **IN LATENCY** chips, and delay the faster ones with the
+   **IN DELAY** knob until all read the same total.
 3. Confirm input capture is coming from the intended device or Windows process
    loopback source. Mismatched-rate devices pay an extra ~1.4 ms of
    resampler latency (down from ~3.6 ms).

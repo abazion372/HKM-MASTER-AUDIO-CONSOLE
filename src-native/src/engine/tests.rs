@@ -6119,3 +6119,420 @@ fn settled_filter_response_matches_analytic_transfer_function() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// v2.6.0 additions: FIR zero-latency Gardner hybrid + automatic input
+// alignment (ADC / PDC) — the latency-audit remediation suite.
+// ---------------------------------------------------------------------------
+
+/// AUDIT FIX 1: the partitioned FIR convolver must deliver its FIRST output
+/// sample in the same block as the input sample that produced it — at ANY
+/// host block size. Before v2.6.0, sub-128-frame periods (480-frame
+/// IAudioClient3 periods ending in a 96-frame partial chunk, 64-frame ASIO
+/// buffers) staged input into 128-frame partitions first, silently adding a
+/// machine-dependent 0–2.67 ms wet-path delay. The Gardner hybrid (exact
+/// direct time-domain first partition + FFT partitions 1..N) removes it.
+#[test]
+fn fir_convolver_zero_latency_at_sub128_block_sizes() {
+    use super::fir::{FirKernel, PartitionedFirConvolver};
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    // Asymmetric 300-tap IR: partition 0 (128 taps) runs direct-form, the
+    // remaining 172 taps stream through the FFT partitions. Tap values are
+    // irregular so any partition swap / misalignment shows up immediately.
+    let mut taps = vec![0.0_f32; 300];
+    for (i, t) in taps.iter_mut().enumerate() {
+        *t = ((i as f32 * 0.37).sin() * 0.9 + (i as f32 * 0.11).cos() * 0.4) / (1.0 + i as f32 * 0.01);
+    }
+    let kernel = FirKernel::from_taps(9001, &taps, sr as u32, "audit-zl");
+    let mut conv = PartitionedFirConvolver::new();
+    conv.apply(true, Some(&kernel));
+
+    // Let the engage crossfade settle FULLY (15 ms tau — 2048 blocks of 32 =
+    // 1.37 s ≈ 91 tau) so the wet amplitude equals the reference exactly and
+    // no dry-path impulse leakage blends into the comparison.
+    let settle_blocks = 2048usize;
+    let mut blk = vec![(0.0_f32, 0.0_f32); 32];
+    for _ in 0..settle_blocks {
+        conv.process_block(&mut blk, sr as f64);
+    }
+
+    // Single impulse at exact sample 5, delivered in 32-frame blocks — the
+    // sub-128 staging case that used to delay the wet path by up to 2.67 ms.
+    const BLK: usize = 32;
+    const IMPULSE_AT: usize = 5;
+    let mut out = Vec::<(f32, f32)>::new();
+    for b in 0..48 {
+        let mut block = vec![(0.0_f32, 0.0_f32); BLK];
+        if b == 0 {
+            block[IMPULSE_AT] = (1.0, 1.0);
+        }
+        conv.process_block(&mut block, sr as f64);
+        out.extend_from_slice(&block);
+    }
+
+    // 1. ZERO algorithmic latency: the wet response to the impulse at sample 5
+    //    MUST begin at exactly output sample 5 (h[0] fires on the very input
+    //    sample that produced it — old staging delayed it by up to 96 frames).
+    let first_nonzero = out
+        .iter()
+        .position(|&(l, _)| l.abs() > 1e-7)
+        .expect("wet path stayed silent — convolver produced nothing");
+    assert_eq!(
+        first_nonzero, IMPULSE_AT,
+        "FIR wet path must start at the exact input sample (zero-latency Gardner first \
+         partition); got first nonzero at {first_nonzero} for an impulse at {IMPULSE_AT}"
+    );
+
+    // 2. Exact IR reproduction at the aligned position: wet[t - IMPULSE_AT] must
+    //    match the reference direct convolution sample-for-sample (this proves
+    //    partition 0 fires on time AND the FFT partitions contribute at the
+    //    correct, non-shifted history positions).
+    for j in 0..taps.len() {
+        let t = IMPULSE_AT + j;
+        let (got_l, _) = out[t];
+        let exp = taps[j];
+        assert!(
+            (got_l - exp).abs() < 2e-4,
+            "IR sample {j} misaligned or wrong: got {got_l:.6}, expected {exp:.6}"
+        );
+    }
+    // ... and nothing after the IR tail (no double-emitted or wrapped partitions).
+    let tail_max = out[IMPULSE_AT + taps.len()..]
+        .iter()
+        .map(|&(l, _)| l.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        tail_max < 1e-6,
+        "energy after the IR tail ({tail_max:.2e}) — partition OLA wrote into the future"
+    );
+}
+
+/// AUDIT FIX 1 (magnitude guard): the zero-latency hybrid must still be a
+/// brickwall linear-phase filter at sub-128 block sizes (regression lock for
+/// the pillar-4 behavior under the new execution split).
+#[test]
+fn fir_gardner_hybrid_keeps_brickwall_magnitude_at_64_frame_blocks() {
+    use super::fir::{design_linear_phase_crossover, FirKernel, PartitionedFirConvolver};
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let taps = design_linear_phase_crossover(sr as u32, 1025, Some(1000.0), None);
+    let kernel = FirKernel::from_taps(9002, &taps, sr as u32, "audit-mag");
+    let mut conv = PartitionedFirConvolver::new();
+    conv.apply(true, Some(&kernel));
+
+    let run_tone = |conv: &mut PartitionedFirConvolver, freq: f64| -> f64 {
+        conv.reset();
+        let mut blk = vec![(0.0_f32, 0.0_f32); 64];
+        let mut out_sq = 0.0_f64;
+        let mut in_sq = 0.0_f64;
+        for b in 0..160 {
+            for (i, sample) in blk.iter_mut().enumerate() {
+                let idx = b * 64 + i;
+                let s = 0.4 * (2.0 * PI * freq * idx as f64 / sr as f64).sin() as f32;
+                *sample = (s, s);
+            }
+            conv.process_block(&mut blk, sr as f64);
+            if b >= 100 {
+                for &(l, _) in &blk {
+                    in_sq += 0.4 * 0.4 * 0.5;
+                    out_sq += (l as f64) * (l as f64);
+                }
+            }
+        }
+        10.0 * (out_sq / in_sq.max(1e-30)).max(1e-30).log10()
+    };
+    let pass_db = run_tone(&mut conv, 4000.0);
+    let stop_db = run_tone(&mut conv, 200.0);
+    assert!(pass_db.abs() < 0.35, "FIR passband error: {pass_db:+.3} dB");
+    assert!(stop_db < -50.0, "FIR stopband weak: {stop_db:+.2} dB");
+}
+
+/// AUDIT FIX 2: Automatic input alignment (ADC / PDC). An input whose
+/// structural latency cannot be reduced any further (process loopback,
+/// virtual cable, mismatched rate — simulated here as a published 24 ms
+/// input latency) must be automatically matched by every faster input: the
+/// engine EMA-tracks each bound strip's live latency, anchors on the slowest
+/// one, and inserts (anchor − own) ms of dual-tap crossfaded delay.
+#[test]
+fn auto_input_alignment_delays_fast_strips_to_slowest_input() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+
+    let cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![
+            InputChannel {
+                id: "ch-fast".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                hpf_hz: 20.0,
+                hardware_input_id: Some("asio-mic".into()),
+                ..Default::default()
+            },
+            InputChannel {
+                id: "ch-slow".into(),
+                gain_db: 24.0,
+                fader_db: 0.0,
+                hpf_hz: 20.0,
+                hardware_input_id: Some("desktop-loopback".into()),
+                ..Default::default()
+            },
+        ],
+        dsp: DspConfig {
+            // Keep the adaptive standby gate OUT of the measurement: 8 s of
+            // simulated silence would otherwise standby-mute the strips.
+            clean_standby: CleanStandbyConfig {
+                dc_blocker_enabled: true,
+                adaptive_standby_gate: false,
+                standby_gate_enabled: Some(false),
+                ..Default::default()
+            },
+            // DspConfig::default() -> align.auto_input_align == true (out-of-box ON)
+            ..Default::default()
+        },
+        zones: vec![SpeakerZone {
+            id: "zone-main".into(),
+            role: "main-lr".into(),
+            delay_ms: 0.0,
+            amp: Some(OutputAmpConfig {
+                standby: false,
+                limiter_enabled: true,
+                limiter_ceiling_db: -1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        monitor: MonitorParams {
+            audible: true,
+            level_db: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(
+        cfg.dsp.align.auto_input_align,
+        "AlignConfig::default() MUST default to auto_input_align = true!"
+    );
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dac-main".into()),
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+
+    // Simulate the live published input latencies (as the render pump does):
+    // fast strip 0 = 0.0 ms (ASIO-direct), slow strip 1 = 24.0 ms (loopback).
+    plane.meters.strips.latency_ms[0].store(f32::to_bits(0.0), std::sync::atomic::Ordering::Relaxed);
+    plane.meters.strips.latency_ms[1].store(f32::to_bits(24.0), std::sync::atomic::Ordering::Relaxed);
+
+    // Run ~8 s of 128-frame periods: the 1.5 s EMA converges (99%+) to the
+    // published values and the 0.25 ms deadband stops updating afterwards.
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    filled[1] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    inp[0] = silence.clone();
+    inp[1] = silence.clone();
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: Vec::new(),
+        stream: Vec::new(),
+        ..Default::default()
+    };
+    for _ in 0..(8 * 48_000 / blk) {
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+    }
+
+    let align0 = f32::from_bits(plane.meters.strips.align_ms[0].load(std::sync::atomic::Ordering::Relaxed));
+    let align1 = f32::from_bits(plane.meters.strips.align_ms[1].load(std::sync::atomic::Ordering::Relaxed));
+    let anchor = f32::from_bits(plane.meters.align_anchor_ms.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        (align0 - 24.0).abs() < 0.5,
+        "fast strip must be auto-delayed to the 24 ms slow-input anchor, got {align0:.2} ms"
+    );
+    assert!(
+        align1 < 0.5,
+        "slow strip is the anchor — its auto delay must be ~0 ms, got {align1:.2} ms"
+    );
+    assert!(
+        (anchor - 24.0).abs() < 0.5,
+        "anchor must track the slowest bound input, got {anchor:.2} ms"
+    );
+
+    // Audio-level proof: an impulse on the FAST strip must now leave the bus
+    // exactly at its applied auto-align delay late (aligned with the slow
+    // input's timeline), while the same impulse on the SLOW strip (whose
+    // published latency is already the anchor) must NOT receive any extra
+    // delay. No zones are configured, so the chain contributes 0 algorithmic
+    // samples (master limiter runs the default zero-latency curve).
+    for (strip_idx, _published_ms) in [(0usize, 0.0_f32), (1, 24.0)] {
+        // Let the per-strip delay line glide settle at its current target.
+        for _ in 0..64 {
+            graph.process_period(blk, &inp, &silence, &filled, &mut out);
+        }
+        let applied_ms =
+            f32::from_bits(plane.meters.strips.align_ms[strip_idx].load(std::sync::atomic::Ordering::Relaxed));
+        for i in 0..MAX_STRIPS {
+            inp[i].fill((0.0, 0.0));
+        }
+        inp[strip_idx][0] = (0.5, 0.5);
+        let mut peak_idx = 0usize;
+        let mut peak_val = 0.0_f32;
+        for b in 0..16u32 {
+            out.primary.fill(0.0);
+            graph.process_period(blk, &inp, &silence, &filled, &mut out);
+            for i in 0..blk {
+                let v = out.primary[i * 2].abs();
+                if v > peak_val {
+                    peak_val = v;
+                    peak_idx = (b as usize) * blk + i;
+                }
+            }
+            inp[strip_idx].fill((0.0, 0.0));
+        }
+        // Zone rails run the always-on 5 ms punch-preserving limiter lookahead,
+        // so the expected peak = 5 ms lookahead + the applied auto-align delay.
+        let expected = ((5.0 + applied_ms) * 48.0).round() as usize;
+        assert!(
+            peak_val > 0.1,
+            "strip {strip_idx}: impulse never reached the output"
+        );
+        assert!(
+            (peak_idx as i64 - expected as i64).abs() <= 3,
+            "strip {strip_idx}: applied auto delay {applied_ms:.2} ms expects impulse at sample \
+             {expected}, got {peak_idx} — inputs are not landing on one timeline"
+        );
+    }
+}
+
+/// AUDIT FIX 2 (off-switch): with `dsp.align.autoInputAlign` disabled the
+/// engine must apply exactly 0 ms of auto compensation and clear any
+/// previously-applied alignment — manual `inputDelayMs` stays additive.
+#[test]
+fn auto_input_alignment_off_applies_zero_and_clears() {
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    let mut cfg = EngineConfig {
+        source_mode: "live-mic".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            gain_db: 24.0,
+            fader_db: 0.0,
+            hpf_hz: 20.0,
+            hardware_input_id: Some("mic-1".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cfg.dsp.align.auto_input_align = false;
+
+    let plane = Arc::new(ControlPlane::new());
+    plane.store_config(cfg.clone());
+    let mut graph = EngineGraph::new(plane.clone());
+    let ctx = RoutingCtx {
+        primary_endpoint: Some("dac-main".into()),
+        primary_channels: 2,
+        endpoint_labels: HashMap::new(),
+    };
+    graph.apply_config(&cfg, &ctx);
+    // Even with a published latency present, the disabled setting must keep
+    // every auto delay at exactly 0 ms.
+    plane.meters.strips.latency_ms[0].store(f32::to_bits(12.0), std::sync::atomic::Ordering::Relaxed);
+    let blk = 128usize;
+    let silence = vec![(0.0_f32, 0.0_f32); blk];
+    let mut filled = [false; MAX_STRIPS];
+    filled[0] = true;
+    let mut inp = vec![Vec::new(); MAX_STRIPS];
+    inp[0] = silence.clone();
+    let mut out = GraphOutputs {
+        primary: vec![0.0; blk * 2],
+        primary_channels: 2,
+        aux: Vec::new(),
+        stream: Vec::new(),
+        ..Default::default()
+    };
+    for _ in 0..64 {
+        graph.process_period(blk, &inp, &silence, &filled, &mut out);
+    }
+    let align0 = f32::from_bits(plane.meters.strips.align_ms[0].load(std::sync::atomic::Ordering::Relaxed));
+    let anchor = f32::from_bits(plane.meters.align_anchor_ms.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(align0, 0.0, "disabled auto-align must report 0 ms, got {align0}");
+    assert_eq!(anchor, 0.0, "disabled auto-align must report a 0 ms anchor, got {anchor}");
+}
+
+/// AUDIT FIX 2 (schema compat): old serialized configs (pre-v2.6.0) carry no
+/// `dsp.align` section at all — serde must default them to ADC ON, never fail.
+#[test]
+fn align_config_backfills_default_on_for_old_configs() {
+    let legacy_json = r#"{
+        "bypassed": false,
+        "inputTrimDb": 0.0,
+        "limiter": { "enabled": true, "ceilingDb": -0.3, "releaseMs": 50.0, "zeroLatency": true }
+    }"#;
+    let dsp: DspConfig = serde_json::from_str(legacy_json)
+        .expect("legacy DspConfig payload (no align section) must deserialize");
+    assert!(
+        dsp.align.auto_input_align,
+        "missing dsp.align section must backfill auto_input_align = true"
+    );
+    let fresh: DspConfig = serde_json::from_str("{}").expect("empty DspConfig must deserialize");
+    assert!(fresh.align.auto_input_align);
+}
+
+/// SHORT-KERNEL EDGE (v2.6.0 Gardner hybrid): kernels with <= 256 taps run
+/// their entire response through the exact direct head with ZERO FFT
+/// products — and must neither panic (the pre-fix `take(parts - 2)` usize
+/// underflow!) nor misalign the IR. Locks the 32-tap and 128-tap cases.
+#[test]
+fn fir_short_kernels_run_pure_direct_head_without_panic() {
+    use super::fir::{FirKernel, PartitionedFirConvolver};
+    let sr = 48_000.0_f32;
+    set_nominal_fs(sr);
+    for tap_len in [1usize, 32, 128, 256] {
+        let mut taps = vec![0.0_f32; tap_len];
+        for (i, t) in taps.iter_mut().enumerate() {
+            *t = 0.5 / (1.0 + i as f32 * 0.25); // strictly decreasing, all positive
+        }
+        let kernel = FirKernel::from_taps(9100 + tap_len as u64, &taps, sr as u32, "short");
+        let mut conv = PartitionedFirConvolver::new();
+        conv.apply(true, Some(&kernel));
+        // Settle the engage crossfade fully.
+        let mut blk = vec![(0.0_f32, 0.0_f32); 32];
+        for _ in 0..2048 {
+            conv.process_block(&mut blk, sr as f64);
+        }
+        // Impulse at sample 5 in 32-frame blocks: full IR must reproduce at
+        // the exact aligned position with zero algorithmic latency.
+        let mut out = Vec::<(f32, f32)>::new();
+        for b in 0..24 {
+            let mut block = vec![(0.0_f32, 0.0_f32); 32];
+            if b == 0 {
+                block[5] = (1.0, 1.0);
+            }
+            conv.process_block(&mut block, sr as f64);
+            out.extend_from_slice(&block);
+        }
+        for j in 0..tap_len {
+            let (got_l, _) = out[5 + j];
+            assert!(
+                (got_l - taps[j]).abs() < 2e-4,
+                "{tap_len}-tap kernel IR sample {j}: got {got_l:.6}, expected {:.6}",
+                taps[j]
+            );
+        }
+        let tail_max = out[5 + tap_len..]
+            .iter()
+            .map(|&(l, _)| l.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(tail_max < 1e-6, "{tap_len}-tap kernel leaked energy after the IR tail");
+    }
+}

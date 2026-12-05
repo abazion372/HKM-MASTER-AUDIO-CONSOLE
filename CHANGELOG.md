@@ -5,6 +5,35 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-06 — Latency Audit Release: Zero-Latency FIR Convolution + Automatic Input Alignment (ADC)
+
+### Latency Audit (every input & output path, engine-side)
+Every latency-contributing stage was audited from source and classified as intentional (documented, kept) or non-intentional (fixed):
+
+| Path | Latency | Verdict |
+|---|---|---|
+| ASIO-direct hardware inputs | driver-only 0–3 ms (not read back) | Physics — kept |
+| WASAPI input rings (exclusive 3/4 ms, shared-ll 6/8 ms, legacy 12/14 ms) | glitch-guard with decay | Intentional — kept |
+| Process loopback / desktop / virtual cable | Windows engine + app buffer (structural) | Physics — **cannot be reduced** → now auto-aligned (below) |
+| 44.1k↔48k resampler path | ~1.4 ms (32-frame staging + sinc group delay) | Intentional, minimized — kept |
+| Rail limiter 5 ms lookahead (PA rails, always-on) | uniform across all rails | Intentional — kept |
+| Zone delay / per-channel `inputDelayMs` knobs | user-set | Intentional — kept |
+| **Per-rail partitioned FIR convolver** | **0–2.67 ms, machine-dependent and jittery** | **NON-INTENTIONAL — FIXED (now exactly 0.00 ms everywhere)** |
+
+### Fix 1 — FIR Convolution Is Now Exactly Zero-Latency on Every Machine (Gardner Hybrid)
+- **The finding:** the partitioned FFT convolver staged input into 128-frame partitions before emitting, so its wet path carried **0 frames of extra delay when the render period was a multiple of 128 frames, but up to ~2.67 ms on any other period size** (480-frame IAudioClient3 periods end in a 96-frame partial chunk; 64-frame ASIO buffers stage two chunks). The result was an unreported, machine-dependent inter-zone skew (a FIR-voiced zone physically lagged a non-FIR zone by up to 2.67 ms, smearing PA crossover summation) plus a wet/dry skew during the engage/bypass crossfades. The in-code doc comment even claimed a fixed "128 frames = 2.67 ms" that was true on no consistent basis.
+- **The fix:** Gardner hybrid overlap-add — the first TWO partitions (taps `0..256`) now execute in exact direct time-domain form at true output time, and FFT partitions `2..N` are staged one full partition EARLY into an absolute-position overlap-add ring (their products need only past history). Together this delivers **0 frames (0.00 ms) algorithmic latency at ANY host block size ≤ 128 frames — 32/48/64/96/128-frame periods alike, deterministically on every machine** — with identical filtering (magnitude response locked by tests at sub-128 block sizes). CPU cost of the direct head: ~256 MACs/stereo frame — measured in the noise of the existing convolver budget.
+
+### Fix 2 — Automatic Input Alignment (ADC / PDC): the best-practice setting for structurally unfixable input latencies
+- **The scenario:** some inputs (process loopback, desktop audio, virtual cables, mismatched-rate devices) structurally carry 15–35 ms more latency than ASIO-direct or IAudioClient3 microphones, and **no engine setting can reduce that** — it is Windows/driver physics. The industry-standard remedy (Pro Tools ADC, Cubase/Logic PDC, JUCE `setLatencySamples` hosts, digital consoles) is automatic delay compensation: measure every path's latency, then delay every faster path to the slowest one's timeline.
+- **The setting (`dsp.align.autoInputAlign`, console top bar `ALIGN AUTO`/`ALIGN MAN`, default ON):** the engine EMA-tracks each bound strip's live published input latency (~1.5 s smoothing — rides out ring-occupancy jitter and glitch-guard cushion steps), anchors on the slowest bound input, and automatically inserts `(anchor − own)` ms of delay on every faster strip — additive with the manual `IN DELAY` knob, clamped to the 250 ms delay-line ceiling, applied through the existing dual-tap crossfaded delay lines (25 ms glide, click-free) with a 0.25 ms hysteresis deadband. **Single input or uniform-latency inputs (e.g. all-ASIO): exactly 0 ms — zero behavior change out of the box.**
+- **Telemetry:** per-channel `+AUTO x.x ms` chips next to the live `IN LAT` readout (channel editor), a shared anchor readout, and `reportedLatencyMs` now includes the aligned input anchor while engaged — the engine-side estimate finally reflects the true input-to-output alignment timeline.
+
+### Engine & Config
+- `DspConfig.align` (`autoInputAlign`, camelCase, serde-defaulted) — old saved configs (no `align` section) backfill to ADC ON; deserialization never fails (test-locked).
+- `EngineStatus` gains `channelAlignMs[]` and `alignAnchorMs`; `FastMeters` gains `channel_align_ms[]` / `align_anchor_ms`.
+- Five new engine tests: FIR exact zero-latency + full-IR reproduction at 32-frame blocks, brickwall magnitude lock at 64-frame blocks, auto-align convergence + impulse co-alignment (fast strip delayed to the slow input's timeline, slow strip untouched), off-switch exact-zero behavior, and legacy-config backfill.
+
 ## [2.5.0] - 2026-12-05 — Benchmark-Gap Release: Filter Parity With Hand-Tuned References, In-Repo Benchmark Suite, REW Import
 
 ### Performance (all measured — see docs/PERFORMANCE.md)

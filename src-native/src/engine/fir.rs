@@ -2,8 +2,18 @@
 //!
 //! Brings Audiotec Fischer / Lake / CamillaDSP-class per-output linear-phase FIR
 //! filtering to every HKM Output Rail:
-//! - Uniform partitioned overlap-add (`FIR_PART = 128` frames = **2.67 ms** latency
-//!   @ 48 kHz, up to **4,096 taps** = 32 partitions).
+//! - Zero-latency Gardner hybrid partitioned overlap-add: the first TWO
+//!   partitions (taps `0..256`) run in EXACT direct time-domain form and FFT
+//!   partitions `2..N` run in the frequency domain against an absolute-position
+//!   overlap-add ring whose products are staged one full partition EARLY —
+//!   together delivering **0 frames (0.00 ms) algorithmic latency at ANY host
+//!   block size ≤ 128 frames** (32/48/64/96/128-frame ASIO or WASAPI periods
+//!   alike, up to **8,192 taps** = 64 FFT partitions). Before v2.6.0 the uniform
+//!   FFT scheme staged input into 128-frame partitions first, adding a
+//!   machine-dependent 0–2.67 ms wet-path delay whenever the render period was
+//!   not a multiple of 128 frames (e.g. 480-frame IAudioClient3 periods ending
+//!   in a 96-frame partial chunk, or 64-frame ASIO buffers) — a non-intentional,
+//!   unreported inter-zone skew that this hybrid removes entirely.
 //! - **100% Lock-Free & Zero-Allocation on the Audio Thread**: FIR kernels are
 //!   compiled OFF the render thread into `Arc<FirKernel>` and swapped atomically;
 //!   all FFT staging/accumulator/history buffers are pre-allocated inside the rail.
@@ -20,6 +30,11 @@ pub const FIR_PART: usize = 128;
 pub const FIR_FFT_LEN: usize = FIR_PART * 2; // 256-point radix-2 FFT
 pub const FIR_MAX_TAPS: usize = 8192;
 pub const FIR_MAX_PARTS: usize = FIR_MAX_TAPS / FIR_PART; // 64 partitions
+/// Direct-form head of the Gardner hybrid: the first TWO partitions (taps
+/// `0..256`) execute in exact direct time-domain form at true output time,
+/// which both (a) makes the wet path zero-latency at any host block size and
+/// (b) buys the FFT path its one-partition-early staging slack.
+pub const FIR_DIRECT: usize = FIR_PART * 2;
 
 /// Immutable pre-compiled partitioned FIR kernel (built OFF the render thread!).
 pub struct FirKernel {
@@ -29,7 +44,14 @@ pub struct FirKernel {
     pub label: String,
     pub partitions: usize,
     /// `h_fft[p]` has length `FIR_FFT_LEN` (256 complex bins).
+    /// `h_fft[0]` and `h_fft[1]` are computed for completeness but the convolver
+    /// executes those two partitions in exact direct time-domain form (the
+    /// zero-latency head of the Gardner hybrid); only partitions `2..partitions`
+    /// are multiplied in the frequency-domain loop.
     pub h_fft: Vec<Vec<Complex<f32>>>,
+    /// First `FIR_DIRECT` (256) taps (zero-padded), executed in direct time-domain
+    /// form by the convolver's zero-latency head.
+    pub h0: Vec<f32>,
     /// Raw taps retained for UI magnitude/impulse inspection.
     pub taps: Vec<f32>,
 }
@@ -68,6 +90,13 @@ impl FirKernel {
             h_fft.push(buf);
         }
 
+        // Direct-head taps for the exact time-domain stage (always
+        // exactly FIR_DIRECT samples — fixed-size, branch-free on the audio thread).
+        let mut h0 = vec![0.0_f32; FIR_DIRECT];
+        for (i, &t) in taps.iter().take(FIR_DIRECT).enumerate() {
+            h0[i] = t;
+        }
+
         Arc::new(FirKernel {
             id,
             tap_count: len,
@@ -75,6 +104,7 @@ impl FirKernel {
             label: label.into(),
             partitions,
             h_fft,
+            h0,
             taps,
         })
     }
@@ -89,11 +119,27 @@ pub struct PartitionedFirConvolver {
     hist_l: Vec<Vec<Complex<f32>>>,
     hist_r: Vec<Vec<Complex<f32>>>,
     hist_head: usize,
-    // Pre-allocated staging & overlap-add buffers
+    // Pre-allocated staging & overlap-add buffers. The OLA ring is addressed
+    // by ABSOLUTE output position (`out_abs % ring_len`), not by a relative
+    // produce/consume head pair: FFT partition products are staged one full
+    // partition EARLY (they need only history, never the current partition),
+    // so a relative avail-counter would go negative even though the pipeline
+    // never starves.
     in_stage: Vec<(f32, f32)>,
     out_ring: Vec<(f32, f32)>,
-    out_read: usize,
-    out_avail: usize,
+    /// Absolute count of wet samples emitted (ring read pos = `out_abs % len`).
+    out_abs: usize,
+    /// Completed FFT convolve steps; products for output block `conv_count + 2`
+    /// are staged at absolute position `(conv_count + 2) * FIR_PART`.
+    conv_count: usize,
+    // Zero-latency direct head (Gardner hybrid): the last FIR_DIRECT input
+    // samples indexed by OUTPUT time, so taps 0..255 contribute to the very
+    // first output sample instead of waiting for a staging fill.
+    dir_hist_l: [f32; FIR_DIRECT],
+    dir_hist_r: [f32; FIR_DIRECT],
+    dir_pos: usize,
+    // Cached direct-head taps of the active kernel (exactly FIR_DIRECT long).
+    dir_taps: [f32; FIR_DIRECT],
     // Pre-allocated FFT work buffers (zero alloc per block!)
     fft: Arc<dyn Fft<f32>>,
     ifft: Arc<dyn Fft<f32>>,
@@ -122,8 +168,12 @@ impl PartitionedFirConvolver {
             hist_head: 0,
             in_stage: Vec::with_capacity(FIR_PART * 2),
             out_ring: vec![(0.0, 0.0); FIR_FFT_LEN * 2],
-            out_read: 0,
-            out_avail: 0,
+            out_abs: 0,
+            conv_count: 0,
+            dir_hist_l: [0.0; FIR_DIRECT],
+            dir_hist_r: [0.0; FIR_DIRECT],
+            dir_pos: 0,
+            dir_taps: [0.0; FIR_DIRECT],
             fft,
             ifft,
             fft_buf_l: vec![zero; FIR_FFT_LEN],
@@ -153,8 +203,11 @@ impl PartitionedFirConvolver {
         self.hist_head = 0;
         self.in_stage.clear();
         self.out_ring.fill((0.0, 0.0));
-        self.out_read = 0;
-        self.out_avail = 0;
+        self.out_abs = 0;
+        self.conv_count = 0;
+        self.dir_hist_l = [0.0; FIR_DIRECT];
+        self.dir_hist_r = [0.0; FIR_DIRECT];
+        self.dir_pos = 0;
     }
 
     /// Lock-free kernel + enable update on the audio thread (ZERO FFT planning or heap alloc!).
@@ -164,6 +217,13 @@ impl PartitionedFirConvolver {
             self.kernel = kernel.cloned();
             self.kernel_id = new_id;
             self.reset();
+            if let Some(k) = self.kernel.as_ref() {
+                // Cache the exact-length direct-head tap vector (fixed-size copy,
+                // no allocation - `h0` is always exactly FIR_DIRECT samples).
+                self.dir_taps.copy_from_slice(&k.h0);
+            } else {
+                self.dir_taps = [0.0; FIR_DIRECT];
+            }
         }
         self.enabled = enabled && self.kernel.is_some();
         self.engage
@@ -190,9 +250,19 @@ impl PartitionedFirConvolver {
 
         self.acc_l.fill(zero);
         self.acc_r.fill(zero);
+        // Gardner hybrid: partitions 0 and 1 (taps 0..FIR_DIRECT) execute in
+        // exact direct time-domain form at output-pop time (see `process_block`),
+        // so the frequency-domain product loop covers partitions 2..parts only.
+        // Those products need only PAST input partitions (p >= 2 multiplies
+        // history at least one partition old), which is what lets them be staged
+        // here - one full partition BEFORE the output block they feed begins
+        // popping - and is exactly what removes the 128-frame staging latency
+        // at any host block size <= 128 frames.
         let parts = kernel.partitions.min(FIR_MAX_PARTS);
-        for (p, hh) in kernel.h_fft.iter().enumerate().take(parts) {
-            let slot = (h_idx + FIR_MAX_PARTS - p) % FIR_MAX_PARTS;
+        // `saturating_sub`: kernels with <= 2 partitions (<= 256 taps) run their
+        // entire response through the exact direct head — no FFT products at all.
+        for (p, hh) in kernel.h_fft.iter().enumerate().skip(2).take(parts.saturating_sub(2)) {
+            let slot = (h_idx + FIR_MAX_PARTS + 2 - p) % FIR_MAX_PARTS;
             let xl = &self.hist_l[slot];
             let xr = &self.hist_r[slot];
             for b in 0..FIR_FFT_LEN {
@@ -202,23 +272,47 @@ impl PartitionedFirConvolver {
         }
         self.hist_head = (self.hist_head + 1) % FIR_MAX_PARTS;
 
-        self.fft_buf_l.copy_from_slice(&self.acc_l);
-        self.fft_buf_r.copy_from_slice(&self.acc_r);
-        self.ifft
-            .process_with_scratch(&mut self.fft_buf_l, &mut self.scratch);
-        self.ifft
-            .process_with_scratch(&mut self.fft_buf_r, &mut self.scratch);
+        if parts > 2 {
+            self.fft_buf_l.copy_from_slice(&self.acc_l);
+            self.fft_buf_r.copy_from_slice(&self.acc_r);
+            self.ifft
+                .process_with_scratch(&mut self.fft_buf_l, &mut self.scratch);
+            self.ifft
+                .process_with_scratch(&mut self.fft_buf_r, &mut self.scratch);
 
-        let scale = 1.0 / FIR_FFT_LEN as f32;
-        let ring_len = self.out_ring.len();
-        let write_base = (self.out_read + self.out_avail) % ring_len;
-        // Overlap-add full FIR_FFT_LEN (256) samples; advance available count by FIR_PART (128)
-        for i in 0..FIR_FFT_LEN {
-            let pos = (write_base + i) % ring_len;
-            self.out_ring[pos].0 += self.fft_buf_l[i].re * scale;
-            self.out_ring[pos].1 += self.fft_buf_r[i].re * scale;
+            let scale = 1.0 / FIR_FFT_LEN as f32;
+            let ring_len = self.out_ring.len();
+            // Absolute-position OLA: this convolve (slot `conv_count`) stages
+            // the partitions >= 2 products for output block `conv_count + 2`,
+            // whose samples begin popping one full partition later - at ANY
+            // host block size <= 128 frames the data is guaranteed staged
+            // before its positions are read.
+            let block_start = (self.conv_count + 2) * FIR_PART;
+            for i in 0..FIR_FFT_LEN {
+                let pos = (block_start + i) % ring_len;
+                self.out_ring[pos].0 += self.fft_buf_l[i].re * scale;
+                self.out_ring[pos].1 += self.fft_buf_r[i].re * scale;
+            }
         }
-        self.out_avail = (self.out_avail + FIR_PART).min(ring_len);
+        self.conv_count += 1;
+    }
+
+    /// Exact direct time-domain contribution of the zero-latency head
+    /// (taps `0..FIR_DIRECT`, i.e. the first TWO partitions) for the output
+    /// sample about to be emitted. `dir_pos` points one past the newest input
+    /// sample (indexed by output time), so `x[t - i]` is simply
+    /// `(dir_pos - 1 - i) % FIR_DIRECT` — 256 MACs, branch-free.
+    #[inline(always)]
+    fn direct_partition_term(&self) -> (f32, f32) {
+        let mut l = 0.0_f32;
+        let mut r = 0.0_f32;
+        for i in 0..FIR_DIRECT {
+            let x = (self.dir_pos + FIR_DIRECT - 1 - i) % FIR_DIRECT;
+            let h = self.dir_taps[i];
+            l += self.dir_hist_l[x] * h;
+            r += self.dir_hist_r[x] * h;
+        }
+        (l, r)
     }
 
     pub fn process_block(&mut self, block: &mut [(f32, f32)], fs: f64) {
@@ -242,16 +336,30 @@ impl PartitionedFirConvolver {
             while self.in_stage.len() >= FIR_PART {
                 self.convolve_one_partition(&kernel);
             }
-            for _ in 0..take {
-                if self.out_avail > 0 {
-                    let s = self.out_ring[self.out_read];
-                    self.out_ring[self.out_read] = (0.0, 0.0);
-                    self.out_read = (self.out_read + 1) % ring_len;
-                    self.out_avail -= 1;
-                    self.wet_buf.push(s);
+            // The pops below emit output times that correspond 1:1 (and in
+            // order) to the input samples consumed by this iteration, so the
+            // direct head's history is advanced inside the pop loop: at output
+            // time t the newest history entry is exactly x[t].
+            let src = &block[cursor - take..cursor];
+            for &(sl, sr) in src.iter() {
+                self.dir_hist_l[self.dir_pos] = sl;
+                self.dir_hist_r[self.dir_pos] = sr;
+                self.dir_pos = (self.dir_pos + 1) % FIR_DIRECT;
+                // Partitions 0 and 1 always fire exactly on time ...
+                let (dl, dr) = self.direct_partition_term();
+                // ... and the frequency-domain partitions (>= FIR_DIRECT taps,
+                // strictly older history) were staged into the absolute-position
+                // OLA ring one full partition early, so they read out in step.
+                let s = if self.out_abs >= FIR_DIRECT {
+                    let pos = self.out_abs % ring_len;
+                    let v = self.out_ring[pos];
+                    self.out_ring[pos] = (0.0, 0.0);
+                    v
                 } else {
-                    self.wet_buf.push((0.0, 0.0));
-                }
+                    (0.0, 0.0)
+                };
+                self.out_abs += 1;
+                self.wet_buf.push((s.0 + dl, s.1 + dr));
             }
         }
 

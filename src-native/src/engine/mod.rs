@@ -64,6 +64,12 @@ pub struct FastMeters {
     /// Live input pipeline latency per channel (ms). 0 = ASIO-direct or unbound;
     /// feeds publish ring occupancy + device-side estimate each render pull.
     pub channel_latency_ms: Vec<f32>,
+    /// Automatic input alignment (ADC) compensation delay per channel (ms)
+    /// currently applied by `dsp.align.autoInputAlign` (0.0 when off).
+    pub channel_align_ms: Vec<f32>,
+    /// The EMA-smoothed maximum live input latency every bound input is aligned
+    /// to while auto input alignment is on (0.0 when off or already aligned).
+    pub align_anchor_ms: f32,
     pub master_gr_db: f32,
     pub limiter_gr_db: f32,
     pub stream_rms_db: f32,
@@ -883,6 +889,20 @@ impl NativeEngine {
         } else {
             5.0
         };
+        // With automatic input alignment engaged, the aligned input stage adds
+        // the anchor (slowest bound input's EMA-smoothed live latency) to the
+        // engine-side path — included so the reported figure reflects the
+        // engine's true input-to-output alignment timeline.
+        let align_anchor = if cfg_snap.dsp.align.auto_input_align {
+            f32::from_bits(
+                self.plane
+                    .meters
+                    .align_anchor_ms
+                    .load(Ordering::Relaxed),
+            )
+        } else {
+            0.0
+        };
         EngineStatus {
             running: true,
             sample_rate: running.primary.info.sample_rate,
@@ -899,7 +919,16 @@ impl NativeEngine {
             overruns: self.plane.meters.overruns.load(Ordering::Relaxed),
             recoveries: self.plane.recovery_count.load(Ordering::Relaxed),
             fault_latched: self.plane.fault_latched.load(Ordering::Acquire),
-            reported_latency_ms: period_ms + dsp_la_ms,
+            reported_latency_ms: period_ms + dsp_la_ms + align_anchor,
+            channel_align_ms: {
+                let m = &self.plane.meters;
+                let count =
+                    (m.strips.count.load(Ordering::Relaxed) as usize).min(control::MAX_STRIPS);
+                (0..count)
+                    .map(|i| f32::from_bits(m.strips.align_ms[i].load(Ordering::Relaxed)))
+                    .collect()
+            },
+            align_anchor_ms: align_anchor,
             callback_stats: {
                 let mut cb = self.plane.diagnostics.snapshot();
                 cb.fault_latched = self.plane.fault_latched.load(Ordering::Acquire);
@@ -1296,11 +1325,13 @@ impl NativeEngine {
         let mut channel_peak = Vec::with_capacity(strip_count);
         let mut channel_gr = Vec::with_capacity(strip_count);
         let mut channel_latency = Vec::with_capacity(strip_count);
+        let mut channel_align = Vec::with_capacity(strip_count);
         for i in 0..strip_count {
             channel_rms.push(m.strips.read_rms(i));
             channel_peak.push(m.strips.read_peak(i));
             channel_gr.push(f(&m.strips.comp_gr_db[i]));
             channel_latency.push(f(&m.strips.latency_ms[i]));
+            channel_align.push(f(&m.strips.align_ms[i]));
         }
         let mut rails = HashMap::new();
         let zone_ids = self
@@ -1341,6 +1372,8 @@ impl NativeEngine {
             channel_peak_db: channel_peak,
             channel_comp_gr_db: channel_gr,
             channel_latency_ms: channel_latency,
+            channel_align_ms: channel_align,
+            align_anchor_ms: f(&m.align_anchor_ms),
             master_gr_db: f(&m.master_gr_db),
             limiter_gr_db: f(&m.limiter_gr_db),
             stream_rms_db: f(&m.stream_rms_db),

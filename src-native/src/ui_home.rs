@@ -219,6 +219,24 @@ pub fn render_overview_dashboard(
                     state.zero_latency_mode = !state.zero_latency_mode;
                     act.changed = true;
                 }
+                // Automatic Input Alignment (ADC / PDC — v2.6.0): the engine
+                // EMA-tracks every bound input's live latency and delays faster
+                // inputs to the slowest one's timeline, so structurally-unfixable
+                // input latencies (process loopback, virtual cables, mismatched
+                // rates) never skew the mix. Best-practice prepared default: ON.
+                let aa = state.auto_input_align;
+                if console_tactile_button(
+                    ui,
+                    if aa { "ALIGN AUTO" } else { "ALIGN MAN" },
+                    aa,
+                    if aa { ACCENT_TEAL } else { ACCENT_AMBER },
+                    locked,
+                )
+                .clicked()
+                {
+                    state.auto_input_align = !state.auto_input_align;
+                    act.changed = true;
+                }
             });
         },
     );

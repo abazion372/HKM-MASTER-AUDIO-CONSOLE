@@ -301,6 +301,14 @@ pub struct EngineGraph {
     strip_input_delays: Vec<DelayLine>,
     /// Scratch for the per-strip input delay pass (zero alloc on hot path).
     strip_delay_scratch: Vec<(f32, f32)>,
+    /// Automatic input alignment (ADC) state: EMA-smoothed live input latency per
+    /// strip (~1.5 s time constant) and the compensation delay currently applied.
+    /// Smoothed so the adaptive glitch-guard cushion (+4 ms steps) and ring
+    /// occupancy jitter never zipper the alignment; the dual-tap delay lines
+    /// glide the actual audio with their own 25 ms crossfade.
+    align_ema_ms: [f32; super::control::MAX_STRIPS],
+    align_delay_ms: [f32; super::control::MAX_STRIPS],
+    align_anchor_ms: f32,
     any_matrix_rail: bool,
     any_pfl_active: bool,
     fc_lpf: Biquad,
@@ -377,6 +385,9 @@ impl EngineGraph {
                 .map(|_| DelayLine::new_preallocated(fs, 0.25))
                 .collect(),
             strip_delay_scratch: Vec::with_capacity(CHUNK),
+            align_ema_ms: [0.0; super::control::MAX_STRIPS],
+            align_delay_ms: [0.0; super::control::MAX_STRIPS],
+            align_anchor_ms: 0.0,
             any_matrix_rail: false,
             any_pfl_active: false,
             fc_lpf: Biquad::new(BiquadCoeffs::design(
@@ -801,6 +812,78 @@ impl EngineGraph {
         }
     }
 
+    /// Automatic input alignment (ADC/PDC) refresh — runs once per processing
+    /// chunk before the strip loop. Reads each BOUND strip's live published
+    /// input latency (ring occupancy + device estimate incl. resampler group
+    /// delay), EMA-smooths it (~1.5 s time constant — long enough to ride out
+    /// ring-occupancy jitter and glitch-guard cushion steps, short enough to
+    /// follow genuine device swaps), anchors on the slowest bound input, and
+    /// derives every faster strip's compensation delay with a 0.25 ms hysteresis
+    /// deadband. Zero alloc, zero locks; single input or uniform-latency inputs
+    /// produce exactly 0 ms (no behavior change out of the box).
+    fn update_input_alignment(
+        &mut self,
+        _n: usize,
+        dt: f32,
+        cfg: &EngineConfig,
+    ) {
+        if !cfg.dsp.align.auto_input_align {
+            if self.align_anchor_ms != 0.0 || self.align_delay_ms.iter().any(|&d| d != 0.0) {
+                self.align_anchor_ms = 0.0;
+                self.align_delay_ms = [0.0; super::control::MAX_STRIPS];
+                for a in self.control.meters.strips.align_ms.iter() {
+                    a.store(0, Ordering::Relaxed);
+                }
+                self.control
+                    .meters
+                    .align_anchor_ms
+                    .store(0, Ordering::Relaxed);
+            }
+            return;
+        }
+        let alpha = (dt / 1.5).clamp(0.0, 1.0);
+        let desktop_bridge = cfg.source_mode == "desktop-audio";
+        let mut anchor = 0.0_f32;
+        for i in 0..super::control::MAX_STRIPS {
+            let raw = cfg
+                .channels
+                .get(i)
+                .and_then(|c| c.hardware_input_id.as_deref())
+                .unwrap_or("");
+            // Mirror the render pump's binding logic (incl. the desktop-audio
+            // bridge on strip 0) so the anchor covers exactly the strips that
+            // receive live input audio.
+            let bound = !raw.trim().is_empty() || (desktop_bridge && i == 0);
+            if !bound {
+                self.align_ema_ms[i] = 0.0;
+                continue;
+            }
+            let live = f32::from_bits(
+                self.control.meters.strips.latency_ms[i].load(Ordering::Relaxed),
+            );
+            let live = if live.is_finite() && live > 0.0 { live.min(500.0) } else { 0.0 };
+            let ema = &mut self.align_ema_ms[i];
+            *ema += (live - *ema) * alpha;
+            anchor = anchor.max(*ema);
+        }
+        self.align_anchor_ms = anchor;
+        for i in 0..super::control::MAX_STRIPS {
+            let target = (anchor - self.align_ema_ms[i]).clamp(0.0, 250.0);
+            let cur = self.align_delay_ms[i];
+            if (target - cur).abs() > 0.25 {
+                self.align_delay_ms[i] = target;
+            }
+            self.control.meters.strips.align_ms[i].store(
+                f32::to_bits(self.align_delay_ms[i]),
+                Ordering::Relaxed,
+            );
+        }
+        self.control
+            .meters
+            .align_anchor_ms
+            .store(f32::to_bits(anchor), Ordering::Relaxed);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_chunk(
         &mut self,
@@ -822,20 +905,37 @@ impl EngineGraph {
         self.cue_scratch.resize(n, (0.0, 0.0));
         let pink_mode = cfg.source_mode == "pink-noise";
         let need_taps = self.any_matrix_rail || self.any_mix_bus_active;
+        // Automatic input alignment (ADC / PDC): refresh the per-strip EMA of the
+        // live published input latency (ring occupancy + device estimate, incl.
+        // resampler group delay), anchor on the slowest bound input, and derive
+        // each faster strip's compensation delay. Applied ADDITIVE with the manual
+        // `inputDelayMs` knob, clamped to the 250 ms delay-line ceiling. Disabled
+        // strips / no misalignment => exactly 0 ms (no behavior change).
+        self.update_input_alignment(n, dt, cfg);
+        let auto_align_on = cfg.dsp.align.auto_input_align;
         for (i, strip) in self.strips.iter_mut().enumerate() {
             if !strip.is_active() {
                 continue;
             }
             // Per-strip input latency alignment (delay fast sources to match the slowest
-            // feed so every input lands on the same timeline — `inputDelayMs` knob).
-            let delay_ms = if pink_mode && i == 0 {
-                0.0
+            // feed so every input lands on the same timeline — `inputDelayMs` knob +
+            // automatic ADC compensation when `dsp.align.autoInputAlign` is on).
+            let (manual_ms, auto_ms) = if pink_mode && i == 0 {
+                (0.0, 0.0)
             } else {
-                cfg.channels
-                    .get(i)
-                    .map(|c| c.input_delay_ms.clamp(0.0, 250.0))
-                    .unwrap_or(0.0)
+                (
+                    cfg.channels
+                        .get(i)
+                        .map(|c| c.input_delay_ms.clamp(0.0, 250.0))
+                        .unwrap_or(0.0),
+                    if auto_align_on {
+                        self.align_delay_ms[i].clamp(0.0, 250.0)
+                    } else {
+                        0.0
+                    },
+                )
             };
+            let delay_ms = (manual_ms + auto_ms as f64).clamp(0.0, 250.0);
             let base_input: &[(f32, f32)] = if pink_mode && i == 0 {
                 self.rail_scratch.clear();
                 for _ in 0..n {

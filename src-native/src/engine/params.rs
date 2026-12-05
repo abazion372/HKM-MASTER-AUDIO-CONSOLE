@@ -258,6 +258,30 @@ pub struct LimiterConfig {
     pub zero_latency: bool,
 }
 
+/// Automatic input alignment (ADC / PDC-style delay compensation) — the
+/// industry-standard remedy for inputs whose structural latency CANNOT be
+/// reduced any further (process loopback, virtual cables, mismatched-rate
+/// devices, driver buffering): the mixer measures every bound input's live
+/// latency (EMA-smoothed over ~1.5 s) and automatically delays every faster
+/// input by (max − own) so ALL inputs land on one shared timeline, additive
+/// with the manual per-channel `inputDelayMs` knob. This is what Pro Tools ADC,
+/// Cubase/Logic PDC and JUCE `setLatencySamples` hosts do; out-of-the-box it is
+/// ON, and with a single input (or all-zero-latency ASIO inputs) it changes
+/// nothing (compensation is exactly 0 ms).
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AlignConfig {
+    pub auto_input_align: bool,
+}
+
+impl Default for AlignConfig {
+    fn default() -> Self {
+        AlignConfig {
+            auto_input_align: true,
+        }
+    }
+}
+
 impl Default for LimiterConfig {
     fn default() -> Self {
         LimiterConfig {
@@ -651,6 +675,7 @@ pub struct DspConfig {
     pub clean_standby: CleanStandbyConfig,
     pub clarity: ClarityConfig,
     pub afs: AfsConfig,
+    pub align: AlignConfig,
 }
 
 impl Default for DspConfig {
@@ -678,6 +703,7 @@ impl Default for DspConfig {
             clean_standby: CleanStandbyConfig::default(),
             clarity: ClarityConfig::default(),
             afs: AfsConfig::default(),
+            align: AlignConfig::default(),
         }
     }
 }
@@ -1334,6 +1360,12 @@ pub struct EngineStatus {
     pub recoveries: u32,
     pub fault_latched: bool,
     pub reported_latency_ms: f32,
+    /// Per-channel automatic input alignment delay (ms) currently applied by
+    /// `dsp.align.autoInputAlign` (0.0 when off / no misalignment).
+    pub channel_align_ms: Vec<f32>,
+    /// The EMA-smoothed maximum live input latency all inputs are aligned to
+    /// (0.0 when auto-align is off or all inputs already report ~0 ms).
+    pub align_anchor_ms: f32,
     pub callback_stats: CallbackStats,
     pub last_error: Option<String>,
 }

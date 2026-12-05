@@ -780,6 +780,19 @@ pub fn render_workspace_inputs(
                             "IN LAT --".into()
                         };
                         ui.label(RichText::new(lat_txt).monospace().size(9.5).strong().color(lat_col));
+                        // Automatic input alignment (ADC) compensation currently
+                        // applied to THIS strip by `ALIGN AUTO` (0.0 when off or
+                        // when this strip is already the slowest input).
+                        let auto_ms = meters.channel_align_ms.get(ch_idx).copied().unwrap_or(0.0);
+                        if running && auto_ms > 0.05 {
+                            ui.label(
+                                RichText::new(format!("+AUTO {auto_ms:.1}ms"))
+                                    .monospace()
+                                    .size(9.5)
+                                    .strong()
+                                    .color(ACCENT_TEAL),
+                            );
+                        }
                         let pk_col = if running && !ch.mute && ch_pk >= -0.15 {
                             ACCENT_CRIMSON
                         } else if running && !ch.mute && ch_pk > -6.0 {
