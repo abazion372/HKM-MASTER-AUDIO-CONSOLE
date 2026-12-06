@@ -4584,7 +4584,9 @@ fn audit_wasapi_period_alignment_and_hresult_diagnostics() {
 
     for (code, expected_word) in [
         ("HRESULT(0x88890008)", "sample rate"),
-        ("HRESULT(0x8889000A)", "exclusive"),
+        // 0x8889000A on HDAudio-class cards (Xonar DGX): the truthful single-
+        // recording-bus diagnosis (HKM parks its own sibling strips itself).
+        ("HRESULT(0x8889000A)", "recording bus"),
         ("HRESULT(0x88890004)", "unplugged"),
         ("HRESULT(0x88890017)", "cpu usage"),
         ("HRESULT(0x88890019)", "aligned"),
@@ -4601,6 +4603,266 @@ fn audit_wasapi_period_alignment_and_hresult_diagnostics() {
             "Expected friendly decode for {code}, got: {msg}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Xonar DGX capture-bus arbitration (single HDAudio recording pin)
+// ---------------------------------------------------------------------------
+
+fn fake_capture_device(id: &str, label: &str) -> EngineDeviceInfo {
+    EngineDeviceInfo {
+        id: id.into(),
+        label: label.into(),
+        direction: "capture".into(),
+        channels: 2,
+        sample_rate: 48_000,
+        is_default: false,
+        is_loopback: false,
+    }
+}
+
+#[test]
+fn xonar_dgx_endpoints_group_into_one_capture_bus_and_others_do_not() {
+    use super::io::mux_capture_group_key;
+
+    // The EXACT endpoints of the user's ASUS Xonar DGX (C-Media CMI8786):
+    // one physical card, one hardware recording pin, five muxed endpoints.
+    let xonar = [
+        "Microphone (ASUS Xonar DGX Audio Device)",
+        "Line In (ASUS Xonar DGX Audio Device)",
+        "Aux (ASUS Xonar DGX Audio Device)",
+        "Wave (ASUS Xonar DGX Audio Device)",
+        "Stereo Mix (ASUS Xonar DGX Audio Device)",
+    ];
+    let keys: Vec<Option<String>> = xonar.iter().map(|l| mux_capture_group_key(l)).collect();
+    assert!(
+        keys.iter().all(|k| k.is_some()),
+        "every Xonar DGX endpoint must classify into a capture-bus group"
+    );
+    assert!(
+        keys.iter().all(|k| k.as_deref() == keys[0].as_deref()),
+        "all Xonar DGX endpoints must share ONE capture bus, got {keys:?}"
+    );
+
+    // Multi-stream drivers must NEVER be arbitrated: each NDI webcam endpoint
+    // is an independent virtual device (the user runs several simultaneously),
+    // and VB-CABLE exposes a single capture endpoint.
+    for label in [
+        "Webcam 2 (NDI Webcam Tools)",
+        "Webcam 3 (NDI Webcam Tools)",
+        "CABLE Output (VB-Audio Virtual Cable)",
+        "Line 1/2 (MOTU Pro Audio)",
+        "Speakers (ASUS Xonar DGX Audio Device)",
+        "Digital Audio (S/PDIF) (Realtek HD Audio)",
+    ] {
+        assert!(
+            mux_capture_group_key(label).is_none(),
+            "multi-stream/loopback device must not be arbitrated: {label}"
+        );
+    }
+
+    // Two IDENTICAL USB microphones are two physical devices with independent
+    // capture pins: both classify (mux-source name) but Windows' duplicate
+    // numbering keeps them in SEPARATE groups — never wrongly parked.
+    let usb1 = mux_capture_group_key("Microphone (2- USB Audio Device)");
+    let usb2 = mux_capture_group_key("Microphone (3- USB Audio Device)");
+    assert!(usb1.is_some() && usb2.is_some());
+    assert_ne!(
+        usb1, usb2,
+        "two identical USB mics must never share one arbitration group"
+    );
+
+    // Classic onboard HDAudio mux sources DO group (Realtek single-pin reality).
+    let r1 = mux_capture_group_key("Microphone (Realtek HD Audio)");
+    let r2 = mux_capture_group_key("Stereo Mix (Realtek HD Audio)");
+    assert_eq!(r1, r2);
+    assert!(r1.is_some());
+
+    // Creative's "What U Hear" is the same single-pin full-card mix.
+    assert!(mux_capture_group_key("What U Hear (Sound Blaster Z)").is_some());
+    // Console aux buses must never false-positive.
+    assert!(mux_capture_group_key("Aux Send (HKM Internal)").is_none());
+}
+
+#[test]
+fn xonar_capture_bus_claim_release_and_guard_semantics() {
+    use super::io::CaptureBus;
+
+    let bus = Arc::new(CaptureBus::new());
+    assert!(bus.try_claim("endpoint-a", "Stereo Mix (ASUS Xonar DGX Audio Device)"));
+    assert!(!bus.try_claim("endpoint-b", "Wave (ASUS Xonar DGX Audio Device)"));
+    assert_eq!(
+        bus.holder_label(),
+        Some("Stereo Mix (ASUS Xonar DGX Audio Device)".to_string())
+    );
+    assert!(bus.is_holder("endpoint-a"));
+    assert!(!bus.is_holder("endpoint-b"));
+
+    // Foreign release is a no-op.
+    bus.release("endpoint-b");
+    assert!(bus.is_holder("endpoint-a"));
+
+    bus.release("endpoint-a");
+    assert!(!bus.is_holder("endpoint-a"));
+    // Sibling takes over instantly once the bus frees.
+    assert!(bus.try_claim("endpoint-b", "Wave (ASUS Xonar DGX Audio Device)"));
+}
+
+#[test]
+fn xonar_capture_bus_guard_releases_on_drop() {
+    // The feed thread's RAII lease: any exit path (including unwind) frees the
+    // card for parked siblings.
+    let bus = Arc::new(super::io::CaptureBus::new());
+    {
+        let guard = super::io::BusGuard::new(
+            Some(bus.clone()),
+            "ep-xonar-stereo-mix",
+        );
+        assert!(guard.claim(bus.as_ref(), "ep-xonar-stereo-mix", "Stereo Mix (ASUS Xonar DGX Audio Device)"));
+        assert!(bus.is_holder("ep-xonar-stereo-mix"));
+    } // guard dropped → bus freed
+    assert!(!bus.is_holder("ep-xonar-stereo-mix"));
+    assert!(bus.try_claim("ep-xonar-wave", "Wave (ASUS Xonar DGX Audio Device)"));
+}
+
+#[test]
+fn capture_bus_plan_ranks_xonar_group_and_leaves_multistream_alone() {
+    use super::NativeEngine;
+
+    // Reproduce the user's desktop: 5 Xonar DGX endpoints + 2 NDI webcams +
+    // VB-CABLE, auto-bound to consecutive strips ("ALL 13 INPUTS LOADED").
+    let devices = vec![
+        fake_capture_device("ep-xonar-mic", "Microphone (ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-xonar-line", "Line In (ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-xonar-aux", "Aux (ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-xonar-wave", "Wave (ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-xonar-stereo", "Stereo Mix (ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-ndi-2", "Webcam 2 (NDI Webcam Tools)"),
+        fake_capture_device("ep-ndi-3", "Webcam 3 (NDI Webcam Tools)"),
+        fake_capture_device("ep-vcab", "CABLE Output (VB-Audio Virtual Cable)"),
+    ];
+    let bindings = [
+        "ep-xonar-mic",
+        "ep-xonar-line",
+        "ep-xonar-aux",
+        "ep-xonar-wave",
+        "ep-xonar-stereo",
+        "ep-ndi-2",
+        "ep-ndi-3",
+        "ep-vcab",
+    ];
+    let cfg = EngineConfig {
+        channels: bindings
+            .iter()
+            .enumerate()
+            .map(|(i, b)| InputChannel {
+                id: format!("ch-{}", i + 1),
+                hardware_input_id: Some((*b).into()),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    let plan = NativeEngine::plan_capture_buses(&cfg, &devices, &HashMap::new());
+
+    // All 5 Xonar endpoints share exactly ONE bus slot.
+    let xonar_ids = [
+        "ep-xonar-mic",
+        "ep-xonar-line",
+        "ep-xonar-aux",
+        "ep-xonar-wave",
+        "ep-xonar-stereo",
+    ];
+    let buses: Vec<_> = xonar_ids
+        .iter()
+        .map(|b| plan.bindings.get(*b).map(|(bus, _)| Arc::clone(bus)))
+        .collect();
+    assert!(
+        buses.iter().all(|b| b.is_some()),
+        "every Xonar DGX binding must be arbitrated (got {buses:?})",
+        buses = buses.len()
+    );
+    let first = buses[0].clone().unwrap();
+    assert!(
+        buses
+            .iter()
+            .all(|b| b.as_ref().map(|a| Arc::ptr_eq(a, &first)) == Some(true)),
+        "all Xonar DGX bindings must share ONE capture bus"
+    );
+
+    // PA/broadcast preference: Stereo Mix first, then Wave, then Microphone,
+    // then Line In, then Aux (strip order breaks ties).
+    assert_eq!(plan.bindings["ep-xonar-stereo"].1, 0);
+    assert_eq!(plan.bindings["ep-xonar-wave"].1, 1);
+    assert_eq!(plan.bindings["ep-xonar-mic"].1, 2);
+    assert_eq!(plan.bindings["ep-xonar-line"].1, 3);
+    assert_eq!(plan.bindings["ep-xonar-aux"].1, 4);
+
+    // Multi-stream devices are NEVER arbitrated.
+    for b in ["ep-ndi-2", "ep-ndi-3", "ep-vcab"] {
+        assert!(
+            !plan.bindings.contains_key(b),
+            "multi-stream device must not be arbitrated: {b}"
+        );
+    }
+
+    // Hot-swap stability: replanning with the existing registry reuses the
+    // SAME Arc (live feeds keep their lease).
+    let plan2 = NativeEngine::plan_capture_buses(&cfg, &devices, &plan.buses);
+    assert!(
+        Arc::ptr_eq(&plan.bindings["ep-xonar-stereo"].0, &plan2.bindings["ep-xonar-stereo"].0),
+        "hot-swap must reuse the same CaptureBus Arc"
+    );
+
+    // A lone Xonar endpoint (no bound siblings) needs no arbitration.
+    let lone_cfg = EngineConfig {
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            hardware_input_id: Some("ep-xonar-stereo".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let lone_plan = NativeEngine::plan_capture_buses(&lone_cfg, &devices, &HashMap::new());
+    assert!(!lone_plan.bindings.contains_key("ep-xonar-stereo"));
+    assert!(lone_plan.buses.is_empty());
+
+    // process-loopback / desktop-audio bindings never enter arbitration.
+    let lb_cfg = EngineConfig {
+        source_mode: "desktop-audio".into(),
+        channels: vec![InputChannel {
+            id: "ch-1".into(),
+            hardware_input_id: Some(super::io::DESKTOP_LOOPBACK_ID.into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let lb_plan = NativeEngine::plan_capture_buses(&lb_cfg, &devices, &HashMap::new());
+    assert!(lb_plan.bindings.is_empty());
+}
+
+#[test]
+fn xonar_bus_arbitration_is_self_healing_takeover() {
+    // End-to-end semantic check of the takeover contract: when the active
+    // holder's feed thread exits (guard drop), the parked sibling's next
+    // 2 s poll claims the card — the "identify once and for all" behavior.
+    use super::io::CaptureBus;
+
+    let bus = Arc::new(CaptureBus::new());
+    assert!(bus.try_claim("ep-xonar-stereo", "Stereo Mix (ASUS Xonar DGX Audio Device)"));
+
+    // Sibling parked (Wave feed thread standby loop): claim fails while the
+    // active source holds the card...
+    assert!(!bus.try_claim("ep-xonar-wave", "Wave (ASUS Xonar DGX Audio Device)"));
+    // ...the active source dies (BusGuard::drop semantics via release)...
+    bus.release("ep-xonar-stereo");
+    // ...and the sibling's next poll wins the card.
+    assert!(bus.try_claim("ep-xonar-wave", "Wave (ASUS Xonar DGX Audio Device)"));
+    assert_eq!(
+        bus.holder_label(),
+        Some("Wave (ASUS Xonar DGX Audio Device)".to_string())
+    );
 }
 
 #[test]

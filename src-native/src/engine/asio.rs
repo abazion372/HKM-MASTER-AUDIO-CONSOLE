@@ -380,16 +380,26 @@ mod win64_asio {
                     dst.extend_from_slice(&st.feed_bufs[fi]);
                     filled_mask[si] = true;
                     // Per-strip input latency telemetry: live ring occupancy +
-                    // device-side open-time estimate (feeds lag ASIO-direct inputs).
+                    // live device-side estimate (feeds lag ASIO-direct inputs).
                     if fi < super::super::control::MAX_FEEDS {
                         let ring_ms = f32::from_bits(
                             st.plane.meters.feed_latency_ms[fi].load(Ordering::Relaxed),
                         );
                         st.plane.meters.strips.latency_ms[si].store(
-                            f32::to_bits(ring_ms + st.feeds[fi].device_latency_ms as f32),
+                            f32::to_bits(
+                                ring_ms
+                                    + st.feeds[fi].device_latency_ms.load(Ordering::Relaxed)
+                                        as f32,
+                            ),
                             Ordering::Relaxed,
                         );
                     }
+                    // Parked chip: this feed is waiting for its card's single
+                    // HDAudio recording bus (Xonar DGX class arbitration).
+                    st.plane.meters.strips.parked[si].store(
+                        st.feeds[fi].parked.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
                     continue;
                 }
             }

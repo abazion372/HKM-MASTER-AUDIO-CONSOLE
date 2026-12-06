@@ -38,7 +38,7 @@ mod tests;
 
 use analyzer::Analyzer;
 use control::ControlPlane;
-use params::{CallbackStats, EngineConfig, EngineStatus, RailMeter};
+use params::{CallbackStats, EngineConfig, EngineStatus, RailMeter, EngineDeviceInfo};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -68,6 +68,9 @@ pub struct FastMeters {
     /// Automatic input alignment (ADC) compensation delay per channel (ms)
     /// currently applied by `dsp.align.autoInputAlign` (0.0 when off).
     pub channel_align_ms: Vec<f32>,
+    /// True per channel while its capture feed is PARKED waiting for its
+    /// card's single HDAudio recording bus (Xonar DGX class arbitration).
+    pub channel_parked: Vec<bool>,
     /// The EMA-smoothed maximum live input latency every bound input is aligned
     /// to while auto input alignment is on (0.0 when off or already aligned).
     pub align_anchor_ms: f32,
@@ -106,6 +109,17 @@ pub struct NativeEngine {
     recorder: Mutex<Option<recorder::AudioRecorder>>,
 }
 
+/// Capture-bus arbitration plan for one stream build: which physical card
+/// buses the bound HDAudio-mux inputs share, and each binding's startup rank
+/// within its bus (rank 0 claims first; higher ranks stagger and park).
+#[derive(Default)]
+struct CaptureBusPlan {
+    /// group_key → shared bus slot (stable Arc identities across hot-swaps).
+    buses: HashMap<String, Arc<io::CaptureBus>>,
+    /// binding_id → (bus, startup rank). Absent = never arbitrated.
+    bindings: HashMap<String, (Arc<io::CaptureBus>, u32)>,
+}
+
 struct RunningEngine {
     primary: io::PrimaryHandle,
     feeds: Vec<io::CaptureHandle>,
@@ -119,6 +133,10 @@ struct RunningEngine {
     capture_sig: String,
     aux_sig: String,
     resolved_default_render: Option<String>,
+    /// Stable per-card capture-bus arbitration slots (Xonar DGX / HDAudio
+    /// class single-recording-pin cards). Arc identities survive hot-swaps so
+    /// a live feed never loses track of the slot it holds.
+    capture_buses: HashMap<String, Arc<io::CaptureBus>>,
 }
 
 impl RunningEngine {
@@ -338,6 +356,12 @@ impl NativeEngine {
             wanted.sort();
             wanted.dedup();
 
+            // Single-capture-bus arbitration (Xonar DGX / HDAudio class):
+            // reuse the RUNNING registry's Arc slots so feeds kept alive by
+            // this hot-swap never lose their card lease, and newly added
+            // siblings share the exact same slot.
+            let bus_plan = Self::plan_capture_buses(cfg, &devices, &running.capture_buses);
+
             // Remove feeds no longer needed
             let mut i = 0;
             while i < running.feeds.len() {
@@ -368,6 +392,12 @@ impl NativeEngine {
                             "desktop-audio".to_string()
                         }
                     });
+                let (bus, rank) = bus_plan
+                    .bindings
+                    .get(binding)
+                    .cloned()
+                    .map(|(b, r)| (Some(b), r))
+                    .unwrap_or((None, 0));
                 match io::start_capture(
                     binding.clone(),
                     label,
@@ -377,6 +407,8 @@ impl NativeEngine {
                     *target_pid,
                     engine_rate,
                     self.plane.clone(),
+                    bus,
+                    rank,
                 ) {
                     Ok(mut feed) => {
                         let worker = feed.take_worker();
@@ -396,6 +428,7 @@ impl NativeEngine {
                 }
             }
             running.capture_sig = new_capture_sig;
+            running.capture_buses = bus_plan.buses;
         }
 
         // 2. Hot-swap Aux Zone Sinks & Stream/OBS Sink (zero primary PA blackout!)
@@ -879,7 +912,9 @@ impl NativeEngine {
     }
 
     fn make_status(&self, running: &RunningEngine) -> EngineStatus {
-        let live_err = self.plane.get_status().last_error;
+        let live_status = self.plane.get_status();
+        let live_err = live_status.last_error;
+        let live_notice = live_status.last_notice;
         let sr = running.primary.info.sample_rate.max(8_000);
         let period_ms = (running.primary.info.period_frames as f32 / sr as f32) * 1000.0;
         // Exact algorithmic latency: PA rail limiters now ALWAYS run the 5 ms
@@ -941,12 +976,79 @@ impl NativeEngine {
                 cb
             },
             last_error: live_err,
+            last_notice: live_notice,
         }
     }
 
     // -----------------------------------------------------------------
     // Stream construction
     // -----------------------------------------------------------------
+
+    /// Plan single-card capture-bus arbitration for the configured inputs:
+    /// group every bound HDAudio-mux capture endpoint (e.g. the ASUS Xonar
+    /// DGX's Microphone / Line In / Aux / Wave / Stereo Mix endpoints, which
+    /// ALL share the codec's single hardware recording pin) by physical card
+    /// and rank the members — rank 0 (the PA/broadcast-preferred source)
+    /// claims the card first; higher ranks park and take over automatically.
+    /// Reuses the `existing` registry's `Arc` slots so live feeds keep their
+    /// lease across hot-swaps. Multi-stream drivers (VB-CABLE, NDI webcams,
+    /// MOTU/RME-class interfaces) are never arbitrated.
+    fn plan_capture_buses(
+        cfg: &EngineConfig,
+        devices: &[EngineDeviceInfo],
+        existing: &HashMap<String, Arc<io::CaptureBus>>,
+    ) -> CaptureBusPlan {
+        // group_key → (binding, source preference, strip order), deduped by binding.
+        let mut groups: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
+        for (order, ch) in cfg.channels.iter().enumerate() {
+            let bind = ch
+                .hardware_input_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .unwrap_or("");
+            if bind.is_empty()
+                || bind == io::DESKTOP_LOOPBACK_ID
+                || bind.starts_with(io::APP_LOOPBACK_PREFIX)
+                || bind.starts_with(asio::ASIO_ENDPOINT_PREFIX)
+                || bind == "default"
+                || bind == "communications"
+            {
+                continue;
+            }
+            let Some(dev) = devices
+                .iter()
+                .find(|d| d.id == bind && d.direction == "capture")
+            else {
+                continue;
+            };
+            let Some(key) = io::mux_capture_group_key(&dev.label) else {
+                continue;
+            };
+            let pref = io::mux_source_preference(&dev.label);
+            let members = groups.entry(key).or_default();
+            if !members.iter().any(|(b, _, _)| b == bind) {
+                members.push((bind.to_string(), pref, order));
+            }
+        }
+        let mut plan = CaptureBusPlan::default();
+        for (key, mut members) in groups {
+            if members.len() < 2 {
+                continue; // a lone card endpoint never needs arbitration
+            }
+            members.sort_by_key(|(_, pref, order)| (*pref, *order));
+            let bus = existing
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(io::CaptureBus::new()));
+            plan.buses.insert(key, bus.clone());
+            for (rank, (binding, _, _)) in members.iter().enumerate() {
+                plan.bindings
+                    .insert(binding.clone(), (bus.clone(), rank as u32));
+            }
+        }
+        plan
+    }
 
     fn build_streams(&self, cfg: &EngineConfig) -> Result<RunningEngine, String> {
         let devices = io::enumerate_devices();
@@ -1035,6 +1137,10 @@ impl NativeEngine {
 
         let mut feeds: Vec<io::CaptureHandle> = Vec::new();
         let mut capture_warnings: Vec<String> = Vec::new();
+        // Single-capture-bus arbitration plan (Xonar DGX / HDAudio class):
+        // one feed claims each physical card's single recording pin; sibling
+        // strips park with an amber notice and auto-take-over.
+        let bus_plan = Self::plan_capture_buses(cfg, &devices, &HashMap::new());
         for (binding, endpoint, loopback, process, target_pid) in &wanted {
             let label = endpoint
                 .as_ref()
@@ -1046,6 +1152,12 @@ impl NativeEngine {
                         "desktop-audio".to_string()
                     }
                 });
+            let (bus, rank) = bus_plan
+                .bindings
+                .get(binding)
+                .cloned()
+                .map(|(b, r)| (Some(b), r))
+                .unwrap_or((None, 0));
             match io::start_capture(
                 binding.clone(),
                 label.clone(),
@@ -1055,6 +1167,8 @@ impl NativeEngine {
                 *target_pid,
                 engine_rate,
                 self.plane.clone(),
+                bus,
+                rank,
             ) {
                 Ok(feed) => feeds.push(feed),
                 Err(err) => {
@@ -1315,6 +1429,7 @@ impl NativeEngine {
             capture_sig: Self::capture_signature(cfg),
             aux_sig,
             resolved_default_render: default_render,
+            capture_buses: bus_plan.buses,
         })
     }
 
@@ -1332,12 +1447,14 @@ impl NativeEngine {
         let mut channel_gr = Vec::with_capacity(strip_count);
         let mut channel_latency = Vec::with_capacity(strip_count);
         let mut channel_align = Vec::with_capacity(strip_count);
+        let mut channel_parked = Vec::with_capacity(strip_count);
         for i in 0..strip_count {
             channel_rms.push(m.strips.read_rms(i));
             channel_peak.push(m.strips.read_peak(i));
             channel_gr.push(f(&m.strips.comp_gr_db[i]));
             channel_latency.push(f(&m.strips.latency_ms[i]));
             channel_align.push(f(&m.strips.align_ms[i]));
+            channel_parked.push(m.strips.parked[i].load(Ordering::Relaxed));
         }
         let mut rails = HashMap::new();
         let zone_ids = self
@@ -1379,6 +1496,7 @@ impl NativeEngine {
             channel_comp_gr_db: channel_gr,
             channel_latency_ms: channel_latency,
             channel_align_ms: channel_align,
+            channel_parked,
             align_anchor_ms: f(&m.align_anchor_ms),
             master_gr_db: f(&m.master_gr_db),
             limiter_gr_db: f(&m.limiter_gr_db),

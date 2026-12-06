@@ -5,6 +5,62 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.0] - 2026-12-07 — True Xonar DGX root-cause fix: single-card capture-bus arbitration
+
+### The culprit, identified once and for all
+The persistent desktop-PC `AUDIO NOTICE: Capture 'Aux (ASUS Xonar DGX Audio
+Device)': capture init failed (all shared modes + exclusive rescue exhausted):
+... 0x888900xx` banner was **HKM defeating itself**. Legacy HDAudio codecs
+(ASUS Xonar DGX / C-Media CMI878x, onboard Realtek/Conexant) expose MULTIPLE
+capture endpoints — Microphone, Line In, Aux, Wave, Stereo Mix, What U Hear —
+that are **all bridged onto the codec's SINGLE hardware recording pin**.
+Windows can hold only ONE of them open at a time. HKM's auto hardware sync
+placed every enumerated endpoint on its own strip ("ALL 13 INPUTS LOADED")
+and opened them ALL simultaneously: the first feed won the pin, every sibling
+failed with `AUDCLNT_E_DEVICE_IN_USE` (0x8889000A) at every ladder stage —
+shared AND exclusive — and the v2.7.0 self-healing reconnect loop retried
+forever, re-spamming the red banner every backoff cycle while blaming
+"another app" (which was HKM itself).
+
+### The fix — one active recording feed per physical card
+- **Capture-bus arbitration (`engine/io.rs`):** bound HDAudio-mux capture
+  endpoints are grouped by physical card (`mux_capture_group_key`: classic
+  mux-source names + matching parenthesized adapter; Windows' duplicate
+  numbering "2-/3-" kept so two identical USB mics never merge). Each card
+  group shares one `CaptureBus` claim/release slot with holder tracking.
+- **Deterministic preferred source (rank 0):** PA/broadcast priority — Stereo
+  Mix / What U Hear first, then Wave, then Microphone, then Line In, then Aux;
+  strip order breaks ties. Higher ranks stagger their claim so rank 0 wins at
+  startup — no init race.
+- **Parking, not failing:** sibling feeds claim only when the card is free.
+  While parked they poll quietly every 2 s and surface ONE amber `AUDIO INFO`
+  notice ("Input '…' PARKED — '…' owns this card's single recording bus;
+  auto-switches when free") plus a per-strip `WASAPI · BUS PARKED` OLED state.
+  **No red banner, no retry hammering, no dead-listed inputs.**
+- **Automatic takeover:** the moment the active source unbinds, loses its
+  stream (unplug) or its feed thread exits (RAII `BusGuard` releases on every
+  exit path incl. panic unwind), the next parked sibling claims the card
+  within one poll cycle. A holder whose open fails 3× in a row releases the
+  bus and cools down 5 s so a healthy sibling takes over.
+- **Multi-stream drivers untouched:** VB-CABLE, NDI Webcam Tools (the user's
+  Webcam 2 + Webcam 3 run simultaneously), and MOTU/RME-class per-channel
+  interfaces are deliberately never arbitrated — zero behavior change there.
+- **Hot-swap safety:** the bus registry (`RunningEngine.capture_buses`) keeps
+  stable `Arc` identity across hot-swaps so live feeds never lose their lease.
+- **Truthful `0x8889000A` diagnosis:** if the bus is busy while HKM holds the
+  card, the holder is genuinely external (e.g. OBS in exclusive mode) — the
+  banner now says exactly that instead of the misleading "uncheck Exclusive
+  Mode in Windows Sound" advice.
+- **Live per-strip latency:** the device-side latency estimate is now a
+  thread-updated atomic (refreshed on every open, reconnect and post-park
+  takeover) instead of a one-shot value captured at feed start.
+- Tests: 5 new arbitration tests (85 total, all passing) covering the exact
+  user endpoint set (Microphone / Line In / Aux / Wave / Stereo Mix on one
+  Xonar DGX), multi-stream exclusions, two-identical-USB-mic separation,
+  claim/release/guard-drop semantics, plan ranking, hot-swap Arc stability and
+  takeover. Windows paths cross-validated via `x86_64-pc-windows-msvc` clippy
+  `-D warnings` + test typecheck.
+
 ## [2.7.0] - 2026-12-07 — Constant Studio Loudness to OBS + Xonar DGX Capture Rescue
 
 ### 1. Constant studio loudness to OBS — Broadcast Loudness Ride (`engine/loudness.rs`, new)

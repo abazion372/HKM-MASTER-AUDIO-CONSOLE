@@ -476,7 +476,17 @@ pub fn render_workspace_inputs(
                         } else {
                             0.0
                         };
-                        let kind_sub = if ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID {
+                        let feed_parked = running
+                            && meters
+                                .channel_parked
+                                .get(i)
+                                .copied()
+                                .unwrap_or(false);
+                        let kind_sub = if feed_parked {
+                            // This strip's feed waits for its card's single
+                            // HDAudio recording bus (Xonar DGX class).
+                            "WASAPI · BUS PARKED".to_string()
+                        } else if ch.hardware_input_id == crate::engine::io::DESKTOP_LOOPBACK_ID {
                             format!("LOOPBACK · IN {in_lat_ms:.1}ms")
                         } else {
                             format!("WASAPI · IN {in_lat_ms:.1}ms")
@@ -769,13 +779,35 @@ pub fn render_workspace_inputs(
                         }
                         ui.add_space(6.0);
                         let lat_col = if running {
-                            let live_ms = meters.channel_latency_ms.get(ch_idx).copied().unwrap_or(0.0);
-                            if live_ms > 0.5 { ACCENT_AMBER } else { ACCENT_EMERALD }
+                            if meters
+                                .channel_parked
+                                .get(ch_idx)
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                ACCENT_TEAL // parked on the card's single recording bus
+                            } else {
+                                let live_ms =
+                                    meters.channel_latency_ms.get(ch_idx).copied().unwrap_or(0.0);
+                                if live_ms > 0.5 { ACCENT_AMBER } else { ACCENT_EMERALD }
+                            }
                         } else {
                             ACCENT_EMERALD
                         };
                         let lat_txt = if running {
-                            format!("IN LAT {:.1}ms", meters.channel_latency_ms.get(ch_idx).copied().unwrap_or(0.0))
+                            if meters
+                                .channel_parked
+                                .get(ch_idx)
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                "IN LAT — BUS PARKED".into()
+                            } else {
+                                format!(
+                                    "IN LAT {:.1}ms",
+                                    meters.channel_latency_ms.get(ch_idx).copied().unwrap_or(0.0)
+                                )
+                            }
                         } else {
                             "IN LAT --".into()
                         };

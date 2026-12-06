@@ -130,6 +130,47 @@ If an input reports `exclusive` capture mode, that endpoint is locked to HKM
 while bound (expected on Xonar-class hardware); unbind the input to release
 it for other apps.
 
+## Single-card capture-bus arbitration (v2.8.0)
+
+**The real root cause of the persistent Xonar DGX `capture init failed ...
+0x8889000A / 0x888900xx` banner:** legacy HDAudio codecs (ASUS Xonar DGX /
+C-Media CMI878x, onboard Realtek/Conexant) expose **multiple** capture
+endpoints (Microphone, Line In, Aux, Wave, Stereo Mix, What U Hear) that are
+all bridged onto the codec's **single hardware recording pin**. Windows can
+hold only ONE of those endpoints open at a time. HKM's auto hardware sync
+placed every enumerated endpoint on its own console strip ("ALL 13 INPUTS
+LOADED") and opened ALL of them at once — the app itself was the "device in
+exclusive use by another app" its error banner blamed, and the self-healing
+reconnect loop re-spammed that banner every backoff cycle.
+
+Since v2.8.0 each physical card bus is arbitrated — exactly one feed per card:
+
+- **Grouping:** bound capture endpoints whose source name is a classic mux
+  source (Microphone / Front·Rear·Internal·External Mic / Line In / Aux /
+  Wave / Stereo Mix / What U Hear / Wave Out Mix) and whose parenthesized
+  adapter name matches, share one `CaptureBus` slot. Two identical USB mics
+  ("Microphone (2- USB …)" vs "(3- USB …)") stay separate devices (Windows'
+  duplicate numbering is kept), and multi-stream drivers (VB-CABLE, NDI
+  Webcam Tools, MOTU/RME-class per-channel interfaces) are never arbitrated.
+- **Ranking:** within a card the PA/broadcast-preferred source claims first
+  (Stereo Mix / What U Hear → Wave → Microphone → Line In → Aux; strip order
+  breaks ties). Higher ranks stagger their claim so rank 0 deterministically
+  wins at startup.
+- **Parking, not failing:** sibling strips park with a quiet **amber**
+  `AUDIO INFO` notice ("Input '…' PARKED — '…' owns this card's single
+  recording bus; auto-switches when free") and their strip OLED shows
+  `WASAPI · BUS PARKED`. No red banner, no retry spam, no dead-listed input.
+- **Automatic takeover:** parked siblings poll the bus every 2 s and claim it
+  the moment the active source unbinds, loses its stream (unplug) or exits.
+  A holder whose open fails 3× in a row releases the bus and cools down 5 s
+  so a healthy sibling can take over.
+- **Hot-swap safety:** the bus registry rides along hot-swaps with stable
+  `Arc` identity, so live feeds never lose their lease while inputs are
+  re-patched.
+- **Honest errors:** if `0x8889000A` still appears while HKM holds the card,
+  the holder is genuinely external (e.g. OBS in exclusive mode) — the banner
+  says exactly that instead of blaming Windows Exclusive Mode settings.
+
 ## Find the cause of audible delay or misaligned inputs
 
 1. Check the active endpoint, render mode, sample rate, period, and underrun

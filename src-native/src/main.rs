@@ -236,6 +236,15 @@ struct HkmNativeConsoleApp {
     sample_rate: u32,
     status_toast: Option<(String, Instant)>,
     last_error: Option<String>,
+    /// Amber (non-error) operator notices from the engine — e.g. a parked
+    /// capture input waiting for its card's single HDAudio recording bus
+    /// (Xonar DGX class capture-pin arbitration).
+    last_notice: Option<String>,
+    /// Engine-side source of the last displayed error/notice (change
+    /// detection): a banner the operator dismissed is never resurrected by
+    /// the 120 ms poll until a NEW message arrives.
+    last_error_src: Option<String>,
+    last_notice_src: Option<String>,
     // Cached live telemetry & sparklines
     meters: FastMeters,
     telemetry: SignalTelemetry,
@@ -290,6 +299,9 @@ impl HkmNativeConsoleApp {
             sample_rate: 48_000,
             status_toast: None,
             last_error: None,
+            last_notice: None,
+            last_error_src: None,
+            last_notice_src: None,
             meters: FastMeters::default(),
             telemetry: SignalTelemetry::default(),
             engine_dsp_ms: 0.0,
@@ -419,6 +431,7 @@ impl HkmNativeConsoleApp {
                     self.sample_rate = status.sample_rate.max(44_100);
                     self.engine_dsp_ms = status.reported_latency_ms;
                     self.last_error = status.last_error;
+                    self.last_notice = status.last_notice;
                     self.set_toast(format!(
                         "Audio ONLINE ({} · {} kHz · {:.1} ms engine-path)",
                         self.render_mode.to_uppercase(),
@@ -443,6 +456,7 @@ impl HkmNativeConsoleApp {
                     self.sample_rate = status.sample_rate.max(44_100);
                     self.engine_dsp_ms = status.reported_latency_ms;
                     self.last_error = status.last_error;
+                    self.last_notice = status.last_notice;
                 }
                 ControlEvent::DevicesScanned(devs) => {
                     self.ctrl_busy = false;
@@ -517,6 +531,17 @@ impl HkmNativeConsoleApp {
                 // number — capture cushion changes and rail lookahead included).
                 let status = self.engine.status();
                 self.engine_dsp_ms = status.reported_latency_ms;
+                // Live banner refresh: follow engine-side message changes, but
+                // never resurrect a banner the operator explicitly dismissed
+                // (only a NEW message re-shows it).
+                if status.last_error != self.last_error_src {
+                    self.last_error_src = status.last_error.clone();
+                    self.last_error = status.last_error;
+                }
+                if status.last_notice != self.last_notice_src {
+                    self.last_notice_src = status.last_notice.clone();
+                    self.last_notice = status.last_notice;
+                }
                 if let Some(rm) = status.render_mode.as_deref() {
                     if !rm.is_empty() {
                         self.render_mode = rm.to_string();
@@ -1515,6 +1540,32 @@ impl eframe::App for HkmNativeConsoleApp {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if console_tactile_button(ui, "DISMISS", false, ACCENT_CRIMSON, false).clicked() {
                                             self.last_error = None;
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(5.0);
+                    }
+                    // Amber operator notices — EXPECTED operational states
+                    // (NOT errors): e.g. a parked input waiting for its card's
+                    // single HDAudio recording bus (Xonar DGX class).
+                    if let Some(notice) = self.last_notice.clone() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(255, 180, 40, 22))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("AUDIO INFO: {notice}"))
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(ACCENT_AMBER),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if console_tactile_button(ui, "DISMISS", false, ACCENT_AMBER, false).clicked() {
+                                            self.last_notice = None;
                                         }
                                     });
                                 });

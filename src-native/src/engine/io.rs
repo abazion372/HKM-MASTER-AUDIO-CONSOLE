@@ -28,7 +28,7 @@ use super::params::{EngineConfig, EngineDeviceInfo};
 use rubato::{Resampler, SincFixedIn};
 #[cfg(windows)]
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
@@ -144,17 +144,21 @@ pub struct CaptureHandle {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     consumer: Option<rtrb::Consumer<(f32, f32)>>,
-    /// Device-side latency estimate (ms), published at feed open time from the
-    /// endpoint mode + buffer/period sizes + resampler path.
-    pub device_latency_ms: u32,
+    /// Live device-side latency estimate (ms), updated by the feed thread on
+    /// every successful open (initial, reconnect or post-park takeover).
+    pub device_latency_ms: Arc<AtomicU32>,
+    /// True while this feed is parked waiting for its card's single
+    /// recording bus to free (HDAudio-class mux arbitration).
+    pub parked: Arc<AtomicBool>,
 }
 
 pub struct CaptureWorker {
     pub binding_id: String,
     pub consumer: Option<rtrb::Consumer<(f32, f32)>>,
-    /// Device-side latency estimate (ms) carried into the render thread for
-    /// per-strip input-latency telemetry.
-    pub device_latency_ms: u32,
+    /// Live device-side latency estimate (ms), thread-updated.
+    pub device_latency_ms: Arc<AtomicU32>,
+    /// True while this feed is parked waiting for its card's capture bus.
+    pub parked: Arc<AtomicBool>,
 }
 
 impl CaptureHandle {
@@ -170,7 +174,8 @@ impl CaptureHandle {
         CaptureWorker {
             binding_id: self.binding_id.clone(),
             consumer: self.consumer.take(),
-            device_latency_ms: self.device_latency_ms,
+            device_latency_ms: self.device_latency_ms.clone(),
+            parked: self.parked.clone(),
         }
     }
 }
@@ -637,6 +642,279 @@ fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
 }
 
 // ---------------------------------------------------------------------------
+// Single-Capture-Bus arbitration for HDAudio-class muxed cards
+// ---------------------------------------------------------------------------
+//
+// ROOT CAUSE this eliminates: legacy HDAudio codecs (ASUS Xonar DGX / C-Media
+// CMI878x, onboard Realtek, Conexant...) expose MULTIPLE capture endpoints
+// (Microphone, Line In, Aux, Wave, Stereo Mix, What U Hear...) that are ALL
+// bridged onto the codec's SINGLE hardware ADC capture pin. The Windows audio
+// engine can hold only ONE of those endpoints open at a time — opening a
+// second endpoint of the SAME card fails every shared AND exclusive
+// `IAudioClient::Initialize` with `AUDCLNT_E_DEVICE_IN_USE` (0x8889000A).
+//
+// Before this fix HKM enumerated every endpoint into its own console strip and
+// opened ALL of them at once: the app itself was the "device in exclusive use
+// by another app" its error banner blamed! The self-healing reconnect loop
+// then retried forever, re-spamming the red banner every backoff cycle.
+//
+// The fix: one active feed per physical card bus. Sibling strips park with a
+// clean amber notice (NOT a red error) and take over automatically the moment
+// the active source releases the bus (unbind, stream loss or teardown).
+// Multi-stream drivers (VB-CABLE, NDI Webcam Tools, MOTU/RME-class interfaces)
+// are intentionally NOT arbitrated — see `mux_capture_group_key`.
+
+/// Classic HDAudio mux-source endpoint names: capture endpoints that hardware
+/// bridges onto the codec's single ADC pin. Matched as word-boundary prefixes
+/// of the source part of the friendly name (the words before the
+/// parenthesized adapter name).
+pub(crate) const MUX_CAPTURE_SOURCES: [&str; 13] = [
+    "microphone",
+    "mic",
+    "front mic",
+    "front panel mic",
+    "rear mic",
+    "rear panel mic",
+    "internal mic",
+    "external mic",
+    "line in",
+    "line-in",
+    "stereo mix",
+    "aux",
+    "wave",
+];
+
+/// Longer mux-source names (full-card capture mixes of the same single pin).
+const MUX_CAPTURE_SOURCES_LONG: [&str; 2] = ["what u hear", "wave out mix"];
+
+/// `low` starts with `w` at a word boundary (exact match, or followed by a
+/// space / digit — e.g. "microphone 2", "stereo mix 2").
+fn starts_at_word_boundary(low: &str, w: &str) -> bool {
+    match low.strip_prefix(w) {
+        Some(rest) => rest.is_empty() || rest.starts_with(' ') || rest.starts_with(|c: char| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// True when the endpoint source name (e.g. "Line In", "Stereo Mix", "Aux")
+/// is a classic hardware-muxed capture source of an HDAudio-class codec.
+/// Console aux buses ("Aux Send...") never match.
+fn is_mux_source_name(source: &str) -> bool {
+    let low = source.trim().to_ascii_lowercase();
+    if low.is_empty() || low == "aux send" || low == "aux sends" {
+        return false;
+    }
+    MUX_CAPTURE_SOURCES
+        .iter()
+        .chain(MUX_CAPTURE_SOURCES_LONG.iter())
+        .any(|&w| starts_at_word_boundary(&low, w))
+}
+
+/// Extract the parenthesized adapter suffix of a Windows endpoint friendly
+/// name as the capture-bus group key: "Line In (ASUS Xonar DGX Audio Device)"
+/// → "asus xonar dgx audio device". Windows' duplicate-instance numbering
+/// ("Microphone (2- USB Audio Device)") is deliberately KEPT — two identical
+/// USB microphones are two physical devices with independent capture pins,
+/// and must never be merged into one arbitration group. Returns None when
+/// the label has no `(adapter)` suffix.
+fn adapter_suffix_key(label: &str) -> Option<String> {
+    let l = label.trim();
+    let close = l.rfind(')')?;
+    let open = l[..close].rfind('(')?;
+    let adapter = l[open + 1..close].trim();
+    if adapter.is_empty() {
+        return None;
+    }
+    Some(adapter.to_ascii_lowercase())
+}
+
+/// Classify a capture endpoint friendly name (e.g. "Aux (ASUS Xonar DGX
+/// Audio Device)") into a physical-card capture-bus group. Returns
+/// `Some(group_key)` ONLY for classic HDAudio muxed sources — multiple such
+/// endpoints on the same adapter share ONE hardware capture pin and can never
+/// run simultaneously. Deliberately returns `None` for multi-stream drivers
+/// (each "Webcam N (NDI Webcam Tools)" endpoint is an independent virtual
+/// device, "CABLE Output (VB-Audio Virtual Cable)" is a single endpoint) and
+/// for pro interfaces whose per-channel endpoints all open in parallel.
+pub fn mux_capture_group_key(label: &str) -> Option<String> {
+    let l = label.trim();
+    let close = l.rfind(')')?;
+    let open = l[..close].rfind('(')?;
+    let source = l[..open].trim();
+    if source.is_empty() {
+        return None;
+    }
+    if !is_mux_source_name(source) {
+        return None;
+    }
+    adapter_suffix_key(l)
+}
+
+/// Preference rank for choosing WHICH muxed source of a card becomes the
+/// active one when several strips of the same card bus are bound (lower =
+/// more preferred). PA/broadcast priority: full-card capture mixes first,
+/// then microphones, then analog line sources. Ties are broken by strip
+/// order in `plan_capture_buses`.
+pub fn mux_source_preference(label: &str) -> u32 {
+    let l = label.trim().to_ascii_lowercase();
+    if l.starts_with("stereo mix") || l.starts_with("what u hear") || l.starts_with("wave out mix")
+    {
+        0
+    } else if l.starts_with("wave") {
+        1
+    } else if l.starts_with("microphone") || l.starts_with("front mic") || l.starts_with("front panel mic")
+        || l.starts_with("rear mic") || l.starts_with("rear panel mic")
+        || l.starts_with("internal mic") || l.starts_with("external mic")
+        || l == "mic" || l.starts_with("mic ")
+    {
+        2
+    } else if l.starts_with("line in") || l.starts_with("line-in") {
+        3
+    } else {
+        4
+    }
+}
+
+/// Arbitration slot for ONE physical card's single hardware capture bus.
+/// Shared by every capture feed whose endpoint belongs to the same
+/// `mux_capture_group_key`. Pure std (no WASAPI) so the semantics are fully
+/// unit-testable on every platform.
+pub struct CaptureBus {
+    inner: std::sync::Mutex<CaptureBusState>,
+}
+
+struct CaptureBusState {
+    holder: Option<String>,
+    holder_label: Option<String>,
+}
+
+impl CaptureBus {
+    pub fn new() -> Self {
+        CaptureBus {
+            inner: std::sync::Mutex::new(CaptureBusState {
+                holder: None,
+                holder_label: None,
+            }),
+        }
+    }
+
+    /// Claim the card's single capture bus if free. Returns false when
+    /// another feed already holds it.
+    pub fn try_claim(&self, binding_id: &str, label: &str) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.holder.is_some() {
+            return false;
+        }
+        st.holder = Some(binding_id.to_string());
+        st.holder_label = Some(label.to_string());
+        true
+    }
+
+    /// Release the bus (no-op when another binding holds it).
+    pub fn release(&self, binding_id: &str) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.holder.as_deref() == Some(binding_id) {
+            st.holder = None;
+            st.holder_label = None;
+        }
+    }
+
+    /// Friendly name of the current holder, if any (for park notices).
+    pub fn holder_label(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .holder_label
+            .clone()
+    }
+
+    /// True when `binding_id` currently holds the bus.
+    pub fn is_holder(&self, binding_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .holder
+            .as_deref()
+            == Some(binding_id)
+    }
+}
+
+impl Default for CaptureBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Clear this feed's park notice (only notices naming `label`).
+/// Used by the (Windows) capture feed threads; `test` keeps it buildable
+/// for the Linux test runner.
+#[cfg(any(windows, test))]
+fn clear_park_notice(plane: &ControlPlane, label: &str) {
+    plane.set_status(|st| {
+        if st
+            .last_notice
+            .as_deref()
+            .is_some_and(|n| n.contains(label))
+        {
+            st.last_notice = None;
+        }
+    });
+}
+
+/// RAII bus lease owned by ONE capture feed thread: releases the card's
+/// recording bus on every exit path (graceful stop, early return and even a
+/// panic unwind inside the feed thread), so parked siblings can take over.
+/// Crate-visible for the arbitration unit tests (engine::tests).
+#[cfg(any(windows, test))]
+pub(crate) struct BusGuard {
+    bus: Option<std::sync::Arc<CaptureBus>>,
+    binding: String,
+    held: std::cell::Cell<bool>,
+}
+
+#[cfg(any(windows, test))]
+impl BusGuard {
+    /// Create a guard for a (possibly absent) card bus and binding id.
+    pub(crate) fn new(bus: Option<std::sync::Arc<CaptureBus>>, binding: &str) -> Self {
+        BusGuard {
+            bus,
+            binding: binding.to_string(),
+            held: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Claim through the guard: records the lease on success.
+    pub(crate) fn claim(&self, bus: &CaptureBus, binding: &str, label: &str) -> bool {
+        if bus.try_claim(binding, label) {
+            self.held.set(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release the lease (returns true when this guard actually held it).
+    pub(crate) fn release_if_held(&self, bus: &CaptureBus) -> bool {
+        if self.held.get() {
+            bus.release(&self.binding);
+            self.held.set(false);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for BusGuard {
+    fn drop(&mut self) {
+        if let Some(bus) = self.bus.as_ref() {
+            self.release_if_held(bus);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Low-latency WASAPI Period Alignment & Error Diagnostics
 // ---------------------------------------------------------------------------
 
@@ -679,7 +957,12 @@ pub(crate) fn describe_wasapi_hresult(raw: &str) -> String {
     } else if low.contains("88890008") {
         "Driver rejected the requested sample rate/bit format — set the card's Windows Sound 'Default Format' to 2-channel 48 kHz (or use 'Listen' off) and retry; HKM will also try exclusive mode as a last resort"
     } else if low.contains("8889000a") {
-        "Device in exclusive use by another app — uncheck Exclusive Mode in Windows Sound and close other audio apps using this input"
+        // Truthful diagnosis: on HDAudio-class cards (Xonar DGX / C-Media, onboard
+        // Realtek...) ALL recording endpoints share ONE hardware capture pin, so
+        // ANY other holder — another HKM strip on the same card (auto-parked by
+        // the capture-bus arbitrator) or any external app in exclusive mode —
+        // occupies the whole card's recording bus.
+        "Recording bus busy — this card (Xonar DGX / HDAudio class) exposes ONE recording stream: another strip on this card (HKM parks siblings automatically) or another app (e.g. OBS in exclusive mode) is holding it. Free the other capture or pick a different input"
     } else if low.contains("8889000e") {
         "Exclusive mode disabled by Windows policy (Group Policy 'Allow Exclusive Mode') — enable it in Sound > Advanced or keep using shared mode"
     } else if low.contains("8889000f") {
@@ -1781,6 +2064,8 @@ pub fn start_capture(
     target_pid: Option<u32>,
     engine_rate: u32,
     plane: Arc<ControlPlane>,
+    capture_bus: Option<Arc<CaptureBus>>,
+    bus_rank: u32,
 ) -> Result<CaptureHandle, String> {
     let cap_capacity = (engine_rate.max(44_100) as usize) * 2; // 2 s ring
     let (mut prod, cons) = rtrb::RingBuffer::new(cap_capacity);
@@ -1788,7 +2073,21 @@ pub fn start_capture(
     let stop2 = stop.clone();
     let ep_clone = endpoint_id.clone();
     let label_clone = label.clone();
+    let device_latency = Arc::new(AtomicU32::new(0));
+    let device_latency_thread = device_latency.clone();
+    let parked = Arc::new(AtomicBool::new(false));
+    let parked_thread = parked.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+    // Hardware capture-pin arbitration applies ONLY to real capture endpoints —
+    // loopback (render-device tap) and process-loopback feeds never contend
+    // for an HDAudio codec's single ADC mux pin.
+    let capture_bus = if loopback || process_loopback {
+        None
+    } else {
+        capture_bus
+    };
+    let bus_binding = binding_id.clone();
+    let bus_label = label.clone();
 
     let join = std::thread::Builder::new()
         .name(format!("hkm-cap-{}", label.chars().take(18).collect::<String>()))
@@ -1797,6 +2096,51 @@ pub fn start_capture(
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let _mmcss = MmcssGuard::enter_pro_audio();
                 let _ = wasapi::initialize_mta();
+
+                // ---- Single-capture-bus arbitration (Xonar DGX / HDAudio) ----
+                // Claim the card's ONE recording bus before opening anything.
+                // Rank 0 (the preferred source) claims immediately; higher
+                // ranks stagger their first claim so the preferred source
+                // deterministically wins. Sibling feeds park with ONE quiet
+                // amber notice (no red banner spam!) and poll every 2 s,
+                // taking over automatically the moment the bus frees.
+                let bus_guard = BusGuard::new(capture_bus.clone(), &bus_binding);
+                if let Some(bus) = bus_guard.bus.as_ref() {
+                    if bus_rank > 0 {
+                        // Head start for the preferred source: 300 ms + rank.
+                        sleep_interruptible(&stop2, 300 + bus_rank as u64 * 250);
+                    }
+                    if stop2.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !bus_guard.claim(bus, &bus_binding, &bus_label) {
+                        // Parked at startup: unblock start_capture immediately
+                        // (the feed is alive and waiting, NOT failed!) and hold
+                        // here until the card's bus frees.
+                        parked_thread.store(true, Ordering::Release);
+                        let holder = bus.holder_label().unwrap_or_else(|| "another input".into());
+                        plane.set_status(|st| {
+                            st.last_notice = Some(format!(
+                                "Input '{label_clone}' PARKED — '{holder}' owns this card's single recording bus (Xonar DGX / HDAudio class); auto-switches when free"
+                            ));
+                        });
+                        let _ = ready_tx.send(Ok(0));
+                        loop {
+                            if stop2.load(Ordering::Acquire) {
+                                return;
+                            }
+                            sleep_interruptible(&stop2, 2000);
+                            if bus_guard.claim(bus, &bus_binding, &bus_label) {
+                                break;
+                            }
+                        }
+                        parked_thread.store(false, Ordering::Release);
+                        if stop2.load(Ordering::Acquire) {
+                            return;
+                        }
+                        clear_park_notice(&plane, &label_clone);
+                    }
+                }
 
                 let initial = if process_loopback {
                     open_process_loopback(target_pid, engine_rate)
@@ -1814,6 +2158,7 @@ pub fn start_capture(
                 let mut stream_opt: Option<OpenStream> = match initial {
                     Ok(s) => {
                         let est = estimate_device_latency_ms(&s, engine_rate);
+                        device_latency_thread.store(est, Ordering::Relaxed);
                         let _ = ready_tx.send(Ok(est));
                         Some(s)
                     }
@@ -1831,6 +2176,7 @@ pub fn start_capture(
                     }
                 };
                 let mut backoff_ms = 150u64;
+                let mut open_fail_streak = 0u32;
                 let mut raw: Vec<u8> = Vec::with_capacity(4096 * 8);
                 let mut stereo: Vec<(f32, f32)> = Vec::with_capacity(4096);
 
@@ -1849,11 +2195,17 @@ pub fn start_capture(
                             };
                             match opened {
                                 Ok(s) => {
+                                    open_fail_streak = 0;
+                                    device_latency_thread.store(
+                                        estimate_device_latency_ms(&s, target_rate),
+                                        Ordering::Relaxed,
+                                    );
                                     plane.recovery_count.fetch_add(1, Ordering::Relaxed);
                                     plane.set_status(|st| st.last_error = None);
                                     s
                                 }
                                 Err(err) => {
+                                    open_fail_streak += 1;
                                     eprintln!(
                                         "[hkm-audio] capture '{}' reconnect failed: {err}; retry in {backoff_ms}ms",
                                         label_clone
@@ -1863,6 +2215,38 @@ pub fn start_capture(
                                     });
                                     sleep_interruptible(&stop2, backoff_ms);
                                     backoff_ms = (backoff_ms * 2).min(1200);
+                                    // Bus takeover: a persistently unavailable
+                                    // holder must not starve its siblings on the
+                                    // same card — after 3 consecutive open
+                                    // failures, release the bus, cool down 5 s
+                                    // (siblings poll every 2 s and grab it), and
+                                    // only re-claim afterwards.
+                                    if open_fail_streak >= 3 {
+                                        if let Some(bus) = bus_guard.bus.as_ref() {
+                                            if bus_guard.release_if_held(bus) {
+                                                plane.set_status(|st| {
+                                                    st.last_notice = Some(format!(
+                                                        "Input '{label_clone}' unavailable — released the card's recording bus; another input takes over when it frees"
+                                                    ));
+                                                });
+                                                parked_thread.store(true, Ordering::Release);
+                                                sleep_interruptible(&stop2, 5000);
+                                                loop {
+                                                    if stop2.load(Ordering::Acquire) {
+                                                        return;
+                                                    }
+                                                    if bus_guard.claim(bus, &bus_binding, &bus_label) {
+                                                        break;
+                                                    }
+                                                    sleep_interruptible(&stop2, 2000);
+                                                }
+                                                parked_thread.store(false, Ordering::Release);
+                                                clear_park_notice(&plane, &label_clone);
+                                                open_fail_streak = 0;
+                                                backoff_ms = 150;
+                                            }
+                                        }
+                                    }
                                     continue;
                                 }
                             }
@@ -2014,13 +2398,14 @@ pub fn start_capture(
         .map_err(|e| e.to_string())?;
 
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(Ok(device_latency_ms)) => Ok(CaptureHandle {
+        Ok(Ok(_)) => Ok(CaptureHandle {
             binding_id,
             label,
             stop,
             join: Some(join),
             consumer: Some(cons),
-            device_latency_ms,
+            device_latency_ms: device_latency,
+            parked,
         }),
         Ok(Err(e)) => {
             stop.store(true, Ordering::Release);
@@ -2045,6 +2430,8 @@ pub fn start_capture(
     _target_pid: Option<u32>,
     _engine_rate: u32,
     _plane: Arc<ControlPlane>,
+    _capture_bus: Option<Arc<CaptureBus>>,
+    _bus_rank: u32,
 ) -> Result<CaptureHandle, String> {
     Err("native audio requires Windows".into())
 }
@@ -2584,7 +2971,7 @@ pub fn start_primary(
                                         dst.extend_from_slice(&feed_bufs[fi]);
                                         filled_mask[si] = true;
                                         // Per-strip input latency telemetry: live ring
-                                        // occupancy + device-side open-time estimate.
+                                        // occupancy + live device-side estimate.
                                         let ring_ms = if fi < super::control::MAX_FEEDS {
                                             f32::from_bits(
                                                 plane.meters.feed_latency_ms[fi]
@@ -2594,13 +2981,27 @@ pub fn start_primary(
                                             0.0
                                         };
                                         plane.meters.strips.latency_ms[si].store(
-                                            f32::to_bits(ring_ms + feeds[fi].device_latency_ms as f32),
+                                            f32::to_bits(
+                                                ring_ms
+                                                    + feeds[fi]
+                                                        .device_latency_ms
+                                                        .load(Ordering::Relaxed)
+                                                        as f32,
+                                            ),
+                                            Ordering::Relaxed,
+                                        );
+                                        // Parked chip: this feed is waiting for its
+                                        // card's single HDAudio recording bus.
+                                        plane.meters.strips.parked[si].store(
+                                            feeds[fi].parked.load(Ordering::Relaxed),
                                             Ordering::Relaxed,
                                         );
                                     }
                                     None => {
                                         plane.meters.strips.latency_ms[si]
                                             .store(f32::to_bits(0.0), Ordering::Relaxed);
+                                        plane.meters.strips.parked[si]
+                                            .store(false, Ordering::Relaxed);
                                     }
                                 }
                             }

@@ -202,6 +202,10 @@ pub struct StripMeters {
     /// EMA-smoothed (max live input latency − own live input latency). Published
     /// by the render thread so the console UI can show "+AUTO x.xms" chips.
     pub align_ms: [AtomicU32; MAX_STRIPS],
+    /// True while this strip's capture feed is parked waiting for its card's
+    /// single HDAudio recording bus (Xonar DGX / C-Media class arbitration) —
+    /// the UI shows a PARKED chip instead of a misleading 0.0 ms latency.
+    pub parked: [AtomicBool; MAX_STRIPS],
     pub active: [AtomicBool; MAX_STRIPS],
     pub count: AtomicU32,
     pub strip_ids: std::sync::Mutex<Vec<String>>,
@@ -216,6 +220,7 @@ impl StripMeters {
             noise_floor_db: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(-96.0))),
             latency_ms: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(0.0))),
             align_ms: std::array::from_fn(|_| AtomicU32::new(f32_to_bits(0.0))),
+            parked: std::array::from_fn(|_| AtomicBool::new(false)),
             active: std::array::from_fn(|_| AtomicBool::new(false)),
             count: AtomicU32::new(0),
             strip_ids: std::sync::Mutex::new(Vec::new()),

@@ -1402,6 +1402,10 @@ pub struct EngineStatus {
     pub align_anchor_ms: f32,
     pub callback_stats: CallbackStats,
     pub last_error: Option<String>,
+    /// Non-error operator notices (amber, not red): expected operational
+    /// conditions like a parked capture input waiting for its card's single
+    /// HDAudio recording bus (Xonar DGX class capture-pin arbitration).
+    pub last_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Default)]
