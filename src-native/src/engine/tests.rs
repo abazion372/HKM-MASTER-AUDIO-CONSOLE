@@ -4606,6 +4606,213 @@ fn audit_wasapi_period_alignment_and_hresult_diagnostics() {
 }
 
 // ---------------------------------------------------------------------------
+// Capture Endpoint Health Supervisor (2.8.1) — symbol table, classification,
+// probe schedule, structured failure text, ghost-instance merge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audclnt_symbols_decode_official_names() {
+    use super::io::{audclnt_symbol, hresult_name};
+    for (hr, sym) in [
+        (0x8889_0001u32, "AUDCLNT_E_NOT_INITIALIZED"),
+        (0x8889_0003, "AUDCLNT_E_WRONG_ENDPOINT_TYPE"),
+        (0x8889_0004, "AUDCLNT_E_DEVICE_INVALIDATED"),
+        (0x8889_0008, "AUDCLNT_E_UNSUPPORTED_FORMAT"),
+        (0x8889_000A, "AUDCLNT_E_DEVICE_IN_USE"),
+        (0x8889_000F, "AUDCLNT_E_ENDPOINT_CREATE_FAILED"),
+        (0x8889_0010, "AUDCLNT_E_SERVICE_NOT_RUNNING"),
+        (0x8889_0017, "AUDCLNT_E_CPUUSAGE_EXCEEDED"),
+        (0x8889_0019, "AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED"),
+        (0x8889_0026, "AUDCLNT_E_RESOURCES_INVALIDATED"),
+        (0x8889_0027, "AUDCLNT_E_RAW_MODE_UNSUPPORTED"),
+    ] {
+        assert_eq!(audclnt_symbol(hr as i32), Some(sym), "0x{hr:08X}");
+    }
+    assert_eq!(audclnt_symbol(0x8889_0099u32 as i32), None);
+    // Full 8-digit rendering, never the ambiguous truncated "0x888900".
+    let busy = hresult_name(Some(0x8889_000Au32 as i32));
+    assert!(busy.contains("AUDCLNT_E_DEVICE_IN_USE"), "{busy}");
+    assert!(busy.contains("0x8889000A"), "full 8-digit code required, got {busy}");
+}
+
+#[test]
+fn supervisor_classifies_failure_codes() {
+    use super::io::{classify_open_failure, OpenFailClass};
+    assert_eq!(classify_open_failure(Some(0x8889_000Au32 as i32), ""), OpenFailClass::Busy);
+    for hr in [
+        0x8889_0004u32,
+        0x8889_000F,
+        0x8889_0010,
+        0x8889_0017,
+        0x8889_0026,
+    ] {
+        assert_eq!(
+            classify_open_failure(Some(hr as i32), ""),
+            OpenFailClass::Transient,
+            "0x{hr:08X}"
+        );
+    }
+    for hr in [
+        0x8889_0008u32,
+        0x8889_0003,
+        0x8889_0009,
+        0x8889_0019,
+        0x8889_0027,
+    ] {
+        assert_eq!(
+            classify_open_failure(Some(hr as i32), ""),
+            OpenFailClass::Hard,
+            "0x{hr:08X}"
+        );
+    }
+    // Text-only classification (device-state gate text, activation failures).
+    assert_eq!(
+        classify_open_failure(None, "Recording bus busy (in use)"),
+        OpenFailClass::Busy
+    );
+    assert_eq!(
+        classify_open_failure(None, "Audio service is not running yet"),
+        OpenFailClass::Transient
+    );
+    assert_eq!(
+        classify_open_failure(None, "'X' is DISABLED in Windows Sound settings"),
+        OpenFailClass::Hard
+    );
+}
+
+#[test]
+fn supervisor_probe_schedule_backs_off_and_recovers() {
+    use super::io::{OpenFailClass, ProbeSchedule};
+    // Hard rejection: 5 s -> 10 s -> 20 s -> 40 s -> 80 s -> 160 s (cap).
+    let mut s = ProbeSchedule::new(OpenFailClass::Hard);
+    assert_eq!(s.next_delay(), 5_000);
+    assert_eq!(s.next_delay(), 10_000);
+    assert_eq!(s.next_delay(), 20_000);
+    assert_eq!(s.next_delay(), 40_000);
+    assert_eq!(s.next_delay(), 80_000);
+    assert_eq!(s.next_delay(), 160_000);
+    assert_eq!(s.next_delay(), 160_000, "hard quarantine caps at 160 s");
+    // A probe succeeded but the full open still failed: eager restart.
+    s.restart_after_probe();
+    assert_eq!(s.next_delay(), 5_000);
+    // Busy recording bus: flat cadence, never grows.
+    let mut b = ProbeSchedule::new(OpenFailClass::Busy);
+    assert_eq!(b.next_delay(), 2_500);
+    assert_eq!(b.next_delay(), 2_500);
+    assert_eq!(b.next_delay(), 2_500);
+    b.restart_after_probe();
+    assert_eq!(b.next_delay(), 2_500);
+}
+
+#[test]
+fn capture_failure_banners_and_traces_are_precise() {
+    use super::io::{
+        capture_banner_text, quarantine_notice_text, CaptureOpenFailure, OpenFailClass,
+    };
+    let f = CaptureOpenFailure {
+        last_err: "Windows returned an error: 0x8889000A".into(),
+        last_hr: Some(0x8889_000Au32 as i32),
+        trace: vec![
+            ("open-01", Some(0x8889_0027u32 as i32)),
+            ("open-02", Some(0x8889_0008u32 as i32)),
+            ("open-03", Some(0x8889_000Au32 as i32)),
+        ],
+    };
+    assert_eq!(
+        f.trace_line(),
+        "open-01=0x88890027, open-02=0x88890008, open-03=0x8889000A"
+    );
+    let banner = capture_banner_text("Aux (ASUS Xonar DGX Audio Device)", &f);
+    assert!(banner.contains("all 3 open modes rejected"), "{banner}");
+    assert!(banner.contains("AUDCLNT_E_DEVICE_IN_USE"), "{banner}");
+    assert!(banner.contains("0x8889000A"), "{banner}");
+    assert!(banner.to_ascii_lowercase().contains("recording bus busy"), "{banner}");
+
+    // State-gate failures (no trace) render the plain truthful text.
+    let g = CaptureOpenFailure {
+        last_err: "'X' is DISABLED in Windows Sound settings".into(),
+        last_hr: None,
+        trace: Vec::new(),
+    };
+    let plain = capture_banner_text("Microphone (X)", &g);
+    assert!(plain.contains("DISABLED in Windows Sound settings"), "{plain}");
+    assert!(plain.starts_with("Capture 'Microphone (X)':"), "{plain}");
+
+    // Quarantine notices name the holder when known.
+    let n1 = quarantine_notice_text(
+        "Wave (Xonar)",
+        OpenFailClass::Busy,
+        Some("Stereo Mix (Xonar)"),
+    );
+    assert!(n1.contains("PARKED") && n1.contains("Stereo Mix (Xonar)"), "{n1}");
+    let n2 = quarantine_notice_text("Wave (Xonar)", OpenFailClass::Busy, None);
+    assert!(n2.contains("PARKED") && n2.contains("another app"), "{n2}");
+    let n3 = quarantine_notice_text("Wave (Xonar)", OpenFailClass::Hard, None);
+    assert!(n3.contains("offline") && n3.contains("auto-recovering"), "{n3}");
+}
+
+#[test]
+fn ghost_numbered_xonar_instances_merge_into_one_bus() {
+    use super::io::strip_adapter_numbering;
+    // Adapter-numbering normalization (idempotent on un-numbered keys).
+    assert_eq!(
+        strip_adapter_numbering("2- asus xonar dgx audio device"),
+        "asus xonar dgx audio device"
+    );
+    assert_eq!(
+        strip_adapter_numbering("asus xonar dgx audio device"),
+        "asus xonar dgx audio device"
+    );
+    assert_eq!(strip_adapter_numbering("3- usb audio device"), "usb audio device");
+
+    use super::NativeEngine;
+    // Windows ghost-instanced the SAME physical Xonar DGX: some endpoints kept
+    // the original adapter suffix, others got "2-" numbering. Before 2.8.1 the
+    // two key families split into two arbitration groups that both opened the
+    // card's ONE recording pin and collided forever (0x8889000A loop).
+    let devices = vec![
+        fake_capture_device("ep-x-mic", "Microphone (ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-x-line", "Line In (ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-x-stereo2", "Stereo Mix (2- ASUS Xonar DGX Audio Device)"),
+        fake_capture_device("ep-usb-a", "Microphone (2- USB Audio Device)"),
+        fake_capture_device("ep-usb-b", "Microphone (3- USB Audio Device)"),
+    ];
+    let cfg = EngineConfig {
+        channels: ["ep-x-mic", "ep-x-line", "ep-x-stereo2", "ep-usb-a", "ep-usb-b"]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| InputChannel {
+                id: format!("ch-{}", i + 1),
+                hardware_input_id: Some((*b).into()),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let plan = NativeEngine::plan_capture_buses(&cfg, &devices, &HashMap::new());
+    // All three Xonar endpoints share ONE bus (ghost instances merged)...
+    let xonar_buses = [
+        plan.bindings["ep-x-mic"].0.clone(),
+        plan.bindings["ep-x-line"].0.clone(),
+        plan.bindings["ep-x-stereo2"].0.clone(),
+    ];
+    assert!(
+        Arc::ptr_eq(&xonar_buses[0], &xonar_buses[1])
+            && Arc::ptr_eq(&xonar_buses[1], &xonar_buses[2]),
+        "ghost-numbered Xonar endpoints must share one capture bus"
+    );
+    // ...with the PA-preferred Stereo Mix rank 0.
+    assert_eq!(plan.bindings["ep-x-stereo2"].1, 0);
+    assert!(plan.bindings["ep-x-mic"].1 > 0 && plan.bindings["ep-x-line"].1 > 0);
+    // Two identical USB microphones are never merged: each stays a lone
+    // endpoint (independent capture pins, no arbitration needed).
+    assert!(
+        !plan.bindings.contains_key("ep-usb-a") && !plan.bindings.contains_key("ep-usb-b"),
+        "lone USB mic endpoints must never be arbitrated"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Xonar DGX capture-bus arbitration (single HDAudio recording pin)
 // ---------------------------------------------------------------------------
 

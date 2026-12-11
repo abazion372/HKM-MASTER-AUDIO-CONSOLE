@@ -126,6 +126,37 @@ the moment the driver accepts a stream. Transient `AUDCLNT_E_*` classes
 (device-in-use, invalidated, endpoint-not-ready, service-not-running, CPU
 usage, buffer alignment, resources invalidated) are retried automatically.
 
+## Capture Endpoint Health Supervisor (v2.8.1)
+
+The v2.7.0 ladder + v2.8.0 arbitration assumed every open failure was
+transient contention. A PERMANENTLY rejected endpoint (broken C-Media mux
+path, ghost "2-" endpoint instance, endpoint disabled after a driver
+reinstall) therefore re-attempted the whole ladder every backoff cycle
+forever — re-setting the red banner every ~1.2 s and hammering the driver
+with ~25 `Initialize` calls per attempt. v2.8.1 replaces that policy with a
+health supervisor so that NO failure class can ever produce a banner loop:
+
+- **Failure classification** (official `audiosessionerror.h` values):
+  `AUDCLNT_E_DEVICE_IN_USE` → *Busy* (flat 2.5 s probing); device
+  invalidated / service warming up / CPU quota → *Transient* (≤ 8 quick
+  retries); everything else → *Hard* (the whole ladder — including the
+  device's own mix format in plain shared polling — was rejected).
+- **ONE red banner per failure episode** with the full per-stage summary:
+  `all 18 open modes rejected — last AUDCLNT_E_DEVICE_IN_USE (0x8889000A)`
+  + the actionable hint. During quarantine the operator sees a single amber
+  `AUDIO INFO` notice ("offline — auto-recovering in the background").
+- **Quarantine with exponential probing** (5 s → 160 s cap): each cycle
+  fires ONE cheap shared-mode mix-format `Initialize` (never the full
+  ladder). Probe success → bus claim → full open → recovery notice.
+- **Immediate bus release on hard failure:** healthy siblings take the
+  card's recording pin within one 2 s park poll.
+- **Device-state gate:** Disabled / NotPresent / Unplugged endpoints fail
+  with the exact Windows-Settings remedy instead of a cryptic code.
+- **Diagnostics file:** every episode start, class change and recovery is
+  appended to `%APPDATA%\HKM Audio System\capture-diagnostics.log` with the
+  full per-stage HRESULT trace — full 8-digit codes + official
+  `AUDCLNT_E_*` names. Attach this file to any capture report.
+
 If an input reports `exclusive` capture mode, that endpoint is locked to HKM
 while bound (expected on Xonar-class hardware); unbind the input to release
 it for other apps.

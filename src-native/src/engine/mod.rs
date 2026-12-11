@@ -998,8 +998,8 @@ impl NativeEngine {
         devices: &[EngineDeviceInfo],
         existing: &HashMap<String, Arc<io::CaptureBus>>,
     ) -> CaptureBusPlan {
-        // group_key → (binding, source preference, strip order), deduped by binding.
-        let mut groups: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
+        // group_key → (binding, source preference, strip order, label), deduped by binding.
+        let mut groups: HashMap<String, Vec<(String, u32, usize, String)>> = HashMap::new();
         for (order, ch) in cfg.channels.iter().enumerate() {
             let bind = ch
                 .hardware_input_id
@@ -1027,8 +1027,54 @@ impl NativeEngine {
             };
             let pref = io::mux_source_preference(&dev.label);
             let members = groups.entry(key).or_default();
-            if !members.iter().any(|(b, _, _)| b == bind) {
-                members.push((bind.to_string(), pref, order));
+            if !members.iter().any(|(b, _, _, _)| b == bind) {
+                members.push((bind.to_string(), pref, order, dev.label.clone()));
+            }
+        }
+
+        // ---- Ghost-instance merge (2.8.1) ---------------------------------
+        // Windows re-enumerates a card as a "2-/3-" duplicate after driver
+        // reinstalls and ghost-device leftovers: "Microphone (ASUS Xonar DGX
+        // Audio Device)" and "Stereo Mix (2- ASUS Xonar DGX Audio Device)"
+        // then carry DIFFERENT adapter keys — splitting ONE physical card into
+        // two arbitration groups that both open the card's single recording
+        // pin and collide forever (AUDCLNT_E_DEVICE_IN_USE red-banner loop).
+        // Merge numbered variants of the same adapter ONLY when the merged
+        // members expose ≥2 DISTINCT classic mux sources (the HDAudio-codec
+        // signature): two identical USB microphones
+        // ("Microphone (2- USB Audio Device)") expose ONE source name and are
+        // never merged — they have independent capture pins.
+        {
+            let mut norm_index: HashMap<String, Vec<String>> = HashMap::new();
+            for key in groups.keys() {
+                norm_index
+                    .entry(io::strip_adapter_numbering(key))
+                    .or_default()
+                    .push(key.clone());
+            }
+            for (norm_key, orig_keys) in norm_index {
+                if orig_keys.len() < 2 {
+                    continue;
+                }
+                let mut sources: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for k in orig_keys.iter() {
+                    for (_, _, _, label) in groups.get(k).into_iter().flatten() {
+                        sources.insert(io::endpoint_source_name(label));
+                    }
+                }
+                if sources.len() < 2 {
+                    continue;
+                }
+                let mut merged: Vec<(String, u32, usize, String)> = Vec::new();
+                for k in &orig_keys {
+                    if let Some(members) = groups.remove(k) {
+                        merged.extend(members);
+                    }
+                }
+                merged.sort_by_key(|m| (m.1, m.2));
+                merged.dedup_by(|a, b| a.0 == b.0);
+                groups.insert(norm_key, merged);
             }
         }
         let mut plan = CaptureBusPlan::default();
@@ -1036,13 +1082,13 @@ impl NativeEngine {
             if members.len() < 2 {
                 continue; // a lone card endpoint never needs arbitration
             }
-            members.sort_by_key(|(_, pref, order)| (*pref, *order));
+            members.sort_by_key(|(_, pref, order, _)| (*pref, *order));
             let bus = existing
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| Arc::new(io::CaptureBus::new()));
             plan.buses.insert(key, bus.clone());
-            for (rank, (binding, _, _)) in members.iter().enumerate() {
+            for (rank, (binding, _, _, _)) in members.iter().enumerate() {
                 plan.bindings
                     .insert(binding.clone(), (bus.clone(), rank as u32));
             }

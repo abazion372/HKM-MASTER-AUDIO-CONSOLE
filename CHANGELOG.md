@@ -5,6 +5,84 @@ All notable changes to HKM Audio System are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.8.1] - 2026-12-08 — Capture Endpoint Health Supervisor: the banner loop is structurally impossible now
+
+### Honest root-cause record: what v2.8.0 fixed — and what it could not
+The user's desktop PC (ASUS Xonar DGX / C-Media CMI8786) STILL showed the
+`capture init failed ... 0x888900xx` banner after v2.8.0. Post-mortem of the
+v2.7.0 open ladder + v2.8.0 capture-bus arbitration revealed the hole both
+fixes shared: they treated every open failure as TRANSIENT contention. A
+capture endpoint the card's driver PERMANENTLY rejects (broken C-Media mux
+path, ghost "2-" device instance, an endpoint disabled/removed after a driver
+reinstall, a stuck external exclusive holder) failed the whole ladder — and
+the feed thread then re-attempted the whole ladder every backoff cycle
+forever:
+
+- the red banner was re-set every ~1.2 s — clicking DISMISS brought it back
+  within a second (the reported "still there, VERY annoying");
+- each attempt fired ~25 WASAPI `Initialize` calls (x3 quick retries),
+  hammering the legacy C-Media stack ~60 calls/s — enough to destabilize KS
+  pin creation for the card's HEALTHY endpoints too;
+- the bus-holder cycle (3 failed opens -> release -> 5 s cooldown ->
+  re-claim -> reset) repeated forever, starving the healthy Microphone
+  endpoint of the card's single recording pin in bursts.
+
+### The fix — a health supervisor, not another guess at driver behavior
+No more theorizing about which quirk the Xonar has: the POLICY now guarantees
+that NO failure class — known or unknown — can produce an error loop, while
+full recovery is automatic the moment the driver accepts a stream:
+
+- **ONE red banner per failure episode** (`capture_banner_text`): full
+  per-stage detail — `all 18 open modes rejected — last
+  AUDCLNT_E_DEVICE_IN_USE (0x8889000A) ...` + the actionable hint. Never
+  re-set per retry; DISMISS works.
+- **Failure classification** (`classify_open_failure`, official
+  `audiosessionerror.h` values cross-checked against the Windows SDK):
+  `Busy` (AUDCLNT_E_DEVICE_IN_USE — flat 2.5 s probing, frees at any
+  moment), `Transient` (device invalidated / audio service starting / CPU
+  quota — up to 8 quick retries), `Hard` (everything else after the WHOLE
+  ladder including the device's own mix format was rejected).
+- **Quarantine + exponential probing** (`ProbeSchedule`): 5 s -> 10 s ->
+  20 s -> 40 s -> 80 s -> 160 s cap. Each cycle fires ONE cheap shared-mode
+  mix-format `Initialize` (`probe_capture_alive` — the same mode the Windows
+  Sound panel preview uses) — never the full ladder. Silent: no banner
+  writes during quarantine, one amber `AUDIO INFO` notice instead
+  ("offline — auto-recovering in the background").
+- **Immediate bus release on hard failures**: healthy sibling endpoints
+  take the card's recording pin within one 2 s park poll (previously: after
+  3 full-ladder failures + cooldown cycle). The amber PARKED notice names
+  the sibling or the external app truthfully.
+- **Automatic full recovery**: probe success -> bus claim -> full open ->
+  green "recovered — streaming again (mode)" notice + label-guarded banner
+  clear (a feed can never wipe another feed's or the render path's status).
+- **Device-state gate** (`resolve_capture_device`): saved strip bindings can
+  outlive a driver reinstall or a Windows disable — Disabled / NotPresent /
+  Unplugged endpoints now fail with the exact remedy ("'X' is DISABLED in
+  Windows Sound settings — right-click it in mmsys.cpl and Enable") instead
+  of a cryptic driver code.
+- **Ghost-instance merge** (`plan_capture_buses`): after driver
+  reinstalls Windows re-enumerates a card as "2-/3-" duplicates —
+  "Microphone (ASUS Xonar DGX Audio Device)" and "Stereo Mix (2- ASUS Xonar
+  DGX Audio Device)" carried DIFFERENT bus keys and collided on the card's
+  ONE recording pin forever. Numbered variants of the same adapter now
+  merge into one arbitration group when the union shows >= 2 distinct
+  classic mux sources (the HDAudio codec signature) — two identical USB
+  microphones are still never merged (single source name -> independent
+  pins).
+- **Permanently machine-readable diagnostics**: every episode start, class
+  change and recovery is appended (timestamped, rotated at 512 KB) to
+  `%APPDATA%\HKM Audio System\capture-diagnostics.log` with the FULL
+  per-stage HRESULT trace (`open-01=0x88890027, open-02=0x88890008, ...`)
+  — full 8-digit codes + official `AUDCLNT_E_*` symbol names
+  (`audclnt_symbol`: the complete 0x88890001..0x88890041 table). If any
+  card ever misbehaves again, that one file pinpoints the exact call the
+  driver rejected — no more ambiguous "0x888900" strings.
+- Tests: 5 new (90 total, all passing) — official symbol table, failure
+  classification, probe schedule back-off/recovery, banner/trace/notice
+  text, ghost-instance plan merge (exact Xonar + dual-USB-mic fixtures).
+  Windows paths cross-validated via `x86_64-pc-windows-msvc` clippy
+  `-D warnings` + full-test compile of `src-obs-plugin`.
+
 ## [2.8.0] - 2026-12-07 — True Xonar DGX root-cause fix: single-card capture-bus arbitration
 
 ### The culprit, identified once and for all

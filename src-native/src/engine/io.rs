@@ -775,6 +775,29 @@ pub fn mux_source_preference(label: &str) -> u32 {
     }
 }
 
+/// Strip Windows' duplicate-instance adapter numbering ("2-", "3-") from an
+/// adapter group key: "2- asus xonar dgx audio device" →
+/// "asus xonar dgx audio device". Idempotent on un-numbered keys.
+pub fn strip_adapter_numbering(key: &str) -> String {
+    let t = key.trim_start();
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && t[digits..].starts_with("- ") {
+        t[digits + 2..].to_string()
+    } else {
+        key.to_string()
+    }
+}
+
+/// The source part of an endpoint friendly name, lowercased for grouping:
+/// "Stereo Mix (2- ASUS Xonar DGX Audio Device)" → "stereo mix".
+pub fn endpoint_source_name(label: &str) -> String {
+    let l = label.trim();
+    match l.find('(') {
+        Some(open) => l[..open].trim().to_ascii_lowercase(),
+        None => l.to_ascii_lowercase(),
+    }
+}
+
 /// Arbitration slot for ONE physical card's single hardware capture bus.
 /// Shared by every capture feed whose endpoint belongs to the same
 /// `mux_capture_group_key`. Pure std (no WASAPI) so the semantics are fully
@@ -944,13 +967,13 @@ pub(crate) fn align_iaudioclient3_period(
     aligned.max(min_v)
 }
 
-/// Decode Windows `AUDCLNT_E_*` (`0x888900xx`) HRESULTs into clear actionable diagnostics.
-/// Matches full 8-digit codes, truncated renderings (e.g. a log line that only kept
-/// `0x888900`) and is case-insensitive, so a driver quirk or UI truncation can never
-/// hide the actionable hint from the operator.
-pub(crate) fn describe_wasapi_hresult(raw: &str) -> String {
+/// Actionable hint for Windows `AUDCLNT_E_*` (`0x888900xx`) HRESULTs.
+/// Matches full 8-digit codes, truncated renderings (e.g. a log line that only
+/// kept `0x888900`) and is case-insensitive, so a driver quirk or UI truncation
+/// can never hide the actionable hint from the operator.
+pub(crate) fn audclnt_hint(raw: &str) -> &'static str {
     let low = raw.to_ascii_lowercase();
-    let hint = if low.contains("88890001") {
+    if low.contains("88890001") {
         "Audio client was never initialized (driver activation race) — Windows will retry automatically"
     } else if low.contains("88890004") {
         "Device invalidated or unplugged — reconnect USB/audio cable"
@@ -963,6 +986,8 @@ pub(crate) fn describe_wasapi_hresult(raw: &str) -> String {
         // the capture-bus arbitrator) or any external app in exclusive mode —
         // occupies the whole card's recording bus.
         "Recording bus busy — this card (Xonar DGX / HDAudio class) exposes ONE recording stream: another strip on this card (HKM parks siblings automatically) or another app (e.g. OBS in exclusive mode) is holding it. Free the other capture or pick a different input"
+    } else if low.contains("88890003") {
+        "Endpoint type mismatch — this input was saved for a different device generation (old driver instance); re-pick the input in the console"
     } else if low.contains("8889000e") {
         "Exclusive mode disabled by Windows policy (Group Policy 'Allow Exclusive Mode') — enable it in Sound > Advanced or keep using shared mode"
     } else if low.contains("8889000f") {
@@ -984,11 +1009,273 @@ pub(crate) fn describe_wasapi_hresult(raw: &str) -> String {
         "Windows audio engine (AUDCLNT) rejected the stream — check the input's Windows Sound settings (format/exclusive mode) and replug the device"
     } else {
         ""
-    };
+    }
+}
+
+/// Decode a raw error string into `hint (raw)` form (legacy call sites + tests).
+pub(crate) fn describe_wasapi_hresult(raw: &str) -> String {
+    let hint = audclnt_hint(raw);
     if hint.is_empty() {
         raw.to_string()
     } else {
         format!("{hint} ({raw})")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture Endpoint Health Supervisor — the permanent cure for the recurring
+// "capture init failed … 0x888900xx" banner loop (2.8.1)
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS. The v2.7.0 open ladder + v2.8.0 bus arbitration still left
+// one fatal POLICY hole: a capture endpoint that the card's driver PERMANENTLY
+// rejects (broken C-Media mux path, ghost "2-" endpoint instance, a disabled
+// endpoint in saved bindings, a stuck exclusive holder…) failed the WHOLE
+// ladder, and the feed thread then re-attempted the WHOLE ladder every backoff
+// cycle forever — re-setting the red banner every ~1.2 s (the user clicks
+// DISMISS and it reappears within a second) and hammering the driver with
+// ~25 Initialize calls per attempt. Worse, the bus-holder logic cycled: claim
+// -> 3 failed full-ladder attempts -> release -> 5 s cooldown -> re-claim ->
+// … forever, starving the card's HEALTHY endpoints of the recording pin in
+// between. On legacy HDAudio cards (Xonar DGX / C-Media CMI878x) this produced
+// exactly the persistent "capture init failed" report from the desktop PC.
+//
+// The supervisor fixes the POLICY so no single driver quirk can ever produce
+// an error loop again:
+//   1. ONE red banner per failure episode (never per retry),
+//   2. immediate bus release on hard failures — healthy siblings take over
+//      within one 2 s park poll (previously: after 3 full-ladder failures),
+//   3. quarantine with exponential backoff (5 s -> 160 s) and a SINGLE cheap
+//      SILENT probe (one shared-mode mix-format Initialize) per cycle,
+//   4. automatic full recovery the moment the driver accepts the stream,
+//   5. machine-readable per-stage HRESULT traces (full 8-digit codes +
+//      official AUDCLNT_E_* symbol names) in the banner, the console log and
+//      %APPDATA%\HKM Audio System\capture-diagnostics.log — never a truncated
+//      ambiguous "0x888900" again.
+
+/// Official `AUDCLNT_E_*` symbol names for the `0x888900xx` family and the
+/// common COM codes Windows returns from endpoint activation (values
+/// cross-checked against the Windows SDK `audiosessionerror.h` metadata).
+pub(crate) fn audclnt_symbol(hr: i32) -> Option<&'static str> {
+    Some(match hr as u32 {
+        0x8889_0001 => "AUDCLNT_E_NOT_INITIALIZED",
+        0x8889_0002 => "AUDCLNT_E_ALREADY_INITIALIZED",
+        0x8889_0003 => "AUDCLNT_E_WRONG_ENDPOINT_TYPE",
+        0x8889_0004 => "AUDCLNT_E_DEVICE_INVALIDATED",
+        0x8889_0005 => "AUDCLNT_E_NOT_STOPPED",
+        0x8889_0006 => "AUDCLNT_E_BUFFER_TOO_LARGE",
+        0x8889_0007 => "AUDCLNT_E_OUT_OF_ORDER",
+        0x8889_0008 => "AUDCLNT_E_UNSUPPORTED_FORMAT",
+        0x8889_0009 => "AUDCLNT_E_INVALID_SIZE",
+        0x8889_000A => "AUDCLNT_E_DEVICE_IN_USE",
+        0x8889_000B => "AUDCLNT_E_BUFFER_OPERATION_PENDING",
+        0x8889_000C => "AUDCLNT_E_THREAD_NOT_REGISTERED",
+        0x8889_000E => "AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED",
+        0x8889_000F => "AUDCLNT_E_ENDPOINT_CREATE_FAILED",
+        0x8889_0010 => "AUDCLNT_E_SERVICE_NOT_RUNNING",
+        0x8889_0011 => "AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED",
+        0x8889_0012 => "AUDCLNT_E_EXCLUSIVE_MODE_ONLY",
+        0x8889_0013 => "AUDCLNT_E_BUFDURATION_PERIOD_NOT_EQUAL",
+        0x8889_0014 => "AUDCLNT_E_EVENTHANDLE_NOT_SET",
+        0x8889_0015 => "AUDCLNT_E_INCORRECT_BUFFER_SIZE",
+        0x8889_0016 => "AUDCLNT_E_BUFFER_SIZE_ERROR",
+        0x8889_0017 => "AUDCLNT_E_CPUUSAGE_EXCEEDED",
+        0x8889_0018 => "AUDCLNT_E_BUFFER_ERROR",
+        0x8889_0019 => "AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED",
+        0x8889_0020 => "AUDCLNT_E_INVALID_DEVICE_PERIOD",
+        0x8889_0021 => "AUDCLNT_E_INVALID_STREAM_FLAG",
+        0x8889_0022 => "AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE",
+        0x8889_0023 => "AUDCLNT_E_OUT_OF_OFFLOAD_RESOURCES",
+        0x8889_0024 => "AUDCLNT_E_OFFLOAD_MODE_ONLY",
+        0x8889_0025 => "AUDCLNT_E_NONOFFLOAD_MODE_ONLY",
+        0x8889_0026 => "AUDCLNT_E_RESOURCES_INVALIDATED",
+        0x8889_0027 => "AUDCLNT_E_RAW_MODE_UNSUPPORTED",
+        0x8889_0028 => "AUDCLNT_E_ENGINE_PERIODICITY_LOCKED",
+        0x8889_0029 => "AUDCLNT_E_ENGINE_FORMAT_LOCKED",
+        0x8889_0040 => "AUDCLNT_E_HEADTRACKING_UNSUPPORTED",
+        0x8889_0041 => "AUDCLNT_E_EFFECT_NOT_AVAILABLE",
+        0x8000_4002 => "E_NOINTERFACE",
+        0x8000_4005 => "E_FAIL",
+        0x8007_0005 => "E_ACCESSDENIED",
+        0x8007_000E => "E_OUTOFMEMORY",
+        0x8007_0490 => "ERROR_NOT_FOUND",
+        _ => return None,
+    })
+}
+
+/// `AUDCLNT_E_DEVICE_IN_USE (0x8889000A)`-style compact code + symbol string.
+pub(crate) fn hresult_name(hr: Option<i32>) -> String {
+    match hr {
+        Some(hr) => match audclnt_symbol(hr) {
+            Some(sym) => format!("{sym} (0x{hr:08X})"),
+            None => format!("0x{hr:08X}"),
+        },
+        None => "unknown HRESULT".to_string(),
+    }
+}
+
+/// How the health supervisor treats a capture-open failure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OpenFailClass {
+    /// The whole open ladder — including the device's own mix format in plain
+    /// shared polling mode — was rejected. Identical retries can never fix
+    /// this; quarantine with exponential probing instead of hammering.
+    Hard,
+    /// The card's recording bus / endpoint is held by someone else right now
+    /// (`AUDCLNT_E_DEVICE_IN_USE`). It can free at ANY moment: cheap flat
+    /// probing, no exponential growth, instant takeover.
+    Busy,
+    /// Genuinely short-lived conditions (audio service starting, device
+    /// invalidated by re-enumeration, CPU quota): quick retries first, then
+    /// quarantined probing.
+    Transient,
+}
+
+pub(crate) fn classify_open_failure(hr: Option<i32>, text: &str) -> OpenFailClass {
+    // Match on the u32 bit pattern so the official 0x888900xx code table can
+    // be spelled literally (hex literals beyond i32::MAX are a compile error
+    // in the signed type).
+    let code = hr.map(|h| h as u32);
+    match code {
+        // AUDCLNT_E_DEVICE_IN_USE
+        Some(0x8889_000A) => OpenFailClass::Busy,
+        // AUDCLNT_E_DEVICE_INVALIDATED (hot-unplug / re-enumeration),
+        // AUDCLNT_E_ENDPOINT_CREATE_FAILED (USB suspend),
+        // AUDCLNT_E_SERVICE_NOT_RUNNING (audiosrv still starting),
+        // AUDCLNT_E_CPUUSAGE_EXCEEDED,
+        // AUDCLNT_E_RESOURCES_INVALIDATED (device suspended/reconfigured)
+        Some(0x8889_0004 | 0x8889_000F | 0x8889_0010 | 0x8889_0017 | 0x8889_0026) => {
+            OpenFailClass::Transient
+        }
+        Some(_) => OpenFailClass::Hard,
+        None => {
+            // No numeric code (device-state gate text, activation failures
+            // without an HRESULT, very old strings) — classify by text.
+            let low = text.to_ascii_lowercase();
+            if low.contains("in use") || low.contains("recording bus") {
+                OpenFailClass::Busy
+            } else if low.contains("not running") || low.contains("not ready") {
+                OpenFailClass::Transient
+            } else {
+                OpenFailClass::Hard
+            }
+        }
+    }
+}
+
+/// Exponential quarantine-probe schedule (pure, unit-testable).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProbeSchedule {
+    delay_ms: u64,
+    cap_ms: u64,
+}
+
+impl ProbeSchedule {
+    pub(crate) fn new(class: OpenFailClass) -> Self {
+        match class {
+            // A busy recording bus frees at unpredictable moments: flat cadence.
+            OpenFailClass::Busy => ProbeSchedule { delay_ms: 2500, cap_ms: 2500 },
+            // Rejected streams: 5 s -> 10 s -> 20 s -> 40 s -> 80 s -> 160 s.
+            _ => ProbeSchedule { delay_ms: 5000, cap_ms: 160_000 },
+        }
+    }
+
+    /// Sleep before the next silent probe; advances the schedule.
+    pub(crate) fn next_delay(&mut self) -> u64 {
+        let d = self.delay_ms;
+        self.delay_ms = (self.delay_ms.saturating_mul(2)).min(self.cap_ms);
+        d
+    }
+
+    /// A probe just succeeded but the follow-up full open failed: the endpoint
+    /// proved it is alive, so probe more eagerly than a cold quarantine.
+    pub(crate) fn restart_after_probe(&mut self) {
+        self.delay_ms = 5000.min(self.cap_ms);
+    }
+}
+
+/// Structured capture-open failure: keeps the numeric HRESULT (full 8-digit
+/// codes — never a truncated `0x888900` again), the last error text and the
+/// per-stage attempt trace collected by the open ladder. Pure data so the
+/// banner/log formatting is fully unit-testable on every platform.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CaptureOpenFailure {
+    pub last_err: String,
+    pub last_hr: Option<i32>,
+    /// (stage, hr) per rejected attempt, in try order.
+    pub trace: Vec<(&'static str, Option<i32>)>,
+}
+
+impl CaptureOpenFailure {
+    /// A failure with no WASAPI HRESULT (device-state gate text, activation
+    /// failures before an HRESULT exists).
+    #[cfg(windows)]
+    fn from_text(text: String) -> Self {
+        CaptureOpenFailure { last_err: text, last_hr: None, trace: Vec::new() }
+    }
+
+    /// One-line red-banner summary, e.g.
+    /// `all 12 open modes rejected — last AUDCLNT_E_DEVICE_IN_USE (0x8889000A)`.
+    pub(crate) fn banner_summary(&self) -> String {
+        if self.trace.is_empty() {
+            self.last_err.clone()
+        } else {
+            format!(
+                "all {} open modes rejected — last {} ({})",
+                self.trace.len(),
+                hresult_name(self.last_hr),
+                self.last_err
+            )
+        }
+    }
+
+    /// Machine-readable per-stage trace for the diagnostics log, e.g.
+    /// `ia3-raw=0x88890027, events-mix=0x88890008, exclusive=0x8889000A`.
+    pub(crate) fn trace_line(&self) -> String {
+        if self.trace.is_empty() {
+            return String::new();
+        }
+        self.trace
+            .iter()
+            .map(|(stage, hr)| match hr {
+                Some(hr) => format!("{stage}=0x{hr:08X}"),
+                None => format!("{stage}=no-hresult"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Red-banner text for a failed capture open: label + per-stage summary +
+/// official symbol + actionable hint. ONE per failure episode.
+pub(crate) fn capture_banner_text(label: &str, f: &CaptureOpenFailure) -> String {
+    if f.trace.is_empty() {
+        format!("Capture '{label}': {}", f.last_err)
+    } else {
+        let code = hresult_name(f.last_hr);
+        let hint = audclnt_hint(&code);
+        if hint.is_empty() {
+            format!("Capture '{label}': {}", f.banner_summary())
+        } else {
+            format!("Capture '{label}': {} — {}", f.banner_summary(), hint)
+        }
+    }
+}
+
+/// Amber operator notice while a feed is quarantined (expected operational
+/// state, NOT an error): names the exact holder when known.
+pub(crate) fn quarantine_notice_text(label: &str, class: OpenFailClass, holder: Option<&str>) -> String {
+    match class {
+        OpenFailClass::Busy if holder.is_some() => format!(
+            "Input '{label}' PARKED — '{holder}' owns this card's single recording bus (Xonar DGX / HDAudio class); auto-switches when free",
+            holder = holder.unwrap_or_default()
+        ),
+        OpenFailClass::Busy => format!(
+            "Input '{label}' PARKED — the card's single recording bus is held by another app (e.g. OBS in exclusive mode); HKM auto-switches the moment it frees"
+        ),
+        _ => format!(
+            "Input '{label}' offline — the driver rejected every open mode; auto-recovering in the background (HKM keeps probing and restores it the moment the driver accepts a stream)"
+        ),
     }
 }
 
@@ -1067,19 +1354,120 @@ fn waveformat_to_device(fmt: &wasapi::WaveFormat) -> DeviceFormat {
     }
 }
 
+/// Stage labels for the open-ladder attempt trace (auto-numbered: the ladder
+/// structure is documented in the doc comment; the CODES in try order are the
+/// diagnostic payload that matters — each is decoded with its official
+/// AUDCLNT_E_* symbol at display time).
+#[cfg(windows)]
+const OPEN_STAGE_NAMES: [&str; 48] = [
+    "open-01", "open-02", "open-03", "open-04", "open-05", "open-06",
+    "open-07", "open-08", "open-09", "open-10", "open-11", "open-12",
+    "open-13", "open-14", "open-15", "open-16", "open-17", "open-18",
+    "open-19", "open-20", "open-21", "open-22", "open-23", "open-24",
+    "open-25", "open-26", "open-27", "open-28", "open-29", "open-30",
+    "open-31", "open-32", "open-33", "open-34", "open-35", "open-36",
+    "open-37", "open-38", "open-39", "open-40", "open-41", "open-42",
+    "open-43", "open-44", "open-45", "open-46", "open-47", "open-48",
+];
+
+#[cfg(windows)]
+fn open_stage_name(i: usize) -> &'static str {
+    OPEN_STAGE_NAMES.get(i).copied().unwrap_or("open-xx")
+}
+
+/// Record one rejected open attempt (numeric HRESULT + rendered text) in the
+/// ladder trace. Returns the rendered text so `map_err` keeps its String type.
+#[cfg(windows)]
+fn note_stage_err(
+    trace: &mut Vec<(&'static str, Option<i32>)>,
+    e: &wasapi::WasapiError,
+    last_err: &mut String,
+    last_hr: &mut Option<i32>,
+) -> String {
+    let hr = wasapi_hresult(e).or_else(|| hresult_from_text(&e.to_string()));
+    trace.push((open_stage_name(trace.len()), hr));
+    *last_hr = hr;
+    let text = e.to_string();
+    *last_err = text.clone();
+    text
+}
+
+/// Terminal failure for a post-`Initialize` WASAPI error (event handle,
+/// buffer size query): the stream WAS accepted, so record the code and fail
+/// this attempt — the supervisor classifies it like any open failure.
+#[cfg(windows)]
+fn stage_failure(
+    trace: &mut Vec<(&'static str, Option<i32>)>,
+    e: &wasapi::WasapiError,
+    last_err: &mut String,
+    last_hr: &mut Option<i32>,
+) -> CaptureOpenFailure {
+    note_stage_err(trace, e, last_err, last_hr);
+    CaptureOpenFailure {
+        last_err: last_err.clone(),
+        last_hr: *last_hr,
+        trace: trace.clone(),
+    }
+}
+
+/// Numeric HRESULT from a wasapi error — the precise code, never a rendered
+/// string (type-safe: `windows_core::Error::code()` via the crate's payload).
+#[cfg(windows)]
+fn wasapi_hresult(e: &wasapi::WasapiError) -> Option<i32> {
+    match e {
+        wasapi::WasapiError::Windows(we) => Some(we.code().0),
+        _ => None,
+    }
+}
+
+/// Fallback HRESULT extraction from rendered error text: windows-core
+/// renders unknown-message HRESULTs as `0xXXXXXXXX` (full 8 hex digits, e.g.
+/// `Windows returned an error: 0x8889000A`). Shorter truncated renderings
+/// (the legacy `0x888900`) are DELIBERATELY rejected — ambiguous.
+#[cfg(windows)]
+fn hresult_from_text(text: &str) -> Option<i32> {
+    let up = text.to_ascii_uppercase();
+    let mut idx = 0;
+    let mut best: Option<i32> = None;
+    while let Some(pos) = find_0x(&up[idx..]) {
+        let hex = &up[idx + pos + 2..];
+        let take: String = hex.chars().take_while(char::is_ascii_hexdigit).collect();
+        if take.len() == 8 {
+            if let Ok(v) = u32::from_str_radix(&take, 16) {
+                best = Some(v as i32);
+            }
+        }
+        idx += pos + 1;
+    }
+    best
+}
+
+#[cfg(windows)]
+fn find_0x(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    for i in 1..b.len() {
+        if b[i] == b'X' && b[i - 1] == b'0' {
+            return Some(i - 1);
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn try_open_capture_ladder(
     device: &wasapi::Device,
     loopback: bool,
     allow_ll_raw: bool,
-) -> Result<OpenStream, String> {
+) -> Result<OpenStream, CaptureOpenFailure> {
+    let mut trace: Vec<(&'static str, Option<i32>)> = Vec::with_capacity(32);
     let mut last_err = String::new();
+    let mut last_hr: Option<i32> = None;
 
     // Stage 1: IAudioClient3 WaveRT ~3 ms low-latency shared stream (APO Raw -> standard).
     // Note: IAudioClient3 does NOT support loopback or autoconvert, so gate with `!loopback && allow_ll_raw`.
     if !loopback && allow_ll_raw {
         for &try_raw in &[true, false] {
-            let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+            let Ok(mut client) = device.get_iaudioclient().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) else {
                 continue;
             };
             if try_raw {
@@ -1089,7 +1477,7 @@ fn try_open_capture_ladder(
                         .set_option(wasapi::StreamOption::Raw),
                 );
             }
-            let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) else {
+            let Ok(mix) = client.get_mixformat().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) else {
                 continue;
             };
             let sr = mix.get_samplespersec().max(8_000);
@@ -1097,7 +1485,10 @@ fn try_open_capture_ladder(
                 let period = align_iaudioclient3_period(sr, p.min, p.fundamental, p.max);
                 match client.initialize_shared_audio_stream(&mix, wasapi::TimingMode::Events, period) {
                     Ok(()) => {
-                        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                        let event = match client.set_get_eventhandle() {
+                            Ok(ev) => ev,
+                            Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                        };
                         let buffer_frames = client.get_buffer_size().unwrap_or(period * 2);
                         return Ok(OpenStream {
                             client,
@@ -1109,7 +1500,7 @@ fn try_open_capture_ladder(
                         });
                     }
                     Err(e) => {
-                        last_err = e.to_string();
+                        note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
                     }
                 }
             }
@@ -1123,7 +1514,7 @@ fn try_open_capture_ladder(
         &[(false, 0), (false, 200_000)]
     };
     for &(try_raw, buf_hns) in native_attempts {
-        let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+        let Ok(mut client) = device.get_iaudioclient().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) else {
             continue;
         };
         if try_raw {
@@ -1133,7 +1524,7 @@ fn try_open_capture_ladder(
                     .set_option(wasapi::StreamOption::Raw),
             );
         }
-        let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) else {
+        let Ok(mix) = client.get_mixformat().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) else {
             continue;
         };
         let mode = wasapi::StreamMode::EventsShared {
@@ -1142,8 +1533,14 @@ fn try_open_capture_ladder(
         };
         match client.initialize_client(&mix, wasapi::Direction::Capture, mode, None) {
             Ok(()) => {
-                let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-                let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                let event = match client.set_get_eventhandle() {
+                    Ok(ev) => ev,
+                    Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                };
+                let buffer_frames = match client.get_buffer_size() {
+                    Ok(n) => n,
+                    Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                };
                 let dev_fmt = waveformat_to_device(&mix);
                 let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
                 return Ok(OpenStream {
@@ -1156,7 +1553,7 @@ fn try_open_capture_ladder(
                 });
             }
             Err(e) => {
-                last_err = e.to_string();
+                note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
             }
         }
     }
@@ -1164,18 +1561,24 @@ fn try_open_capture_ladder(
     // Stage 3: EventsShared with Windows SRC `autoconvert: true` (rescues 0x88890008 unsupported format!).
     for &buf_hns in &[0i64, 200_000] {
         if let (Ok(mut client), true) = (
-            device.get_iaudioclient().map_err(|e| last_err = e.to_string()),
+            device.get_iaudioclient().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)),
             true,
         ) {
-            if let Ok(mix) = client.get_mixformat().map_err(|e| last_err = e.to_string()) {
+            if let Ok(mix) = client.get_mixformat().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) {
                 let mode = wasapi::StreamMode::EventsShared {
                     autoconvert: true,
                     buffer_duration_hns: buf_hns,
                 };
                 match client.initialize_client(&mix, wasapi::Direction::Capture, mode, None) {
                     Ok(()) => {
-                        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-                        let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                        let event = match client.set_get_eventhandle() {
+                            Ok(ev) => ev,
+                            Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                        };
+                        let buffer_frames = match client.get_buffer_size() {
+                            Ok(n) => n,
+                            Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                        };
                         let dev_fmt = waveformat_to_device(&mix);
                         let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
                         return Ok(OpenStream {
@@ -1187,7 +1590,9 @@ fn try_open_capture_ladder(
                             mode: "shared",
                         });
                     }
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => {
+                        note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
+                    },
                 }
             }
         }
@@ -1199,7 +1604,7 @@ fn try_open_capture_ladder(
         (16, 16, wasapi::SampleType::Int, 48_000, 2),
         (16, 16, wasapi::SampleType::Int, 44_100, 1),
     ] {
-        let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+        let Ok(mut client) = device.get_iaudioclient().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) else {
             continue;
         };
         let fmt = wasapi::WaveFormat::new(store, valid, st, rate, ch, None);
@@ -1209,8 +1614,14 @@ fn try_open_capture_ladder(
         };
         match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
             Ok(()) => {
-                let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
-                let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                let event = match client.set_get_eventhandle() {
+                    Ok(ev) => ev,
+                    Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                };
+                let buffer_frames = match client.get_buffer_size() {
+                    Ok(n) => n,
+                    Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                };
                 let dev_fmt = waveformat_to_device(&fmt);
                 let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
                 return Ok(OpenStream {
@@ -1222,19 +1633,21 @@ fn try_open_capture_ladder(
                     mode: "shared",
                 });
             }
-            Err(e) => last_err = e.to_string(),
+            Err(e) => {
+                        note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
+                    },
         }
     }
 
     // Stage 4: PollingShared fallback (rescues drivers rejecting AUDCLNT_STREAMFLAGS_EVENTCALLBACK 0x88890017 / 0x88890019!).
     for &autoconv in &[false, true] {
-        let Ok(mut client) = device.get_iaudioclient().map_err(|e| last_err = e.to_string()) else {
+        let Ok(mut client) = device.get_iaudioclient().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) else {
             continue;
         };
         let fmt = if autoconv {
             wasapi::WaveFormat::new(32, 32, wasapi::SampleType::Float, 48_000, 2, None)
         } else {
-            match client.get_mixformat().map_err(|e| last_err = e.to_string()) {
+            match client.get_mixformat().map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr)) {
                 Ok(m) => m,
                 Err(_) => continue,
             }
@@ -1245,7 +1658,10 @@ fn try_open_capture_ladder(
         };
         match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
             Ok(()) => {
-                let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())?;
+                let buffer_frames = match client.get_buffer_size() {
+                    Ok(n) => n,
+                    Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                };
                 let dev_fmt = waveformat_to_device(&fmt);
                 let pf = period_frames_for_client(&client, dev_fmt.sample_rate, buffer_frames);
                 return Ok(OpenStream {
@@ -1257,7 +1673,9 @@ fn try_open_capture_ladder(
                     mode: "shared-poll",
                 });
             }
-            Err(e) => last_err = e.to_string(),
+            Err(e) => {
+                        note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
+                    },
         }
     }
 
@@ -1296,7 +1714,7 @@ fn try_open_capture_ladder(
             {
                 Ok(f) => f,
                 Err(e) => {
-                    last_err = e.to_string();
+                    note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
                     continue;
                 }
             };
@@ -1330,7 +1748,7 @@ fn try_open_capture_ladder(
                             match client.set_get_eventhandle() {
                                 Ok(ev) => Some(ev),
                                 Err(e) => {
-                                    last_err = e.to_string();
+                                    note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
                                     continue;
                                 }
                             }
@@ -1346,54 +1764,100 @@ fn try_open_capture_ladder(
                             mode: "exclusive",
                         });
                     }
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => {
+                        note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
+                    },
                 }
             }
         }
     }
 
-    Err(last_err)
+    Err(CaptureOpenFailure {
+        last_err,
+        last_hr,
+        trace,
+    })
+}
+
+/// Resolve a capture endpoint id (or the default device) into a live, ACTIVE
+/// `wasapi::Device` — or a truthful, actionable failure. Saved strip bindings
+/// can outlive a driver reinstall, a Windows sound-device disable or a
+/// hot-unplug: every WASAPI open attempt on such an endpoint fails with a
+/// cryptic driver code, so the device STATE is gated up front and reported
+/// with its exact Windows-Settings remedy.
+#[cfg(windows)]
+fn resolve_capture_device(
+    endpoint_id: Option<&str>,
+) -> Result<(wasapi::Device, String), CaptureOpenFailure> {
+    let enumerator = wasapi::DeviceEnumerator::new()
+        .map_err(|e| CaptureOpenFailure::from_text(format!("WASAPI activation failed: {e}")))?;
+    let device = match endpoint_id {
+        Some(id) if !id.is_empty() && id != "default" && id != "communications" => {
+            match enumerator.get_device(id) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(CaptureOpenFailure::from_text(format!(
+                        "capture device not found (stale saved binding): {e} — re-pick the input in the console"
+                    )))
+                }
+            }
+        }
+        _ => match enumerator.get_default_device(wasapi::Direction::Capture) {
+            Ok(d) => d,
+            Err(e) => {
+                return Err(CaptureOpenFailure::from_text(format!(
+                    "default capture device unavailable: {e}"
+                )))
+            }
+        },
+    };
+    let label = device.get_friendlyname().unwrap_or_default();
+    match device.get_state() {
+        Ok(wasapi::DeviceState::Disabled) => {
+            return Err(CaptureOpenFailure::from_text(format!(
+                "'{label}' is DISABLED in Windows Sound settings — right-click it in mmsys.cpl and Enable"
+            )))
+        }
+        Ok(wasapi::DeviceState::NotPresent) => {
+            return Err(CaptureOpenFailure::from_text(format!(
+                "'{label}' is no longer present (the driver removed it) — re-pick the input in the console"
+            )))
+        }
+        Ok(wasapi::DeviceState::Unplugged) => {
+            return Err(CaptureOpenFailure::from_text(format!(
+                "'{label}' is UNPLUGGED — reconnect the audio device"
+            )))
+        }
+        _ => {}
+    }
+    Ok((device, label))
 }
 
 #[cfg(windows)]
-fn open_capture_shared(endpoint_id: Option<&str>, loopback: bool) -> Result<OpenStream, String> {
-    let enumerator = wasapi::DeviceEnumerator::new().map_err(|e| e.to_string())?;
-    let device = match endpoint_id {
-        Some(id) if !id.is_empty() && id != "default" && id != "communications" => enumerator
-            .get_device(id)
-            .map_err(|e| format!("capture device not found: {e}"))?,
-        _ => enumerator
-            .get_default_device(wasapi::Direction::Capture)
-            .map_err(|e| format!("default capture device unavailable: {e}"))?,
-    };
-    let label = device.get_friendlyname().unwrap_or_default();
+fn open_capture_shared(endpoint_id: Option<&str>, loopback: bool) -> Result<OpenStream, CaptureOpenFailure> {
+    let (device, label) = resolve_capture_device(endpoint_id)?;
     let low = label.to_ascii_lowercase();
     let is_vcab = super::graph::is_virtual_cable_label(&label);
     let is_bt = low.contains("bluetooth") || low.contains("hands-free") || low.contains("headset");
     let allow_ll_raw = !loopback && !is_vcab && !is_bt;
 
-    let mut last_err = String::new();
+    let mut failure = CaptureOpenFailure::default();
     for attempt in 0..3 {
         match try_open_capture_ladder(&device, loopback, allow_ll_raw) {
             Ok(stream) => return Ok(stream),
-            Err(err) => {
-                last_err = err;
-                let low_err = last_err.to_ascii_lowercase();
-                // Retryable classes per Microsoft IAudioClient::Initialize docs:
-                // device-in-use (0x8889000A), invalidated/unplugged (0x88890004),
-                // endpoint not ready (0x8889000F), audio service not yet running
-                // (0x88890010), CPU usage (0x88890017), buffer alignment (0x88890019),
-                // resources invalidated (0x88890026). OBS Studio itself retries
-                // capture in a 3 s loop forever — we retry short-term here and let
-                // the feed's self-healing reconnect loop take over long-term.
-                let transient = low_err.contains("88890004")
-                    || low_err.contains("8889000a")
-                    || low_err.contains("8889000f")
-                    || low_err.contains("88890010")
-                    || low_err.contains("88890017")
-                    || low_err.contains("88890019")
-                    || low_err.contains("88890026");
-                if attempt < 2 && transient {
+            Err(f) => {
+                failure = f;
+                // Quick retries ONLY for genuinely short-lived failures (device
+                // invalidated, recording bus busy, audio service warming up):
+                // hard rejections go straight to the supervisor's quiet probing —
+                // hammering a rejecting driver can never fix it and destabilizes
+                // legacy C-Media/HDAudio stacks.
+                if attempt < 2
+                    && matches!(
+                        classify_open_failure(failure.last_hr, &failure.last_err),
+                        OpenFailClass::Busy | OpenFailClass::Transient
+                    )
+                {
                     std::thread::sleep(Duration::from_millis(150));
                     continue;
                 }
@@ -1401,14 +1865,110 @@ fn open_capture_shared(endpoint_id: Option<&str>, loopback: bool) -> Result<Open
             }
         }
     }
-    Err(format!(
-        "capture init failed (all shared modes + exclusive rescue exhausted): {}",
-        describe_wasapi_hresult(&last_err)
-    ))
+    Err(failure)
+}
+
+/// Single-cheap-attempt liveness probe for a quarantined endpoint: ONE
+/// shared-mode Initialize with the device's own mix format (the mode any
+/// functional endpoint accepts — the same mode Windows' own Sound panel
+/// preview uses) — never started, immediately dropped. One call per probe
+/// cycle instead of the full ~25-Initialize ladder: a quarantined card is
+/// never hammered, and a recovery is detected within seconds of the driver
+/// accepting streams again.
+#[cfg(windows)]
+fn probe_capture_alive(endpoint_id: Option<&str>) -> Result<(), CaptureOpenFailure> {
+    let (device, _label) = resolve_capture_device(endpoint_id)?;
+    let mut trace: Vec<(&'static str, Option<i32>)> = Vec::with_capacity(4);
+    let mut last_err = String::new();
+    let mut last_hr: Option<i32> = None;
+    let Ok(mut client) = device
+        .get_iaudioclient()
+        .map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr))
+    else {
+        return Err(CaptureOpenFailure {
+            last_err,
+            last_hr,
+            trace,
+        });
+    };
+    let Ok(mix) = client
+        .get_mixformat()
+        .map_err(|e| note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr))
+    else {
+        return Err(CaptureOpenFailure {
+            last_err,
+            last_hr,
+            trace,
+        });
+    };
+    let mode = wasapi::StreamMode::PollingShared {
+        autoconvert: true,
+        buffer_duration_hns: 200_000,
+    };
+    match client.initialize_client(&mix, wasapi::Direction::Capture, mode, None) {
+        // Initialized but never started: dropping the client releases the
+        // stream cleanly without putting the capture pin into RUN state.
+        Ok(()) => Ok(()),
+        Err(e) => {
+            note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
+            Err(CaptureOpenFailure {
+                last_err,
+                last_hr,
+                trace,
+            })
+        }
+    }
+}
+
+/// Append one timestamped line to the capture diagnostics file
+/// `%APPDATA%\HKM Audio System\capture-diagnostics.log` (rotated at 512 KB).
+/// GUI-subsystem `eprintln!` output is invisible to users — this file is what
+/// the operator can open and attach to a report, and it records the FULL
+/// per-stage HRESULT trace (full 8-digit codes + official AUDCLNT_E_* names)
+/// so a recurrence can be pinpointed from the log alone.
+#[cfg(windows)]
+fn capture_diag_log(line: &str) {
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let dir = base.join("HKM Audio System");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("capture-diagnostics.log");
+    if let Ok(md) = std::fs::metadata(&path) {
+        if md.len() > 512 * 1024 {
+            let _ = std::fs::remove_file(dir.join("capture-diagnostics.old.log"));
+            let _ = std::fs::rename(&path, dir.join("capture-diagnostics.old.log"));
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+/// Clear THIS feed's red banner + amber notice (label-guarded so a feed can
+/// never wipe another feed's or the render path's status).
+#[cfg(windows)]
+fn clear_feed_status(plane: &ControlPlane, label: &str) {
+    plane.set_status(|st| {
+        if st.last_notice.as_deref().is_some_and(|n| n.contains(label)) {
+            st.last_notice = None;
+        }
+        if st.last_error.as_deref().is_some_and(|n| n.contains(label)) {
+            st.last_error = None;
+        }
+    });
 }
 
 #[cfg(windows)]
-fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<OpenStream, String> {
+fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<OpenStream, CaptureOpenFailure> {
     let (pid, include_tree) = match target_pid {
         Some(p) if p > 0 => (p, true),
         _ => (std::process::id(), false),
@@ -1421,17 +1981,22 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
         (16, 16, wasapi::SampleType::Int, 48_000, DeviceSample::I16, 4),
     ];
 
+    let mut trace: Vec<(&'static str, Option<i32>)> = Vec::with_capacity(12);
     let mut last_err = String::new();
+    let mut last_hr: Option<i32> = None;
     for (store, valid, st, rate, dev_sample, align) in attempts {
         for &buf_hns in &[0i64, 100_000, 200_000] {
             // Try the device MINIMUM period first: 0 hns lets WASAPI allocate its
             // smallest low-latency buffer (~10 ms or better on modern drivers) —
             // the old 20 ms-first order structurally lagged loopback feeds behind
             // ASIO/IAudioClient3 mic paths by 20-40 ms (misaligned inputs).
-            let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, include_tree)
-            {
+            let mut client = match wasapi::AudioClient::new_application_loopback_client(pid, include_tree) {
                 Ok(c) => c,
-                Err(e) => return Err(format!("process loopback activation failed: {e}")),
+                Err(e) => {
+                    return Err(CaptureOpenFailure::from_text(format!(
+                        "process loopback activation failed: {e}"
+                    )))
+                }
             };
             let fmt = wasapi::WaveFormat::new(store, valid, st, rate as usize, 2, None);
             let mode = wasapi::StreamMode::EventsShared {
@@ -1440,7 +2005,10 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
             };
             match client.initialize_client(&fmt, wasapi::Direction::Capture, mode, None) {
                 Ok(()) => {
-                    let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+                    let event = match client.set_get_eventhandle() {
+                        Ok(ev) => ev,
+                        Err(e) => return Err(stage_failure(&mut trace, &e, &mut last_err, &mut last_hr)),
+                    };
                     let buffer_frames = client.get_buffer_size().unwrap_or(960);
                     return Ok(OpenStream {
                         client,
@@ -1457,15 +2025,16 @@ fn open_process_loopback(target_pid: Option<u32>, engine_rate: u32) -> Result<Op
                     });
                 }
                 Err(e) => {
-                    last_err = e.to_string();
+                    note_stage_err(&mut trace, &e, &mut last_err, &mut last_hr);
                 }
             }
         }
     }
-    Err(format!(
-        "process loopback init failed: {}",
-        describe_wasapi_hresult(&last_err)
-    ))
+    Err(CaptureOpenFailure {
+        last_err,
+        last_hr,
+        trace,
+    })
 }
 
 #[cfg(windows)]
@@ -2147,14 +2716,18 @@ pub fn start_capture(
                 } else {
                     open_capture_shared(ep_clone.as_deref(), loopback)
                 };
-                // Self-healing from the VERY FIRST open: an initial open failure
-                // (broken driver APO, device busy at startup, audio service still
-                // warming up, Xonar-class exclusive quirks...) must NEVER kill
-                // the feed thread — that permanently dead-listed the input until
-                // a settings change. Surface the reason via the status plane and
-                // let the reconnect loop below keep retrying with backoff, exactly
-                // like OBS Studio's own capture reconnect: the input comes alive
-                // automatically the moment the driver accepts a stream.
+                // ---- Endpoint health supervision --------------------------------
+                // Policy (2.8.1): ONE red banner per failure episode, then QUIET
+                // quarantine with cheap single-call probing + instant takeover of
+                // the card's recording bus by healthy siblings. Never a per-retry
+                // red-banner loop, never full-ladder hammering of a rejecting
+                // driver — the two failure modes behind the persistent Xonar
+                // DGX "capture init failed" reports.
+                let mut probe_schedule: Option<ProbeSchedule> = None;
+                let mut quarantine_class = OpenFailClass::Hard;
+                let mut open_fail_streak = 0u32;
+                let mut banner_shown = false;
+
                 let mut stream_opt: Option<OpenStream> = match initial {
                     Ok(s) => {
                         let est = estimate_device_latency_ms(&s, engine_rate);
@@ -2162,21 +2735,53 @@ pub fn start_capture(
                         let _ = ready_tx.send(Ok(est));
                         Some(s)
                     }
-                    Err(e) => {
+                    Err(f) => {
+                        let class = classify_open_failure(f.last_hr, &f.last_err);
                         eprintln!(
-                            "[hkm-audio] capture '{label_clone}' initial open failed: {e}; self-healing retry loop engaged"
+                            "[hkm-audio] capture '{label_clone}' initial open failed: {} [{class:?}]; supervisor engaged",
+                            f.banner_summary()
                         );
+                        capture_diag_log(&format!(
+                            "EPISODE-START capture='{label_clone}' binding='{bus_binding}' class={class:?} codes=[{}] last={}",
+                            f.trace_line(),
+                            hresult_name(f.last_hr)
+                        ));
+                        // ONE red banner per failure episode — never per retry.
                         plane.set_status(|st| {
-                            st.last_error =
-                                Some(format!("Capture '{label_clone}' (retrying): {e}"));
+                            st.last_error = Some(capture_banner_text(&label_clone, &f));
                         });
-                        // Unblock start_capture: the feed IS alive and retrying.
+                        banner_shown = true;
+                        match class {
+                            // Hard/Busy failures quarantine immediately and hand
+                            // the card's recording bus to healthy siblings right
+                            // away (they take over within one 2 s park poll).
+                            OpenFailClass::Busy | OpenFailClass::Hard => {
+                                if let Some(bus) = bus_guard.bus.as_ref() {
+                                    bus_guard.release_if_held(bus);
+                                }
+                                let holder = bus_guard
+                                    .bus
+                                    .as_ref()
+                                    .and_then(|b| b.holder_label())
+                                    .filter(|h| !h.is_empty());
+                                plane.set_status(|st| {
+                                    st.last_notice = Some(quarantine_notice_text(
+                                        &label_clone,
+                                        class,
+                                        holder.as_deref(),
+                                    ));
+                                });
+                                quarantine_class = class;
+                                probe_schedule = Some(ProbeSchedule::new(class));
+                            }
+                            OpenFailClass::Transient => {}
+                        }
+                        // Unblock start_capture: the feed IS alive and supervised.
                         let _ = ready_tx.send(Ok(0));
                         None
                     }
                 };
                 let mut backoff_ms = 150u64;
-                let mut open_fail_streak = 0u32;
                 let mut raw: Vec<u8> = Vec::with_capacity(4096 * 8);
                 let mut stereo: Vec<(f32, f32)> = Vec::with_capacity(4096);
 
@@ -2187,6 +2792,130 @@ pub fn start_capture(
                         .clamp(8_000, 384_000);
                     let stream = match stream_opt.take() {
                         Some(s) => s,
+                        // Quarantined endpoint: SILENT probe cycles — one cheap
+                        // mix-format Initialize (or a full open for process
+                        // loopback), then back to sleep. No banner writes, no
+                        // ladder hammering; instant full recovery + bus claim
+                        // the moment the driver accepts a stream again.
+                        None if probe_schedule.is_some() => {
+                            let mut schedule = probe_schedule.take().unwrap();
+                            let delay = schedule.next_delay();
+                            sleep_interruptible(&stop2, delay);
+                            if stop2.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let probe: Result<Option<OpenStream>, CaptureOpenFailure> =
+                                if process_loopback {
+                                    open_process_loopback(target_pid, target_rate).map(Some)
+                                } else {
+                                    probe_capture_alive(ep_clone.as_deref())
+                                        .map(|()| None)
+                                };
+                            match probe {
+                                Ok(Some(s)) => {
+                                    // Process-loopback probe opened a full stream.
+                                    device_latency_thread.store(
+                                        estimate_device_latency_ms(&s, target_rate),
+                                        Ordering::Relaxed,
+                                    );
+                                    plane.recovery_count.fetch_add(1, Ordering::Relaxed);
+                                    if banner_shown {
+                                        clear_feed_status(&plane, &label_clone);
+                                        plane.set_status(|st| {
+                                            st.last_notice = Some(format!(
+                                                "Capture '{label_clone}' recovered — streaming again"
+                                            ));
+                                        });
+                                        banner_shown = false;
+                                    }
+                                    open_fail_streak = 0;
+                                    backoff_ms = 150;
+                                    probe_schedule = None;
+                                    s
+                                }
+                                Ok(None) => {
+                                    // Alive again: claim the card bus first — a
+                                    // healthy sibling may have taken over while we
+                                    // were quarantined (then keep probing quietly
+                                    // and let it stream).
+                                    if let Some(bus) = bus_guard.bus.as_ref() {
+                                        if !bus_guard.claim(bus, &bus_binding, &bus_label) {
+                                            probe_schedule = Some(schedule);
+                                            continue;
+                                        }
+                                    }
+                                    match open_capture_shared(ep_clone.as_deref(), loopback) {
+                                        Ok(s) => {
+                                            device_latency_thread.store(
+                                                estimate_device_latency_ms(&s, target_rate),
+                                                Ordering::Relaxed,
+                                            );
+                                            plane.recovery_count.fetch_add(1, Ordering::Relaxed);
+                                            if banner_shown {
+                                                clear_feed_status(&plane, &label_clone);
+                                                plane.set_status(|st| {
+                                                    st.last_notice = Some(format!(
+                                                        "Capture '{label_clone}' recovered — streaming again ({})",
+                                                        s.mode
+                                                    ));
+                                                });
+                                                banner_shown = false;
+                                            }
+                                            open_fail_streak = 0;
+                                            backoff_ms = 150;
+                                            probe_schedule = None;
+                                            s
+                                        }
+                                        Err(f) => {
+                                            // Alive probe but full open rejected:
+                                            // give the bus back, keep probing on
+                                            // the eager schedule (driver just
+                                            // proved it is alive).
+                                            if let Some(bus) = bus_guard.bus.as_ref() {
+                                                bus_guard.release_if_held(bus);
+                                            }
+                                            capture_diag_log(&format!(
+                                                "PROBE-OK-OPEN-REJECTED capture='{label_clone}' codes=[{}]",
+                                                f.trace_line()
+                                            ));
+                                            schedule.restart_after_probe();
+                                            probe_schedule = Some(schedule);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Err(f) => {
+                                    // Still quarantined: rate-limited diagnostics —
+                                    // only when the failure CLASS changes.
+                                    let class = classify_open_failure(f.last_hr, &f.last_err);
+                                    if class != quarantine_class {
+                                        capture_diag_log(&format!(
+                                            "QUARANTINE-CLASS-CHANGE capture='{label_clone}' class={class:?} codes=[{}]",
+                                            f.trace_line()
+                                        ));
+                                        let holder = bus_guard
+                                            .bus
+                                            .as_ref()
+                                            .and_then(|b| b.holder_label())
+                                            .filter(|h| !h.is_empty());
+                                        plane.set_status(|st| {
+                                            st.last_notice = Some(quarantine_notice_text(
+                                                &label_clone,
+                                                class,
+                                                holder.as_deref(),
+                                            ));
+                                        });
+                                        quarantine_class = class;
+                                        schedule = ProbeSchedule::new(class);
+                                    }
+                                    probe_schedule = Some(schedule);
+                                    continue;
+                                }
+                            }
+                        }
+                        // Quick phase (not yet quarantined): full ladder attempts
+                        // with bounded backoff. Transient failures stay here for
+                        // up to 8 tries; Busy/Hard quarantine immediately.
                         None => {
                             let opened = if process_loopback {
                                 open_process_loopback(target_pid, target_rate)
@@ -2196,58 +2925,88 @@ pub fn start_capture(
                             match opened {
                                 Ok(s) => {
                                     open_fail_streak = 0;
+                                    backoff_ms = 150;
                                     device_latency_thread.store(
                                         estimate_device_latency_ms(&s, target_rate),
                                         Ordering::Relaxed,
                                     );
                                     plane.recovery_count.fetch_add(1, Ordering::Relaxed);
-                                    plane.set_status(|st| st.last_error = None);
+                                    if banner_shown {
+                                        clear_feed_status(&plane, &label_clone);
+                                        plane.set_status(|st| {
+                                            st.last_notice = Some(format!(
+                                                "Capture '{label_clone}' recovered — streaming again"
+                                            ));
+                                        });
+                                        banner_shown = false;
+                                    }
                                     s
                                 }
-                                Err(err) => {
+                                Err(f) => {
                                     open_fail_streak += 1;
-                                    eprintln!(
-                                        "[hkm-audio] capture '{}' reconnect failed: {err}; retry in {backoff_ms}ms",
-                                        label_clone
-                                    );
-                                    plane.set_status(|st| {
-                                        st.last_error = Some(format!("Capture '{label_clone}': {err}"));
-                                    });
-                                    sleep_interruptible(&stop2, backoff_ms);
-                                    backoff_ms = (backoff_ms * 2).min(1200);
-                                    // Bus takeover: a persistently unavailable
-                                    // holder must not starve its siblings on the
-                                    // same card — after 3 consecutive open
-                                    // failures, release the bus, cool down 5 s
-                                    // (siblings poll every 2 s and grab it), and
-                                    // only re-claim afterwards.
-                                    if open_fail_streak >= 3 {
-                                        if let Some(bus) = bus_guard.bus.as_ref() {
-                                            if bus_guard.release_if_held(bus) {
+                                    let class = classify_open_failure(f.last_hr, &f.last_err);
+                                    // ONE red banner per failure episode.
+                                    if !banner_shown {
+                                        eprintln!(
+                                            "[hkm-audio] capture '{label_clone}' open failed: {} [{class:?}]; supervisor engaged",
+                                            f.banner_summary()
+                                        );
+                                        capture_diag_log(&format!(
+                                            "EPISODE-START capture='{label_clone}' binding='{bus_binding}' class={class:?} codes=[{}] last={}",
+                                            f.trace_line(),
+                                            hresult_name(f.last_hr)
+                                        ));
+                                        plane.set_status(|st| {
+                                            st.last_error = Some(capture_banner_text(&label_clone, &f));
+                                        });
+                                        banner_shown = true;
+                                    }
+                                    match class {
+                                        // Quarantine Busy/Hard immediately: siblings
+                                        // take over within one 2 s park poll.
+                                        OpenFailClass::Busy | OpenFailClass::Hard => {
+                                            if let Some(bus) = bus_guard.bus.as_ref() {
+                                                bus_guard.release_if_held(bus);
+                                            }
+                                            let holder = bus_guard
+                                                .bus
+                                                .as_ref()
+                                                .and_then(|b| b.holder_label())
+                                                .filter(|h| !h.is_empty());
+                                            plane.set_status(|st| {
+                                                st.last_notice = Some(quarantine_notice_text(
+                                                    &label_clone,
+                                                    class,
+                                                    holder.as_deref(),
+                                                ));
+                                            });
+                                            quarantine_class = class;
+                                            probe_schedule = Some(ProbeSchedule::new(class));
+                                            continue;
+                                        }
+                                        OpenFailClass::Transient => {
+                                            if open_fail_streak >= 8 {
+                                                // Transient conditions that never
+                                                // resolved: escalate to quiet probing.
+                                                if let Some(bus) = bus_guard.bus.as_ref() {
+                                                    bus_guard.release_if_held(bus);
+                                                }
                                                 plane.set_status(|st| {
-                                                    st.last_notice = Some(format!(
-                                                        "Input '{label_clone}' unavailable — released the card's recording bus; another input takes over when it frees"
+                                                    st.last_notice = Some(quarantine_notice_text(
+                                                        &label_clone,
+                                                        class,
+                                                        None,
                                                     ));
                                                 });
-                                                parked_thread.store(true, Ordering::Release);
-                                                sleep_interruptible(&stop2, 5000);
-                                                loop {
-                                                    if stop2.load(Ordering::Acquire) {
-                                                        return;
-                                                    }
-                                                    if bus_guard.claim(bus, &bus_binding, &bus_label) {
-                                                        break;
-                                                    }
-                                                    sleep_interruptible(&stop2, 2000);
-                                                }
-                                                parked_thread.store(false, Ordering::Release);
-                                                clear_park_notice(&plane, &label_clone);
-                                                open_fail_streak = 0;
-                                                backoff_ms = 150;
+                                                quarantine_class = class;
+                                                probe_schedule = Some(ProbeSchedule::new(class));
+                                                continue;
                                             }
+                                            sleep_interruptible(&stop2, backoff_ms);
+                                            backoff_ms = (backoff_ms * 2).min(1200);
+                                            continue;
                                         }
                                     }
-                                    continue;
                                 }
                             }
                         }
